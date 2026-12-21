@@ -17,6 +17,7 @@ file.
 """
 
 import json
+import re
 import socket
 import struct
 
@@ -88,6 +89,29 @@ class Embedder:
         return {"model": self.model, "revision": self.revision, "dim": self.dim}
 
 
+def local_phrase_request(idea):
+    """Keep the small local model focused on search terms, not prose."""
+    instruction = ("Write four short GitHub repository searches for each idea. Return JSON only. "
+                   "Use lowercase technical nouns, preserving exact file formats, products and platform names. "
+                   "First query: the two most important technical terms. Next three: the same terms plus a "
+                   "related action noun or verb in base form, or an alternative synonym. Avoid filler, articles "
+                   "and prepositions. Each query should contain 2 or 3 words. Do not repeat a query.")
+    examples = [('A program for converting HEIC photos into PNG images',
+                 ['heic png', 'heic png convert', 'heic png converter', 'heic png cli']),
+                ('A way to block unwanted advertising on my Roku television',
+                 ['roku adblock', 'roku block ads', 'roku ad blocker', 'roku dns'])]
+    messages = [{'role': 'system', 'content': instruction}]
+    for question, queries in examples:
+        messages.extend([{'role': 'user', 'content': question},
+                         {'role': 'assistant', 'content': json.dumps({'queries': queries})}])
+    messages.append({'role': 'user', 'content': idea})
+    schema = {'type': 'object', 'properties': {'queries': {'type': 'array', 'minItems': 4,
+              'maxItems': 4, 'items': {'type': 'string', 'maxLength': 56}}},
+              'required': ['queries'], 'additionalProperties': False}
+    return {'model': 'gitradar-local-phrases', 'messages': messages, 'temperature': 0, 'max_tokens': 130,
+            'response_format': {'type': 'json_object', 'schema': schema}}
+
+
 class Phrases:
     """GitHub search queries from the local chat model: the kind of project plus its subjects."""
 
@@ -128,9 +152,20 @@ class Phrases:
                            "chat_template_kwargs": {"enable_thinking": False},
                            "messages": [{"role": "system", "content": self.SYSTEM},
                                         {"role": "user", "content": idea}]}).encode("utf-8")
+        local = self.model == 'gitradar-local-phrases'
+        if local:
+            if not re.fullmatch(r'http://127\.0\.0\.1:[1-9][0-9]{0,4}/v1/chat/completions', self.endpoint or ''):
+                self.error = 'local phrase endpoint mismatch'
+                return EMPTY_TERMS
+            body = json.dumps(local_phrase_request(idea)).encode('utf-8')
         request = urllib.request.Request(self.endpoint, data=body,
                                          headers={"Content-Type": "application/json"})
         opener = self.opener or urllib.request.urlopen
+        if local and not self.opener:
+            class NoRedirect(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, *args, **kwargs):
+                    return None
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect()).open
         try:
             wait = self.timeout if timeout is None else min(self.timeout, float(timeout))
             with opener(request, timeout=wait) as answer:
@@ -143,6 +178,14 @@ class Phrases:
         except (KeyError, IndexError, TypeError):
             self.error = "the answer had no message"
             return EMPTY_TERMS
+        if local:
+            try:
+                queries = json.loads(text)['queries']
+                if not isinstance(queries, list) or not all(isinstance(q, str) for q in queries):
+                    raise ValueError
+            except (TypeError, KeyError, ValueError):
+                self.error = 'invalid local query list'
+                return EMPTY_TERMS
         terms = clean_terms(text)
         if not (terms["keywords"] or terms["phrases"]):
             self.error = "the answer held no usable terms"

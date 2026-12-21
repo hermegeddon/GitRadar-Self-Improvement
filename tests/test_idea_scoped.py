@@ -125,19 +125,26 @@ class ScopedTests(ScopedCase):
                 return [], {"state": "ok", "detail": "", "sources": {"crates": {"state": "ok"}}}
 
         self.run_main(github={"scoped_searches": 3})     # builds self.module and the settings
-        original = self.module.open_registries
-        self.module.open_registries = lambda settings: Registry()
-        try:
-            out, err = io.StringIO(), io.StringIO()
-            github = FakeGitHub(search=(200, {"items": [], "total_count": 0}))
-            with mock.patch("urllib.request.urlopen", github), \
-                 mock.patch.object(sys, "argv", [str(ROOT / INDEX), "--settings", self.settings]), \
-                 redirect_stdout(out), redirect_stderr(err):
-                self.module.main([str(ROOT / INDEX), "idea-check", "keep a copy of every page",
-                                  "--json", "--settings", self.settings])
-        finally:
-            self.module.open_registries = original
-        self.assertTrue(asked)
+        # Enable generation only for the run with a fake local model.
+        with open(self.settings, encoding="utf-8") as handle:
+            settings = json.load(handle)
+        settings["phrases"]["enabled"] = True
+        with open(self.settings, "w", encoding="utf-8") as handle:
+            json.dump(settings, handle)
+        phrase = "bookmark archiver"
+        maker = mock.Mock()
+        maker.ask.return_value = {"keywords": [], "phrases": [phrase]}
+        out, err = io.StringIO(), io.StringIO()
+        github = FakeGitHub(search=(200, {"items": [], "total_count": 0}))
+        with mock.patch.object(self.module, "open_phrases", return_value=maker), \
+             mock.patch.object(self.module, "open_registries", return_value=Registry()), \
+             mock.patch("urllib.request.urlopen", github), \
+             mock.patch.object(sys, "argv", [str(ROOT / INDEX), "--settings", self.settings]), \
+             redirect_stdout(out), redirect_stderr(err):
+            code = self.module.main([str(ROOT / INDEX), "idea-check", "keep a copy of every page",
+                                     "--json", "--settings", self.settings])
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertEqual(asked, [phrase])
         self.assertFalse([q for q in asked if "stars:" in q or "pushed:" in q], asked)
 
 

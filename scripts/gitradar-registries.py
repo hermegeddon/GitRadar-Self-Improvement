@@ -32,7 +32,7 @@ KNOWN = tuple(LABELS)
 # one request a second for automated clients. npm publishes no number but still refused
 # (HTTP 429) about one call in three at half a second apart, so it gets a second too:
 # sixteen terms then take as long as crates.io's, inside the search window.
-GAP = {"hackernews": 0.0, "crates": 1.0, "npm": 1.0}
+GAP = {"hackernews": 1.0, "crates": 1.0, "npm": 1.0}
 
 GITHUB_REPO = re.compile(r"github\.com[/:]([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)", re.IGNORECASE)
 NOT_AN_OWNER = frozenset("""
@@ -152,6 +152,14 @@ def address(source, query, limit):
     return f"https://registry.npmjs.org/-/v1/search?size={limit}&text={quoted}"
 
 
+def anonymous_opener():
+    # No inherited proxy settings, cookie jar, credential handler or redirects.
+    class DirectOnly(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            raise urllib.error.HTTPError(req.full_url, code, "redirect refused", headers, fp)
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), DirectOnly()).open
+
+
 class Registries:
     """One search asks every named service at once; crates.io keeps its own pace."""
 
@@ -160,7 +168,7 @@ class Registries:
         self.sources = list(sources)
         self.timeout = float(timeout or DEFAULT_TIMEOUT)
         self.limit = max(1, min(int(limit or 20), 50))
-        self.opener = opener or urllib.request.urlopen
+        self.opener = opener or anonymous_opener()
         self.stopwatch = stopwatch or time.monotonic
         self.sleeper = sleeper or time.sleep
         self._lock = threading.Lock()
@@ -189,14 +197,17 @@ class Registries:
                                                   "Accept": "application/json"})
         try:
             with self.opener(request, timeout=max(0.5, min(self.timeout, timeout - waited))) as answer:
-                raw = answer.read().decode("utf-8", "replace")
+                data = answer.read(1048577)
+                if len(data) > 1048576:
+                    return [], {"state":"failed", "detail":"oversized response"}
+                raw = data.decode("utf-8", "replace")
         except urllib.error.HTTPError as error:
             state = "refused" if error.code in (401, 403, 429) else "failed"
             return [], {"state": state, "detail": f"HTTP {error.code}"}
         except (urllib.error.URLError, OSError, TimeoutError) as error:
             return [], {"state": "failed", "detail": str(getattr(error, "reason", error))[:80]}
         try:
-            return rows_from(source, raw), {"state": "ok", "detail": ""}
+            return rows_from(source, raw)[:self.limit], {"state": "ok", "detail": ""}
         except RegistryFailed as error:
             return [], {"state": "failed", "detail": str(error)}
 

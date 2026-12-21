@@ -1,0 +1,10 @@
+const fs = require('node:fs'), vm = require('node:vm'), assert = require('node:assert/strict');
+const ctx = {ACT:{},SUB:{},esc:String, icon:()=>'', n:String, RELS:[]};
+vm.runInNewContext(fs.readFileSync('studio/web/js/05-check.js','utf8'),ctx);
+const lanes = ['empty','reduced','unavailable','off'].map((state,i)=>({state,name:['Index','GitHub','Web','Model'][i],detail:'test',consequence:'not searched'}));
+const html = ctx.checkSummaryHtml({lanes,asking:{people:0},searched:{index:0,live_searches:1}});
+assert.match(html,/2 of 4 parts ran/);
+assert.match(html,/0 matching repos/);
+assert.match(html,/Ran with limits/);
+assert.match(html,/Unavailable/);
+assert.doesNotMatch(html,/Index<\/strong>:|GitHub<\/strong>:[^<]*not searched/);

@@ -11,7 +11,7 @@ function latestCheckCard() {
   const c = D.check;
   if (!c) return `<div class="state-box small"><p>${EMPTY} No idea check yet. Run one from the top bar, or from any idea, to see what already exists for it.</p></div>`;
   const ev = c.evidence || []; const cnt = r => ev.filter(e => e.rel === r).length; const inLib = ev.filter(e => e.inLibrary).length;
-  const ran = c.lanes.filter(l => l.state === 'ok').length; const partial = ran < c.lanes.length;
+  const ran = c.lanes.filter(laneRan).length; const partial = !c.lanes.every(laneComplete);
   const href = c.ideaId ? '#/ideas/' + c.ideaId + '/evidence' : '#/activity';
   return `<div class="card-row" data-href="${href}" role="link" tabindex="0" aria-label="Latest idea check: ${attr(c.idea)}">
       <div class="main"><div class="t">${esc(c.idea.length > 90 ? c.idea.slice(0, 90) + '...' : c.idea)}</div>
@@ -36,7 +36,7 @@ VIEWS.home = {
     const cta = first ? {href: '#/today?sel=' + encodeURIComponent(first.full_name), label: 'Mark the first find', why: `${unmarked.length} of ${D.now && D.now !== D.today ? 'the' : "today's"} ${finds.length} finds are not marked yet. First up: ${first.full_name}.`}
       : attention[0] ? {href: '#/ideas/' + attention[0].id, label: 'Open ' + attention[0].title, why: `Every find is marked. ${attention[0].title} needs you next: ${ideaNext(attention[0]).toLowerCase()}.`}
       : {href: '#/ideas', label: 'Open your ideas', why: 'Every find is marked and every idea has had a check.'};
-    const s = D.score; const missed = D.check ? D.check.lanes.filter(l => l.state !== 'ok' && l.state !== 'off') : [];
+    const s = D.score; const missed = D.check ? D.check.lanes.filter(l => !laneComplete(l)) : [];
     return `<div class="page">
       <div class="page-head"><div class="titles"><h1>${weekday(D.now || D.today)} ${fdate(D.now || D.today, true)}</h1><p class="sub">${D.now && D.now !== D.today ? `This morning's run has not finished yet, so these are the finds from ${weekday(D.today)}'s run. ` : ''}${esc(cta.why)}</p></div>
         <a class="btn primary" href="${cta.href}">${icon(first ? 'finds' : 'ideas')}${esc(cta.label)}</a></div>
@@ -57,7 +57,7 @@ VIEWS.home = {
             <div class="health-row">${icon('library')}<div class="grow"><div class="lbl">Library</div><div class="val">${ref ? (ref.state === 'skipped' ? `The library refresh was skipped on ${fdate(ref.date)}.` : `${ref.added} repos added this morning.`) : 'No library refresh yet. It runs after the daily radar.'} ${n(libraryTotal())} repos in your library.</div></div></div>
             ${s.latest != null ? `<div class="health-row"><span class="${s.latest >= s.pass_ ? 'st-ok' : 'st-warn'}">${icon(s.latest >= s.pass_ ? 'ok' : 'warn')}</span><div class="grow"><div class="lbl">Weekly score ${tip('weekly score')}</div><div class="val">${s.latest} of ${s.outOf}. In a test of ${s.outOf} ideas, the search found a known answer for ${s.latest}; the target is ${s.pass_}.</div>
               <a class="row-act" href="#/activity/scores">See the weekly score</a></div></div>` : ''}
-            ${missed.length ? `<div class="health-row"><span class="st-warn">${icon('warn')}</span><div class="grow"><div class="lbl">Idea check ${tip('idea check')}</div><div class="val">The last check could not run ${missed.length} of its ${D.check.lanes.length} parts: ${esc(missed.map(l => l.name.toLowerCase()).join(' and '))}.</div>
+            ${missed.length ? `<div class="health-row"><span class="st-warn">${icon('warn')}</span><div class="grow"><div class="lbl">Idea check ${tip('idea check')}</div><div class="val">The last check had limits or errors in ${missed.length} of its ${D.check.lanes.length} parts: ${esc(missed.map(l => l.name.toLowerCase()).join(' and '))}.</div>
               ${D.check.ideaId ? `<a class="row-act" href="#/ideas/${D.check.ideaId}/evidence">See what it could not check</a>` : ''}</div></div>` : ''}
             <div class="health-row">${icon('useful')}<div class="grow"><div class="lbl">Your marks ${tip('marks')}</div>${marksMeter()}</div></div>
           </section>

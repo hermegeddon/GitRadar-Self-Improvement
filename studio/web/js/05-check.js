@@ -3,8 +3,14 @@
    found and what it could not check. */
 const CHECK_SPEED = 6;
 const LANE_RUNNING = {index: 'Looking through your library index', meaning: 'Searching by meaning', ranking: 'Ordering results by closeness', phrases: 'Searching for other ways people describe this', github: 'Searching GitHub', web: 'Searching the web'};
-function laneIcon(state) { return state === 'ok' ? `<span class="st-ok">${icon('ok')}</span>` : state === 'off' ? `<span class="muted">${icon('off')}</span>` : state === 'running' ? `<span class="muted">${icon('refresh', 'spin')}</span>` : state === 'waiting' ? `<span class="muted">${icon('clock')}</span>` : `<span class="st-warn">${icon('warn')}</span>`; }
-function laneWord(l) { return l.state === 'ok' ? 'Ran' : l.state === 'off' ? 'Off in settings' : 'Did not run'; }
+function laneIcon(state) { return ['ok','empty'].includes(state) ? `<span class="st-ok">${icon('ok')}</span>` : state === 'off' ? `<span class="muted">${icon('off')}</span>` : state === 'running' ? `<span class="muted">${icon('refresh', 'spin')}</span>` : state === 'waiting' ? `<span class="muted">${icon('clock')}</span>` : `<span class="st-warn">${icon('warn')}</span>`; }
+function laneRan(l) { return ['ok','empty','reduced','partial'].includes(l.state); }
+function laneComplete(l) { return ['ok','empty','off'].includes(l.state); }
+function laneWord(l) {
+  return ({ok:'Ran', empty:'Ran, no matches', off:'Off in settings', reduced:'Ran with limits',
+    partial:'Partially completed', unavailable:'Unavailable', refused:'Request refused',
+    failed:'Failed', stale:'Needs a refresh'})[l.state] || 'Did not run';
+}
 function openCheck(ideaId) {
   const ideas = ideasOrdered();
   const pre = typeof ideaId === 'string' && idea(ideaId) ? ideaId : '';
@@ -69,15 +75,15 @@ function applyCheck(c) {
 }
 function checkSummaryHtml(c) {
   c = c || D.check;
-  const ran = c.lanes.filter(l => l.state === 'ok').length;
-  const missed = c.lanes.filter(l => l.state !== 'ok');
+  const ran = c.lanes.filter(laneRan).length;
+  const missed = c.lanes.filter(l => !['ok', 'empty'].includes(l.state));
   const ev = c.evidence || [];
   const cnt = r => ev.filter(e => e.rel === r).length;
   const said = {exists: `Repos that already do something close; ${ev.filter(e => e.rel === 'exists' && e.inLibrary).length} of them are in your library`,
     build: 'Repos already in your library that touch this', asking: `${c.asking.people} people asking, over the last year`, notes: 'Repos that went quiet or disappeared'};
-  return `<p style="margin-top:0"><strong>${c.elapsed != null ? c.elapsed.toFixed(1) + ' seconds. ' : ''}${ran} of ${c.lanes.length} parts ran.</strong> Looked through ${n(c.searched.index || 0)} repos in your library index and ran ${n(c.searched.live_searches || 0)} GitHub searches. Asked in ${Object.keys(c.asking.sources || {}).length} places whether anyone wants it.</p>
-    ${missed.length ? `<div class="note warn" style="margin:12px 0">${icon('warn')}<div class="grow"><strong>What it couldn't check</strong>
-      <ul style="margin:6px 0 0;padding-left:18px">${missed.map(l => `<li><strong>${esc(l.name)}</strong>: ${esc(l.state === 'off' ? 'switched off in Settings.' : 'did not run (' + l.detail + ').')} ${esc(l.consequence || '')}</li>`).join('')}</ul></div></div>` : ''}
+  return `<p style="margin-top:0"><strong>${c.elapsed != null ? c.elapsed.toFixed(1) + ' seconds. ' : ''}${ran} of ${c.lanes.length} parts ran.</strong> ${c.lanes.some(l => l.lane === 'index' && !laneRan(l)) ? 'Index unavailable.' : `Index: ${n(c.searched.index || 0)} matching repos.`} GitHub searches: ${n(c.searched.live_searches || 0)}. Asked in ${Object.keys(c.asking.sources || {}).length} places whether anyone wants it.</p>
+    ${missed.length ? `<div class="note warn" style="margin:12px 0">${icon('warn')}<div class="grow"><strong>Limits and disabled checks</strong>
+      <ul style="margin:6px 0 0;padding-left:18px">${missed.map(l => `<li><strong>${esc(l.name)}</strong>: ${esc(laneWord(l))}${l.detail && l.state !== 'off' ? ` (${esc(l.detail)})` : ''}. ${laneRan(l) ? '' : esc(l.consequence || '')}</li>`).join('')}</ul></div></div>` : ''}
     <table class="table"><tbody>${RELS.map(r => `<tr><td><strong>${esc(r.label)}</strong><div class="muted small">${esc(r.q)}</div></td><td class="num">${cnt(r.id)}</td><td class="small ink2">${esc(said[r.id])}</td></tr>`).join('')}</tbody></table>`;
 }
 function finishCheck(job, c) {

@@ -135,7 +135,7 @@ function setSources() {
   const radarNote = D.editable.radar ? '' : `<p class="muted small">The daily radar's settings file is not named here, so these show its state but can't be switched.</p>`;
   return `<h2>Where the daily radar looks</h2><div style="margin-top:8px">${D.settings.sources.map(s => `<div class="set-row"><div class="main"><strong>${esc(s.name)}</strong><span class="muted">${esc(s.detail)}</span></div>${SOURCE_KEY[s.id] ? tog(S.settings.sources[s.id], 'set-src', s.id, s.name, !D.editable.radar) : '<span class="ink2">Always on</span>'}</div>`).join('')}</div>${radarNote}
     <h2 style="margin-top:24px">Where the idea check looks for people asking</h2><div style="margin-top:8px">${D.settings.demandSources.map(s => `<div class="set-row"><div class="main"><strong>${esc(s.name)}</strong><span class="muted">Searched for posts from the last ${D.settings.demandWindow} days</span></div>${tog(S.settings.demand[s.id], 'set-dem', s.id, s.name, !D.editable.own)}</div>`).join('')}
-      <div class="set-row"><div class="main"><strong>Web search</strong><span class="muted">${D.web.enabled ? 'On: the idea check also searches the web through the local search service.' : 'Off: products that are not on GitHub are not looked for. It needs a local search service, set in the settings file.'}</span></div><span class="ink2">${D.web.enabled ? 'On' : 'Off'}</span></div></div>`;
+      <div class="set-row"><div class="main"><strong>Web search</strong><span class="muted">${D.web.enabled ? (D.web.exa ? 'Exa Lite: sends one short, locally generated search phrase per check at most. GitHub repositories only. Skips web search if no suitable phrase is available.' : 'On: searches the web for GitHub repositories.') : 'Off: no additional GitHub repositories are sought through web search.'}</span></div><span class="ink2">${D.web.enabled ? 'On' : 'Off'}</span></div></div>`;
 }
 ACT['set-src'] = el => {
   const k = el.dataset.k; const prev = !!S.settings.sources[k]; const name = D.settings.sources.find(s => s.id === k).name;
@@ -156,7 +156,7 @@ ACT['set-dem'] = el => {
 function laneState(lane) {
   const l = D.check && D.check.lanes.find(x => x.lane === lane);
   if (!l) return `<span class="ink2">Not used yet</span>`;
-  return l.state === 'ok' ? `<span class="status-word st-ok">${icon('ok')}Worked at the last check</span>` : l.state === 'off' ? `<span class="status-word muted">${icon('off')}Off</span>` : `<span class="status-word st-warn">${icon('warn')}Did not answer at the last check</span>`;
+  return `<span class="status-word ${l.state === 'off' ? 'muted' : laneComplete(l) ? 'st-ok' : 'st-warn'}">${laneIcon(l.state)}${esc(laneWord(l))}</span>`;
 }
 function setJudge() {
   const j = D.settings.judge;

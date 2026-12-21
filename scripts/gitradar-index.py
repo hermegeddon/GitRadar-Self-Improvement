@@ -1008,6 +1008,9 @@ def open_web(settings, environ=None):
     """
     if not settings["web.enabled"]:
         return None
+    if settings["web.url"] == WEB.EXA_URL or settings.get("web.token_env") == "EXA_API_KEY":
+        valid = settings["web.url"] == WEB.EXA_URL and settings.get("web.token_env") == "EXA_API_KEY"
+        return WEB.ExaSearch(settings["web.timeout"] if valid else 0, settings["web.limit"])
     return WebSearch(settings["web.url"], token=web_token(settings, environ),
                      timeout=settings["web.timeout"], limit=settings["web.limit"])
 
@@ -1038,6 +1041,9 @@ def open_judge(settings, environ=None):
     """
     if not settings["judge.enabled"]:
         return None
+    if (settings["judge.token_env"] == "TYPESAFE_API_KEY" or
+            settings["judge.url"] == JUDGE.TYPESAFE_URL or settings["judge.model"] == JUDGE.TYPESAFE_MODEL):
+        return JUDGE.TypeSafe(settings)
     token = (environ or os.environ).get(settings["judge.token_env"] or "", "") or ""
     return JUDGE.Judge(settings["judge.url"], settings["judge.model"], token=token,
                        timeout=settings["judge.timeout"], workers=settings["judge.workers"],
@@ -1610,7 +1616,7 @@ def _fetch_repo(full_name, token, timeout=10):
     request = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json",
                                                    "User-Agent": "GitRadar/1.0"})
     if token:
-        request.add_header("Authorization", f"Bearer {token}")
+        request.add_unredirected_header("Authorization", f"Bearer {token}")
     try:
         with urllib.request.urlopen(request, timeout=timeout) as answer:
             payload = json.loads(answer.read().decode("utf-8"))
@@ -1626,15 +1632,11 @@ def _fetch_repo(full_name, token, timeout=10):
     return payload
 
 
-def search_token(settings):
-    """The search-only token the settings name, read from the environment.
-
-    The settings carry the variable's NAME. The value is read here and sent on
-    repository searches and nothing else, so a token that can only search is
-    all this needs - and it is never written back or printed.
-    """
+def search_token(settings, login=None):
+    """Prefer the dedicated token; only the default may reuse the GitHub login."""
     name = (settings.get("github.search_token_env") or "").strip()
-    return (os.environ.get(name) or "").strip() or None if name else None
+    dedicated = (os.environ.get(name) or "").strip() if name else ""
+    return dedicated or (login if name == "GITRADAR_GITHUB_TOKEN" else None)
 
 
 def github_rows(items):
@@ -1729,7 +1731,7 @@ def search_github(radar, query, per_page=LIVE_ROWS_PER_SEARCH, token=None,
                                      headers={"Accept": "application/vnd.github+json",
                                               "User-Agent": "GitRadar/1.0"})
     if token:
-        request.add_header("Authorization", f"Bearer {token}")
+        request.add_unredirected_header("Authorization", f"Bearer {token}")
     try:
         with urllib.request.urlopen(request, timeout=timeout) as answer:
             payload = json.loads(answer.read().decode("utf-8"))
@@ -1922,7 +1924,7 @@ def assemble(idea, repos, notes, labels, searched, live_state, live_detail="",
              "detail": (meaning or {}).get("detail") or "",
              "searches": (meaning or {}).get("searches", 0), "rows": (meaning or {}).get("rows", 0)},
             {"lane": "ranking", "state": lane_state((ranking or {"state": "off"})["state"],
-                                                    (ranking or {}).get("lifted", 0)),
+                                                    (ranking or {}).get("candidates", 0)),
              "detail": (ranking or {}).get("detail") or (
                  f"{len(repos)} rows ranked on meaning" if (ranking or {}).get("state") == "ok" else ""),
              "searches": (ranking or {}).get("candidates", 0),
@@ -2076,6 +2078,17 @@ def _scaled(values):
     return [(value - low) / (high - low) for value in values]
 
 
+def candidate_vector(embedder, row, cached, timeout):
+    """Reuse a validated vector only for the exact text it represents."""
+    key = row["full_name"].lower()
+    text = rank_text(row)
+    if cached and key in cached:
+        indexed_text, vector = cached[key]
+        if indexed_text == text:
+            return vector
+    return _within(embedder.encode, text, timeout)
+
+
 def run_idea_check(idea, now, wait, index_rows, note_rows, searcher, labeller, sleeper=None,
                    lookup=None, clock=None, meaning=None, phrases=None, queries=None,
                    phrases_lane=None, meaning_keys=None,
@@ -2084,7 +2097,7 @@ def run_idea_check(idea, now, wait, index_rows, note_rows, searcher, labeller, s
                    stopwatch=None, workers=SEARCH_WORKERS,
                    registry_searcher=None, registry_max=16, registry_workers=4,
                    registry_sources=(), judge=None, judge_top=80, opened=None,
-                   scoped_searches=0, scoped_max_stars=200, scoped_months=18):
+                   scoped_searches=0, scoped_max_stars=200, scoped_months=18, rank_vectors=None):
     """Search the index and, when the clock allows, GitHub; label every row.
 
     Durations are wall time (``stopwatch``, monotonic seconds), not dates: the answer
@@ -2123,9 +2136,11 @@ def run_idea_check(idea, now, wait, index_rows, note_rows, searcher, labeller, s
     # nothing it was not already spending. They are joined after the web lane.
     registry_job, registry_pool, registry_started = None, None, spent()
     if registry_searcher is not None:
+        # Reuse the web lane's model-only filter. Never substitute live_queries(idea).
+        registry_terms = [term for term in queries if WEB.exa_term(idea, phrase_method, [term])]
         registry_pool = ThreadPoolExecutor(max_workers=1)
         registry_job = registry_pool.submit(
-            run_searches, registry_searcher, queries[:max(0, int(registry_max))],
+            run_searches, registry_searcher, registry_terms[:max(0, int(registry_max))],
             registry_workers, stopwatch, REGISTRY_DEADLINE - registry_started)
     if live_state == "ok":
         # All of the terms at once. Sixteen searches at four seconds each are eight
@@ -2175,9 +2190,11 @@ def run_idea_check(idea, now, wait, index_rows, note_rows, searcher, labeller, s
                              else web_searcher(query))
             web_outcomes.append(outcome)
             web_rows.extend(rows or [])
-            web_searches += 1
+            web_searches += int(bool(query))
         phases["web"] = round(spent() - web_started, 1)
         web_state, web_detail = summarise_web(web_outcomes)
+        if web_state == "ok" and len(web_outcomes) == 1 and web_outcomes[0].get("detail", "").startswith("Exa:"):
+            web_detail = web_outcomes[0]["detail"]
         if web_cut:
             web_detail = (web_detail + "; " if web_detail else "") + "stopped early on the time budget"
             if web_state == "ok":
@@ -2205,6 +2222,8 @@ def run_idea_check(idea, now, wait, index_rows, note_rows, searcher, labeller, s
             registry_rows.extend(rows)
         phases["registries"] = round(spent() - registry_started, 1)
         state, detail = REGISTRIES.summarise(registry_outcomes, list(registry_sources))
+        if not registry_terms:
+            detail = "No suitable locally generated term; no registry requests sent"
         asked = sum(1 for outcome in registry_outcomes
                     for own in (outcome.get("sources") or {}).values()
                     if own.get("state") != "stopped")
@@ -2234,8 +2253,8 @@ def run_idea_check(idea, now, wait, index_rows, note_rows, searcher, labeller, s
             for row in candidates:
                 if spent() >= RANK_DEADLINE:
                     raise RankingRanOut()
-                vectors.append(_within(embedder.encode, rank_text(row),
-                                       _left(RANK_DEADLINE, spent)))
+                vectors.append(candidate_vector(embedder, row, rank_vectors,
+                                                _left(RANK_DEADLINE, spent)))
         except RankingRanOut:
             ranking = {"state": "unavailable",
                        "detail": "no time left to finish ranking on meaning",
@@ -2271,7 +2290,7 @@ def run_idea_check(idea, now, wait, index_rows, note_rows, searcher, labeller, s
             order = sorted(combined, key=lambda key: (-combined[key], voted.get(key, 0)))
             merged = [by_key[key] for key in order if key in by_key] + \
                      [row for row in merged if row["full_name"].lower() not in set(order)]
-            ranking = {"state": "ok", "detail": "", "candidates": len(candidates),
+            ranking = {"state": "ok", "detail": f"{len(candidates)} candidates ranked on meaning", "candidates": len(candidates),
                        "lifted": lifted}
     elif embedder is not None and candidates:
         ranking = {"state": "unavailable", "detail": "no time left to rank on meaning",
@@ -2524,6 +2543,8 @@ def idea_rows(db_path, query, limit, embedder=None, report=None):
             nearby = meaning_rank(conn, query_vector, embedder.describe(), max(limit, 100))
             report["meaning"], report["meaning_keys"] = len(nearby), set(nearby)
             keys = fuse([word_repos, nearby], limit)
+            report["rank_vectors"] = {}
+        reuse = embedder is not None and _has_table(conn, "repo_hashes")
         repos = []
         for key in keys[:limit]:
             row = conn.execute("SELECT * FROM repos WHERE full_name = ?", (key,)).fetchone()
@@ -2532,6 +2553,19 @@ def idea_rows(db_path, query, limit, embedder=None, report=None):
             repos.append({"full_name": row["full_name"], "description": row["description"],
                           "topics": row["topics"] or "", "sources": row["sources"],
                           "stars": row["stars"]})
+            if reuse:
+                # Same model/revision/dimension checked in meaning_rank. Recreate
+                # the stored fingerprint with exactly the text ranking will send.
+                # Extra library prose or a different display name forces a miss.
+                item = conn.execute("SELECT vector, hash FROM repo_vectors JOIN repo_hashes "
+                                    "USING(key) WHERE key=?", (key,)).fetchone()
+                try:
+                    record = dict(repos[-1], sources=json.loads(row["sources"]),
+                                  library_pages=json.loads(row["library_pages"]))
+                except (ValueError, TypeError):
+                    continue  # Legacy non-JSON metadata: encode this hit fresh.
+                if item and len(item[0]) == 4 * len(query_vector) and repo_hash(record, key) == item[1]:
+                    report["rank_vectors"][key] = (rank_text(repos[-1]), unpack_vector(item[0]))
         return repos, notes
     finally:
         conn.close()
@@ -2543,10 +2577,7 @@ def rank_text(row):
     A star count in the text is a popularity prior dressed up as relevance, and the
     measured fault was small or new repos sinking for having few of them.
     """
-    tail = [part for part in (row.get("description") or "",
-                              f"topics: {row['topics']}" if row.get("topics") else "") if part]
-    name = row.get("full_name") or ""
-    return f"{name}: {', '.join(tail)}" if tail else name
+    return repo_text(row, row.get("full_name") or "")
 
 
 def repo_row(db_path, key):
@@ -2787,11 +2818,15 @@ def main(argv):
         # A hundred rows a call, GitHub's own best-match order, default fields, and
         # a pace the credential can afford: two seconds a call with a search token,
         # six without. The window closes at SEARCH_DEADLINE rather than overrun.
-        searcher = Search(radar, token=search_token(settings), clock=stopwatch,
+        searcher = Search(radar, token=search_token(settings, token), clock=stopwatch,
                           deadline=lambda: clock_started + SEARCH_DEADLINE)
 
         ranker = embedder if settings["meaning.enabled"] else None
         web = open_web(settings)
+        web_terms, web_max = queries, settings["web.max_searches"]
+        if isinstance(web, WEB.ExaSearch):
+            web_terms = [WEB.exa_term(options["idea"], phrase_method, queries)]
+            web_max = min(1, web_max)
         try:
             registries = open_registries(settings)
         except IndexToolError as exc:
@@ -2804,17 +2839,17 @@ def main(argv):
                                 meaning=meaning, queries=queries, phrase_method=phrase_method,
                                 phrases_lane=phrases_lane,
                                 meaning_keys=report.get("meaning_keys"),
+                                rank_vectors=report.get("rank_vectors"),
                                 limit=options["limit"], embedder=ranker,
                                 pool=settings["ranking.pool"],
-                                web_searcher=(lambda query: web.search(query))
-                                if web is not None else None,
-                                web_queries=queries, web_max=settings["web.max_searches"],
+                                web_searcher=web.search if web is not None else None,
+                                web_queries=web_terms, web_max=web_max,
                                 stopwatch=stopwatch, opened=clock_started,
                                 workers=settings["github.search_workers"],
                                 registry_searcher=(lambda query, timeout=None:
                                                    registries.search(query, timeout=timeout))
                                 if registries is not None else None,
-                                registry_max=settings["registries.max_searches"],
+                                registry_max=min(1, settings["registries.max_searches"]),
                                 registry_workers=settings["registries.workers"],
                                 registry_sources=registries.sources if registries else (),
                                 judge=open_judge(settings), judge_top=settings["judge.top"],

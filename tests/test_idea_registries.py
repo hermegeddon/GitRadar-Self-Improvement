@@ -44,8 +44,8 @@ class Answer:
         self.status = status
         self.body = body.encode() if isinstance(body, str) else body
 
-    def read(self):
-        return self.body
+    def read(self, size=None):
+        return self.body[:size]
 
     def __enter__(self):
         return self
@@ -132,7 +132,7 @@ class LaneCase(unittest.TestCase):
                              "output_dir": os.path.join(self.folder, "out")}
         settings["index"] = {"db_path": os.path.join(self.folder, "index.sqlite")}
         settings["meaning"] = {"enabled": False}
-        settings["phrases"] = {"enabled": False}
+        settings["phrases"] = {"enabled": True}
         self.base = settings
         os.makedirs(os.path.join(self.folder, "data"), exist_ok=True)
         env = mock.patch.dict(os.environ, {"GITHUB_TOKEN": "invented-test-value"})
@@ -149,7 +149,11 @@ class LaneCase(unittest.TestCase):
                                   argv=["probe", "--settings", self.settings])
         self.module.write_index(os.path.join(self.folder, "index.sqlite"), {}, [], embedder=None)
 
-    def run_main(self, registries, idea="keep a copy of every page I bookmark"):
+    def run_main(self, registries, idea="keep a copy of every page I bookmark", generated=True):
+        maker = mock.Mock()
+        maker.ask.return_value = {"keywords":["archive bookmarks", "bookmark keeper"] if generated else [], "phrases":[]}
+        maker.error = "offline"
+        self.module.open_phrases = lambda settings: maker
         github = FakeGitHub(search=(200, {"items": [], "total_count": 0}))
         out, err = io.StringIO(), io.StringIO()
 
@@ -159,7 +163,8 @@ class LaneCase(unittest.TestCase):
                 return github(request, timeout=timeout)
             return registries(request, timeout=timeout)
 
-        with mock.patch("urllib.request.urlopen", opener), \
+        with mock.patch.object(self.module.REGISTRIES, "anonymous_opener", return_value=opener, create=True), \
+             mock.patch("urllib.request.urlopen", opener), \
              mock.patch.object(sys, "argv", [str(ROOT / INDEX), "--settings", self.settings]), \
              redirect_stdout(out), redirect_stderr(err):
             code = self.module.main([str(ROOT / INDEX), "idea-check", idea, "--json",
@@ -252,6 +257,19 @@ class RegistriesLaneTests(LaneCase):
 class CapTests(LaneCase):
     """registries.max_searches caps the terms; each term asks every named service once."""
 
+    def test_no_sentence_or_fallback_and_only_one_term(self):
+        self.write(ON)
+        requests = FakeRegistries()
+        for idea, generated in [("my private sentence", False), ("archive bookmarks", False)]:
+            answer = self.run_main(requests, idea, generated)
+            self.assertEqual(lane(answer, "registries")["state"], "unavailable")
+            self.assertEqual(requests.calls, [])
+        self.run_main(requests)
+        self.assertEqual(len(requests.calls), 3)
+        for url, headers in requests.calls:
+            self.assertIn("archive%20bookmarks", url)
+            self.assertEqual(set(headers), {"user-agent", "accept"})
+
     def test_only_the_first_terms_are_asked(self):
         self.write(ON)
         asked = []
@@ -264,10 +282,10 @@ class CapTests(LaneCase):
         answer = self.module.run_idea_check(
             "an idea", self.module.datetime(2026, 12, 10, 12, 0, tzinfo=self.module.timezone.utc),
             False, [], [], lambda query, timeout=None: ([], {"state": "ok"}), lambda *a, **k: None,
-            queries=["one", "two", "three", "four", "five"],
+            queries=["one test", "two test", "three test", "four test", "five test"], phrase_method="model",
             registry_searcher=searcher, registry_max=2, registry_workers=2,
             registry_sources=["crates"])
-        self.assertEqual(sorted(asked), ["one", "two"])
+        self.assertEqual(sorted(asked), ["one test", "two test"])
         self.assertEqual(lane(answer, "registries")["searches"], 2)
 
 

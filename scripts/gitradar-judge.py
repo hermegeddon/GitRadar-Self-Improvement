@@ -14,6 +14,12 @@ machine for the judge's host; the README says so. The token is read from the env
 settings name, sent only to the judge's own address, and never followed through a redirect.
 """
 
+import http.client
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
 import json
 import time
 import urllib.error
@@ -143,3 +149,91 @@ def reorder(rows, scores):
     """
     place = {row["full_name"]: index for index, row in enumerate(rows)}
     return sorted(rows, key=lambda row: (-scores.get(row["full_name"], NEUTRAL), place[row["full_name"]]))
+
+# GitRadar-specific TypeSafe credential is never loaded by the generic judge.
+TYPESAFE_URL = 'https://api.typesafe.ai/v1/systemone'
+TYPESAFE_MODEL = 'jev-1.16.0'
+
+
+def typesafe_key():
+    path = Path.home()/'.config'/'gitradar'/'typesafe.key'
+    folder = path.parent.lstat()
+    if not stat.S_ISDIR(folder.st_mode) or folder.st_uid != os.getuid() or folder.st_mode & 0o077:
+        raise PermissionError
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as fp:
+        info = os.fstat(fp.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise PermissionError
+        key = fp.read(513).decode('ascii').strip()
+    if not key or len(key) > 512 or not key.isprintable() or ' ' in key:
+        raise ValueError
+    return key
+
+
+def typesafe_post(state, count, key):
+    if not 1 <= count <= 10 or len(state.encode()) > 16384:
+        raise ValueError
+    body = json.dumps({'model': TYPESAFE_MODEL, 'state': state,
+                       'questions': {f'r{k}': {'type':'noul', 'instructions':QUESTION.format(k=k)}
+                                     for k in range(1, count+1)}}).encode()
+    # Direct TLS only. No host override, redirects, retries or proxy environment.
+    conn = http.client.HTTPSConnection('api.typesafe.ai', timeout=4)
+    try:
+        conn.request('POST', '/v1/systemone', body, {'Authorization':'Bearer '+key,
+                                                      'Content-Type':'application/json'})
+        response = conn.getresponse()
+        if response.status != 200:
+            raise ValueError
+        raw = response.read(65537)
+    finally:
+        conn.close()
+    if len(raw) > 65536:
+        raise ValueError
+    answers = json.loads(raw)['answers']
+    return [answers[f'r{k}']['noul'] for k in range(1, count+1)]
+
+
+class TypeSafe:
+    def __init__(self, settings):
+        self.valid = all(settings.get('judge.'+k) == v for k,v in {
+            'enabled':True, 'url':TYPESAFE_URL, 'token_env':'TYPESAFE_API_KEY',
+            'model':TYPESAFE_MODEL, 'top':10, 'workers':1, 'batch':10, 'timeout':5}.items())
+
+    def judge(self, idea, rows, seconds, stopwatch=None):
+        def fallback(reason, asked=0):
+            return {}, {'state':'unavailable', 'detail':reason+'; kept local order',
+                        'asked':asked, 'judged':0}
+        if not self.valid or not 1 <= len(rows) <= 10 or seconds <= 0.5:
+            return fallback('TypeSafe settings or budget unavailable')
+        try:
+            state = state_for(idea, rows)
+            if len(state.encode()) > 16384:
+                return fallback('TypeSafe input too large')
+            proc = subprocess.run([sys.executable,'-I',os.path.abspath(__file__),'--typesafe'],
+                                  input=json.dumps([state,len(rows)]), text=True, capture_output=True,
+                                  env={'HOME':str(Path.home()), 'LANG':'C.UTF-8'},
+                                  timeout=min(5,seconds), check=True)
+            values = json.loads(proc.stdout)
+            if values is None:
+                return fallback('TypeSafe key missing or not private')
+            if (not isinstance(values,list) or len(values) != len(rows) or
+                    any(type(v) not in (int,float) or not 0 <= v <= 1 for v in values)):
+                return fallback('Incomplete TypeSafe scores',len(rows))
+            return dict(zip((row['full_name'] for row in rows), values)), {
+                'state':'ok', 'detail':f'TypeSafe Jev judged {len(rows)} top rows',
+                'asked':len(rows), 'judged':len(rows)}
+        except (ValueError, OSError, subprocess.SubprocessError, TypeError, KeyError):
+            return fallback('TypeSafe unavailable or timed out',len(rows))
+
+
+if __name__ == '__main__' and sys.argv[1:] == ['--typesafe']:
+    try:
+        key = typesafe_key()
+    except (OSError, ValueError):
+        print('null')
+    else:
+        try:
+            state, count = json.load(sys.stdin)
+            print(json.dumps(typesafe_post(state, count, key), allow_nan=False))
+        except Exception:
+            sys.exit(1)  # No remote error text, idea or credentials in logs.

@@ -652,7 +652,8 @@ class Studio:
                 "hideWords": list(settings.get("studio.hide_words") or []),
                 "editable": {"radar": bool(self.settings.get("studio.radar_settings_path")) and self.radar_settings() is not None,
                              "own": bool(self.radar.SETTINGS_PATH)},
-                "web": {"enabled": bool(settings.get("web.enabled")) if "web.enabled" in settings else False},
+                "web": {"enabled": bool(settings.get("web.enabled")),
+                        "exa": settings.get("web.url") == "https://api.exa.ai/search"},
                 "agent": Agent(settings).status(), "live": True}
 
     # -- the studio file
@@ -1037,14 +1038,14 @@ LANE_WORDS = {
     "ranking": ("Ordering by closeness", "Put the closest matches first"),
     "phrases": ("Phrase search", "Searched for the different ways people describe this"),
     "github": ("Live GitHub search", "Searched GitHub for the idea right now"),
-    "web": ("Web search", "Searched the open web"),
+    "web": ("Web search", "Searched the web for GitHub repositories"),
     "registries": ("Package registries", "Searched package registries"),
     "judge": ("Decision model", "Checked whether each top result already builds the idea"),
 }
 LANE_CONSEQUENCE = {
     "ranking": "Results are not ordered by how close they are to your idea.",
     "phrases": "Posts and repos that describe this in different words may be missing.",
-    "web": "Products that are not on GitHub were not looked for.",
+    "web": "Additional GitHub repositories may be missing.",
     "github": "Repos GitRadar has never seen were not looked for.",
     "meaning": "Repos that use other words for the same thing may be missing.",
 }

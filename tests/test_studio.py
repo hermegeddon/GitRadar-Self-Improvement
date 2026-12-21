@@ -257,7 +257,7 @@ class CheckTests(StudioCase):
     def test_a_check_answer_becomes_lanes_and_evidence(self):
         record = self.module.check_record(SAMPLE_ANSWER, "screen selection", "prism", "2026-12-11")
         self.assertEqual([l["state"] for l in record["lanes"]], ["ok", "off"])
-        self.assertEqual(record["lanes"][1]["consequence"], "Products that are not on GitHub were not looked for.")
+        self.assertEqual(record["lanes"][1]["consequence"], "Additional GitHub repositories may be missing.")
         rels = [(e["rel"], e["name"], e["inLibrary"]) for e in record["evidence"]]
         self.assertEqual(rels[:3], [("exists", "a/one", True), ("build", "c/mine", True), ("notes", "b/old", False)])
         self.assertEqual(rels[3][0], "asking")

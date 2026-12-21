@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The web lane: a search through the local SlopSearX MCP server.
+"""The web lane: local SlopSearX MCP or one isolated Exa Lite request.
 
 The server speaks MCP over streamable HTTP: initialize, one
 notifications/initialized carrying the session id it answered with, then
@@ -11,6 +11,12 @@ What comes back is search-engine results. Only GitHub *repositories* are rows
 for us: an issue, a gist, a topic page or a profile is not a project.
 """
 
+import http.client
+import re
+import stat
+import sys
+import subprocess
+from pathlib import Path
 import json
 import os
 import urllib.error
@@ -207,3 +213,95 @@ def token_from(settings, environ=None):
     if not name:
         return ""
     return (environ or os.environ).get(name, "") or ""
+
+EXA_URL = 'https://api.exa.ai/search'
+TERM = re.compile(r'[A-Za-z0-9][A-Za-z0-9+#-]{0,19}(?: [A-Za-z0-9][A-Za-z0-9+#-]{0,19}){1,4}')
+
+
+def exa_term(idea, method, queries):
+    """Never use the sentence, a fallback or a URL as a web query."""
+    if method != 'model':
+        return None
+    def words(s):
+        return re.findall(r'\w+', s.casefold())
+    for q in queries or ():
+        if len(q) <= 80 and TERM.fullmatch(q) and words(q) != words(idea):
+            return q
+    return None
+
+
+def exa_key():
+    """Read only the dedicated key, never an agent or shell environment file."""
+    path = Path.home()/'.config'/'gitradar'/'exa.key'
+    folder = path.parent.lstat()
+    if not stat.S_ISDIR(folder.st_mode) or folder.st_uid != os.getuid() or folder.st_mode & 0o077:
+        return None
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as fp:
+        info = os.fstat(fp.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            return None
+        key = fp.read(513).decode('ascii').strip()
+    return key if 0 < len(key) <= 512 and key.isprintable() and ' ' not in key else None
+
+
+def exa_request(query, limit, key):
+    if not key or not TERM.fullmatch(query) or len(query) > 80 or limit < 1:
+        return [], {'state':'unavailable', 'detail':'Exa key or suitable terms unavailable'}
+    limit = min(10, limit)
+    body = json.dumps(dict(query=query, type='lite', includeDomains=['github.com'], numResults=limit))
+    # No proxy, redirects, arbitrary URLs, retries or error-body forwarding.
+    conn = http.client.HTTPSConnection('api.exa.ai', timeout=4)
+    try:
+        conn.request('POST', '/search', body, {'x-api-key':key, 'Content-Type':'application/json'})
+        response = conn.getresponse()
+        if response.status != 200:
+            return [], {'state':'refused', 'detail':f'Exa HTTP {response.status}'}
+        raw = response.read(524289)
+    finally:
+        conn.close()
+    payload = json.loads(raw) if len(raw) <= 524288 else None
+    if not isinstance(payload, dict) or not isinstance(payload.get('results'), list):
+        return [], {'state':'failed', 'detail':'Invalid Exa response'}
+    rows = {}
+    for hit in payload['results'][:limit]:
+        if not isinstance(hit, dict) or not isinstance(hit.get('url'), str):
+            continue
+        match = re.fullmatch(r'https://github\.com/([a-z0-9][a-z0-9-]{0,38})/([a-z0-9_.-]{1,100})/?',
+                             hit['url'].lower().split('#')[0].split('?')[0])
+        if not match or match[1] in NOT_AN_OWNER or not match[2].strip('.'):
+            continue
+        name = match[1] + '/' + match[2]
+        title = str(hit.get('title') or '')[:200]
+        if key in name or key in title:
+            continue
+        rows[name] = dict(full_name=name, description=title, stars=None, sources='web search')
+    return list(rows.values()), {'state':'ok', 'detail':f'Exa: {len(rows)} GitHub repositories'}
+
+
+class ExaSearch:
+    def __init__(self, timeout, limit):
+        self.timeout = min(5, timeout)
+        self.limit = min(10, limit)
+        self.used = False
+
+    def search(self, query, timeout=None):
+        if self.used or not query or not self.timeout or not self.limit:
+            return [], {'state':'unavailable','detail':'No eligible local model terms or budget'}
+        self.used = True
+        try:
+            proc = subprocess.run([sys.executable,'-I',os.path.abspath(__file__),'--exa'],
+                                  input=json.dumps([query,self.limit]), text=True, capture_output=True,
+                                  env={'HOME':str(Path.home()), 'LANG':'C.UTF-8'}, check=True,
+                                  timeout=min(self.timeout, timeout if timeout is not None else 5))
+            return json.loads(proc.stdout)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return [], {'state':'unavailable','detail':'Exa timeout or worker failure'}
+
+
+if __name__ == '__main__' and sys.argv[1:] == ['--exa']:
+    try:
+        term, count = json.loads(sys.stdin.read(256))
+        result = exa_request(term, count, exa_key())
+    except Exception:
+        result = [], {'state':'unavailable','detail':'Exa credential, network or response error'}
+    print(json.dumps(result))
