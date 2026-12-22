@@ -62,7 +62,7 @@ function termText(key) {
   const s = D.score;
   return {
     'idea check': 'An idea check takes one idea and searches your library, GitHub and discussion sites for repos that already do it, parts to build it from, and people asking for it. It takes about half a minute and lists what it could not check.',
-    marks: 'A mark is your verdict on a find: Useful, Tried, Not for me or Already known. One mark per repo, and you can change it. After 100 marks GitRadar starts learning what you like.',
+    marks: 'A mark is your verdict on a find: Useful, Tried, Not for me or Already known. One mark per repo, and you can change it. Useful and Not for me can qualify for training when matched to a prior list.',
     'weekly score': `Once a week GitRadar runs its idea check on a test of ${s.outOf} ideas whose answers are already known. In the latest test the search found a known answer for ${s.latest}; the target is ${s.pass_}.`,
     'pass mark': `The weekly score GitRadar should reach: ${s.pass_} of ${s.outOf}. Below it, the idea check misses too much to rely on.`,
     kind: "GitRadar's guess at what a repo is to you: Plugin or skill, Worth reading, Product idea and so on. It comes from GitRadar's scoring, not from you.",

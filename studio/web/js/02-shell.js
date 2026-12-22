@@ -1,7 +1,7 @@
 /* Shell: router, sidebar, top bar, render loop, event delegation, keyboard. */
 const PLACES = [
   {id: 'home', label: 'Home', icon: 'home', job: 'One glance at today: what is not marked yet, which ideas need you, and how GitRadar is doing.'},
-  {id: 'today', label: "Today's finds", icon: 'finds', job: 'The repos GitRadar picked for you this morning. Give each one a mark: Useful, Tried, Not for me or Already known.'},
+  {id: 'today', label: 'Discoveries', icon: 'finds', job: 'New repos, the review queue and all saved discoveries. Give each one a mark: Useful, Tried, Not for me or Already known.'},
   {id: 'ideas', label: 'Ideas', icon: 'ideas', job: 'Your product ideas, most important first. Open one to see its brief, its evidence, a plan and its history.'},
   {id: 'library', label: 'Library', icon: 'library', job: 'The repos in your library: what each one is, why it matters, its status and its tags.'},
   {id: 'search', label: 'Search', icon: 'search', job: 'Find anything: repos, ideas and notes. Save searches you repeat.'},
@@ -30,7 +30,7 @@ function goBack() {
   go(parent);
 }
 function placeCount(id) {
-  if (id === 'today') return D.finds[D.today].filter(f => !markOf(f.full_name)).length;
+  if (id === 'today') return discoveries('queue').length;
   if (id === 'ideas') return allIdeas().length;
   if (id === 'library') return libraryTotal();
   if (id === 'collections') return S.collections.length;
@@ -139,12 +139,12 @@ const BINDINGS = [
   {scope: 'Everywhere', keys: ['Esc'], label: 'Close the top layer'},
   {scope: 'Everywhere', keys: ['Alt', 'Left'], label: 'Back'},
   {scope: 'Everywhere', keys: ['G', 'then a letter'], label: 'Go to: H home, T finds, I ideas, L library, S search, C collections, N interests, A activity'},
-  {scope: "Today's finds", keys: ['J', 'K'], label: 'Next or previous find'},
-  {scope: "Today's finds", keys: ['1', '2', '3', '4'], label: 'Mark useful, tried, not for me, already known'},
-  {scope: "Today's finds", keys: ['X'], label: 'Select for bulk marking or compare'},
-  {scope: "Today's finds", keys: ['C'], label: 'Compare the selected finds'},
-  {scope: "Today's finds", keys: ['A'], label: 'Add the find to an idea'},
-  {scope: "Today's finds", keys: ['Space'], label: 'Preview the find'},
+  {scope: 'Discoveries', keys: ['J', 'K'], label: 'Next or previous find'},
+  {scope: 'Discoveries', keys: ['1', '2', '3', '4'], label: 'Mark useful, tried, not for me, already known'},
+  {scope: 'Discoveries', keys: ['X'], label: 'Select for bulk marking or compare'},
+  {scope: 'Discoveries', keys: ['C'], label: 'Compare the selected finds'},
+  {scope: 'Discoveries', keys: ['A'], label: 'Add the find to an idea'},
+  {scope: 'Discoveries', keys: ['Space'], label: 'Preview the find'},
   {scope: 'Ideas', keys: ['J', 'K'], label: 'Move through the list'},
   {scope: 'Ideas', keys: ['Enter'], label: 'Open the idea'},
   {scope: 'Ideas', keys: ['N'], label: 'New idea'},

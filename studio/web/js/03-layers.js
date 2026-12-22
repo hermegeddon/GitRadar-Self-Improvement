@@ -106,7 +106,7 @@ function openTour(step = 0) {
   const loop = [
     ['finds', "Every morning GitRadar finds repos on GitHub that match your interests: these are today's finds."],
     ['useful', 'You mark each find: Useful, Tried, Not for me or Already known. One click or one key.'],
-    ['interests', 'After 100 marks GitRadar learns what you like and puts those finds first.'],
+    ['interests', 'Check Activity for qualifying marks and training readiness.'],
     ['ideas', 'You keep your own product ideas in Ideas, in your order of importance.'],
     ['run', 'An idea check searches for repos that already do your idea, parts to build it from and people asking for it.'],
     ['activity', `The weekly score says how well that search works: in a test of ${D.score.outOf} ideas with known answers, it found ${D.score.latest}; the target is ${D.score.pass_}.`],

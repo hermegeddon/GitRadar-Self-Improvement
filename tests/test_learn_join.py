@@ -92,13 +92,13 @@ class DailyListJoinTests(JoinCase):
         self.fixture.add("acme/mixed-case", "useful", NOON)
         self.assertEqual(len(self.join()[0]), 1)
 
-    def test_only_the_top_fifty_lines_are_the_candidates(self):
+    def test_explicit_marks_on_either_side_of_the_first_page_join(self):
         names = [f"a/r{i}" for i in range(60)]
         write_daily(self.lists, "2026-12-05", names)
         self.fixture.add("a/r49", "useful", NOON)
         self.fixture.add("a/r50", "useful", NOON + timedelta(minutes=1))
         joined, lost = self.join()
-        self.assertEqual(([j["repo"] for j in joined], lost), (["a/r49"], 1))
+        self.assertEqual(([j["repo"] for j in joined], lost), (["a/r49", "a/r50"], 0))
 
     def test_a_list_dated_after_the_mark_day_is_ignored(self):
         write_daily(self.lists, "2026-12-09", ["a/one"])

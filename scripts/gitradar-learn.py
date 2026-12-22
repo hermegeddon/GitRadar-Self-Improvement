@@ -5,7 +5,7 @@ Off by default and inert. The idea check reads this file only when learning is
 switched on or impressions are being recorded.
 
 Sahil's rule (07/12): real marks only. A label is a mark Sahil made himself
-(source "idea-check") in a useful or not-useful state. Nothing is seeded,
+(source "idea-check" or "studio") in a useful or not-useful state. Nothing is seeded,
 imported or inferred from pages, plugins, notes or stars, and this script has
 no network code and no way to write a mark.
 """
@@ -24,7 +24,7 @@ SCRIPT_NAME = os.path.basename(__file__)
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 # The judgement calls of the design, kept here in one place so a review sees them.
-MARK_SOURCE = "idea-check"
+MARK_SOURCES = ("idea-check", "studio")
 LABELS = {"useful": 1, "irrelevant": 0}  # "irrelevant" is what the mark command stores for not-useful
 BULK_COUNT = 10
 BULK_SECONDS = 10
@@ -41,7 +41,6 @@ SUPPORT = 5                 # training marks a feature needs before its weight m
 FIT_STEPS, FIT_RATE, FIT_SHRINK = 300, 0.5, 0.1   # fixed: same marks in, same weights out
 RESAMPLES, RESAMPLE_SEED = 1000, 20261207   # the report's interval: fixed, so it never changes between runs
 JOIN_DAYS = 30             # a mark joins a list shown no more than this long before it
-DAILY_CANDIDATES = 50       # the top lines of a saved daily list that count as shown
 IMPRESSION_DAYS = 180       # older impressions are dropped on the next write
 KNOWN_SOURCES = ("library", "radar_lists", "radar_state", "catalog")
 FEATURES = tuple(sorted(["name_match", "stars:0", "stars:1-9", "stars:10-99", "stars:100-999", "stars:1000+",
@@ -62,22 +61,37 @@ def parse_time(text):
     return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
 
 
+class _Verdicts(list):
+    """One verdict per repo, retaining pre-deduplication times for the bulk gate."""
+
+    def __init__(self, marks, event_times):
+        super().__init__(sorted(marks, key=lambda mark: (parse_time(mark["at"]), mark["repo"])))
+        self.event_times = event_times
+
+
 def real_marks(radar):
-    """Sahil's own marks, oldest first: [{repo, label, at}]."""
-    marks = []
+    """Latest explicit binary verdict per repository, oldest verdict first."""
+    latest, event_times = {}, []
     for event in radar.read_outcomes():
-        if event.get("source") != MARK_SOURCE or event.get("state") not in LABELS:
+        if event.get("source") not in MARK_SOURCES or event.get("state") not in LABELS:
             continue
-        at = event.get("first_at")
-        if parse_time(at) is None or not event.get("finding"):
+        at = event.get("last_at") or event.get("first_at")
+        repo = (event.get("finding") or "").strip().lower()
+        when = parse_time(at)
+        if when is None or not repo:
             continue
-        marks.append({"repo": event["finding"], "label": LABELS[event["state"]], "at": at})
-    return sorted(marks, key=lambda mark: (parse_time(mark["at"]), mark["repo"]))
+        event_times.append(when)
+        first = parse_time(event.get("first_at"))
+        if first is not None and first != when:
+            event_times.append(first)
+        if repo not in latest or when >= parse_time(latest[repo]["at"]):
+            latest[repo] = {"repo": repo, "label": LABELS[event["state"]], "at": at}
+    return _Verdicts(latest.values(), event_times)
 
 
 def looks_bulk_written(marks):
     """True when BULK_COUNT marks sit inside BULK_SECONDS: not something a hand does."""
-    times = sorted(parse_time(mark["at"]) for mark in marks)
+    times = sorted(marks.event_times if isinstance(marks, _Verdicts) else (parse_time(m["at"]) for m in marks))
     for index in range(len(times) - BULK_COUNT + 1):
         if (times[index + BULK_COUNT - 1] - times[index]).total_seconds() <= BULK_SECONDS:
             return True
@@ -177,7 +191,8 @@ def record_impression(radar, idea, rows, now, applied=None):
 
 # ── Joining a mark to the list it came from ───────────────────────────
 
-_DAILY_REPO = re.compile(r"^\[REPO\]\s+([A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+)\s*\|(.*)$")
+_DAILY_REPO = re.compile(r"^(?:\[NEW (?:FIND|ACTIVITY)\]\s+)?\[REPO\]\s+"
+                         r"([A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+)\s*\|(.*)$")
 _DAY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
@@ -195,18 +210,56 @@ def read_impressions(radar):
     return sorted(entries, key=lambda pair: pair[0])
 
 
-def daily_list(lists_dir, prefix, day):
-    """One saved daily radar list as an impression: its first lines, in file order."""
-    for name in (f"{prefix}-repos-daily.txt", f"{prefix}-repos.txt"):
+def _manifest_time(path, name, when):
+    """Use the latest known timestamp, not the mtime of a copied archive."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            metadata = json.load(handle)
+        if metadata.get("repos_text", name) != name:
+            return when
+        if metadata.get("collected_at"):
+            collected = parse_time(metadata["collected_at"])
+            if collected is None:
+                return None
+            when = max(when, collected)
+        generation = re.match(r"(\d{8}T\d{12}Z)-daily-", str(metadata.get("generation")))
+        if generation:
+            generated = datetime.strptime(generation[1], "%Y%m%dT%H%M%S%fZ")
+            when = max(when, generated.replace(tzinfo=timezone.utc))
+        return when
+    except FileNotFoundError:
+        return when
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def daily_list(lists_dir, prefix, day, *, earlier_than=None):
+    """Saved rank context for explicit marks; not a record of views."""
+    names = (f"{prefix}-repos-daily.txt", f"{prefix}-repos.txt")
+    for name in (names if earlier_than is None else names[1:]):
         path = os.path.join(lists_dir, day, name)
         if os.path.isfile(path):
             break
     else:
         return None
     candidates = []
+    when = parse_time(day)  # Legacy reports have only the UTC folder date.
     try:
         with open(path, encoding="utf-8", errors="replace") as handle:
-            for line in handle:
+            for number, line in enumerate(handle):
+                if number == 0 and earlier_than is not None:
+                    if not line.startswith("**GitHub Radar**") or "(DAILY)" not in line.upper():
+                        return None
+                if number == 0 and line.startswith("**GitHub Radar**"):
+                    if "(WEEKLY)" in line.upper():
+                        return None
+                    clock = re.search(r"(\d{2}/\d{2}/\d{4} \d{2}:\d{2})", line)
+                    if earlier_than is not None and not clock:
+                        return None
+                    if clock:
+                        when = datetime.strptime(clock[1], "%d/%m/%Y %H:%M").replace(tzinfo=timezone.utc)
+                        if when.date().isoformat() != day or (earlier_than is not None and when >= earlier_than):
+                            return None
                 found = _DAILY_REPO.match(line.rstrip("\n"))
                 if not found:
                     continue
@@ -215,11 +268,14 @@ def daily_list(lists_dir, prefix, day):
                        "stars": int(stars.group(1)) if stars else 0}
                 candidates.append({"repo": found.group(1).lower(), "pos": len(candidates),
                                    "f": features_of(row, "")})
-                if len(candidates) >= DAILY_CANDIDATES:
-                    break
-    except OSError:
+    except (OSError, ValueError):
         return None
-    return {"kind": "daily-list", "day": day, "candidates": candidates}
+    header = when.isoformat()
+    if name == f"{prefix}-repos-daily.txt":
+        when = _manifest_time(os.path.join(lists_dir, day, f"{prefix}-manifest-daily.json"), name, when)
+        if when is None:
+            return None
+    return {"kind": "daily-list", "day": day, "at": when.isoformat(), "header": header, "candidates": candidates}
 
 
 def daily_days(lists_dir):
@@ -239,34 +295,40 @@ def join_marks(radar, settings, marks):
     Returns (joined, lost): joined marks carry {repo, label, at, position, list},
     lost counts the marks with no list to join, which cannot be tested.
     """
-    checks = read_impressions(radar)
-    days = daily_days(settings.get("index.radar_lists_dir"))
-    prefix = settings["output.file_prefix"]
-    cache, joined, lost = {}, [], 0
-    for mark in marks:
-        at = parse_time(mark["at"])
-        floor = at - timedelta(days=JOIN_DAYS)
-        options = [(when, 1, entry) for when, entry in checks if floor <= when <= at]
-        for when, day in days:
-            if floor <= when <= at:
-                options.append((when, 0, day))
-        best = None
-        for when, rank, source in sorted(options, key=lambda option: (option[0], option[1]), reverse=True):
-            if rank == 0:
-                if source not in cache:
-                    cache[source] = daily_list(settings.get("index.radar_lists_dir"), prefix, source)
-                entry = cache[source]
-            else:
-                entry = source
-            positions = {c["repo"]: c["pos"] for c in (entry or {}).get("candidates", [])}
-            if mark["repo"] in positions:
-                best = (entry, positions[mark["repo"]])
-                break
-        if best is None:
-            lost += 1
+    if not marks:
+        return [], 0
+    wanted = {mark["repo"]: parse_time(mark["at"]) for mark in marks}
+    best = {}
+    window = timedelta(days=JOIN_DAYS)
+
+    def consider(when, priority, entry):
+        for candidate in entry["candidates"]:
+            repo = candidate["repo"]
+            if repo not in wanted or not when <= wanted[repo] <= when + window:
+                continue
+            if repo not in best or (when, priority) > best[repo][:2]:
+                best[repo] = (when, priority, entry, candidate["pos"])
+
+    for when, entry in read_impressions(radar):
+        consider(when, 1, entry)
+    lists_dir = settings.get("index.radar_lists_dir")
+    prefixes = dict.fromkeys((settings["output.file_prefix"], "github-radar", "gitradar"))
+    for midnight, day in daily_days(lists_dir):
+        upper = midnight + window + timedelta(days=1)
+        if not any(midnight <= at < upper for at in wanted.values()):
             continue
-        joined.append(dict(mark, position=best[1], list=best[0]))
-    return joined, lost
+        for prefix in prefixes:
+            entry = daily_list(lists_dir, prefix, day)
+            if entry:
+                consider(parse_time(entry["at"]), 0, entry)
+                # A rerun replaces the daily file but the original shared copy
+                # can prove an earlier mark. Never backdate a same-minute mirror.
+                earlier = daily_list(lists_dir, prefix, day, earlier_than=parse_time(entry["header"]))
+                if earlier:
+                    consider(parse_time(earlier["at"]), 0, earlier)
+    joined = [dict(mark, position=best[mark["repo"]][3], list=best[mark["repo"]][2])
+              for mark in marks if mark["repo"] in best]
+    return joined, len(marks) - len(joined)
 
 
 # ── The trainer and the nudge ────────────────────────────────────────
@@ -388,7 +450,8 @@ def assess(real, joined, lost, min_marks):
     useful = sum(1 for mark in joined if mark["label"] == 1)
     report = {"real": len(real), "usable": len(joined), "lost": lost, "useful": useful,
               "not_useful": len(joined) - useful, "train": len(train), "test": len(test),
-              "min_marks": min_marks, "bulk": looks_bulk_written(real), "reasons": []}
+              "min_marks": min_marks, "min_each_class": MIN_EACH_CLASS,
+              "bulk": looks_bulk_written(real), "reasons": []}
     if len(joined) < min_marks:
         report["reasons"].append("marks")
     if min(report["useful"], report["not_useful"]) < MIN_EACH_CLASS:
@@ -417,6 +480,11 @@ def gather(radar):
     real = real_marks(radar)
     joined, lost = join_marks(radar, radar.SETTINGS, real)
     return real, joined, lost
+
+
+def learning_summary(radar):
+    """Read-only aggregate eligibility for Studio and CLI, without outcomes or ideas."""
+    return assess(*gather(radar), radar.SETTINGS["learning.min_marks"])
 
 
 def status_lines(report):
@@ -629,8 +697,7 @@ def main(argv):
     now = datetime.now(timezone.utc)
     try:
         if command == "status":
-            real, joined, lost = gather(radar)
-            report = assess(real, joined, lost, radar.SETTINGS["learning.min_marks"])
+            report = learning_summary(radar)
             report["active"] = load_versions(radar)["active"]
             print(json.dumps(report, indent=2, sort_keys=True) if as_json else "\n".join(status_lines(report)))
         elif command == "train":

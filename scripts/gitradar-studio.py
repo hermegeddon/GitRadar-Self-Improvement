@@ -38,8 +38,6 @@ _RADAR_SCRIPT = os.path.join(_SCRIPT_DIR, "gitradar-discover.py")
 WEB_DIR = os.path.normpath(os.path.join(_SCRIPT_DIR, "..", "studio", "web"))
 ASSET_DIR = os.path.normpath(os.path.join(_SCRIPT_DIR, "..", "studio", "assets"))
 
-FINDS_PER_DAY = 40
-EARLIER_DAYS = 6
 RUN_HISTORY_DAYS = 40
 LIBRARY_LOADED = 600
 STATE_MAX_BYTES = 4_000_000
@@ -122,6 +120,8 @@ def parse_repo_list(path, limit=None):
         for number, line in enumerate(handle):
             if number < 5:
                 head_lines.append(line)
+            if line.startswith("[NEW "):
+                line = re.sub(r"^\[NEW (?:FIND|ACTIVITY)\]\s+", "", line)
             if line.startswith("[REPO] "):
                 if limit and len(rows) >= limit:
                     break
@@ -139,7 +139,7 @@ def parse_repo_list(path, limit=None):
                 current = {"full_name": parts[0], "stars": int(stars) if stars.isdigit() else None,
                            "language": fields.get("lang") or None,
                            "classification": fields.get("classification"), "score": score,
-                           "html_url": fields.get("url"), "description": "", "why": None}
+                           "html_url": "https://github.com/" + parts[0], "description": "", "why": None}
                 rows.append(current)
             elif current is not None and line.startswith("  Description:"):
                 current["description"] = line.split(":", 1)[1].strip()
@@ -148,11 +148,26 @@ def parse_repo_list(path, limit=None):
     return scan_head(head_lines), rows
 
 
-def run_list_file(folder):
-    for name in ("github-radar-repos-daily.txt", "github-radar-repos.txt"):
-        path = os.path.join(folder, name)
-        if os.path.exists(path):
-            return path
+def run_files(folder, prefix, *suffixes):
+    for stem in dict.fromkeys((prefix, "github-radar", "gitradar")):
+        for suffix in suffixes:
+            path = os.path.join(folder, f"{stem}-{suffix}")
+            if os.path.isfile(path):
+                yield path
+
+
+def run_file(folder, prefix, *suffixes):
+    return next(run_files(folder, prefix, *suffixes), None)
+
+
+def run_list_file(folder, prefix="github-radar"):
+    for path in run_files(folder, prefix, "repos-daily.txt", "repos.txt"):
+        try:
+            with open(path, encoding="utf-8", errors="replace") as handle:
+                if "(WEEKLY)" not in handle.readline().upper():
+                    return path
+        except OSError:
+            continue
     return None
 
 
@@ -163,7 +178,7 @@ def todays_finds(data_dir):
     day = (doc.get("collected_at") or "")[:10] or None
     repos.sort(key=lambda r: -(r.get("score") or 0))
     finds = []
-    for r in repos[:FINDS_PER_DAY]:
+    for r in repos:
         finds.append({
             "full_name": r["full_name"], "description": tidy(r.get("description") or ""),
             "stars": r.get("stars"), "forks": r.get("forks"), "language": r.get("language"),
@@ -177,20 +192,28 @@ def todays_finds(data_dir):
 
 def run_days(output_dir):
     try:
-        return sorted(d for d in os.listdir(output_dir) if DAY.match(d))
+        days = []
+        for d in os.listdir(output_dir):
+            if DAY.fullmatch(d):
+                try:
+                    date.fromisoformat(d)
+                except ValueError:
+                    continue
+                days.append(d)
+        return sorted(days)
     except OSError:
         return []
 
 
-def run_record(output_dir, day):
+def run_record(output_dir, day, prefix="github-radar"):
     folder = os.path.join(output_dir, day)
     record = {"date": day, "state": "missing"}
     if not os.path.isdir(folder):
         return record
-    listing = run_list_file(folder)
+    listing = run_list_file(folder, prefix)
     started = None
     for name in sorted(os.listdir(folder)):
-        m = re.search(r"github-radar-\d{4}-\d\d-\d\d-(\d\d)(\d\d)\.html$", name)
+        m = re.fullmatch(rf"(?:{re.escape(prefix)}|github-radar|gitradar)-{day}-(\d\d)(\d\d)\.html", name)
         if m:
             started = f"{m.group(1)}:{m.group(2)}"
     if listing:
@@ -199,7 +222,8 @@ def run_record(output_dir, day):
         record.update(state="ok", started=started, **head)
     else:
         record.update(state="no-list", started=started)
-    manifest = read_json(os.path.join(folder, "github-radar-manifest-daily.json"))
+    manifest_path = run_file(folder, prefix, "manifest-daily.json")
+    manifest = read_json(manifest_path) if manifest_path else None
     if isinstance(manifest, dict):
         budget = manifest.get("search_budget") or {}
         record.update(status=manifest.get("status"), partial=manifest.get("partial"),
@@ -538,6 +562,10 @@ class Studio:
 
     def __init__(self, radar, today=None):
         self.radar = radar
+        spec = importlib.util.spec_from_file_location(
+            "gitradar_learn_for_studio", os.path.join(_SCRIPT_DIR, "gitradar-learn.py"))
+        self.learner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.learner)
         self.settings = radar.SETTINGS
         self.data_dir = radar.DATA_DIR
         self.output_dir = radar.OUTPUT_DIR
@@ -564,32 +592,49 @@ class Studio:
 
     def mark_summary(self):
         summary = self.radar.outcome_summary()
-        return {"count": sum(v for k, v in summary.items() if isinstance(v, int)),
+        try:
+            status = self.learner.learning_summary(self.radar)
+            learning = {key: status[key] for key in (
+                "usable", "useful", "not_useful", "min_marks", "min_each_class", "ready", "reasons")}
+        except (OSError, ValueError, TypeError, KeyError):
+            # An unreadable list must not turn a successfully saved mark into a failed POST.
+            learning = None
+        return {"learning": learning, "count": sum(v for k, v in summary.items() if isinstance(v, int)),
                 "note": "Counted from GitRadar's marks file just now."}
 
     def data(self):
         settings = self.settings
         radar_settings = self.radar_settings() or settings
-        day, finds_today, listed = todays_finds(self.data_dir)
-        today = self.today or day or date.today().isoformat()
-        finds = {today: finds_today}
-        days = run_days(self.output_dir)
-        for d in [d for d in days if d < today][-EARLIER_DAYS:]:
-            listing = run_list_file(os.path.join(self.output_dir, d))
+        prefix = radar_settings["output.file_prefix"]
+        day, details, _ = todays_finds(self.data_dir)
+        # Saved lists define membership consistently across days. Only the latest
+        # scan also has a detailed JSON snapshot; never mix it into another day.
+        finds = {}
+        for d in reversed(run_days(self.output_dir)):
+            if self.today and d > self.today:
+                continue
+            listing = run_list_file(os.path.join(self.output_dir, d), prefix)
             if listing:
-                finds[d] = parse_repo_list(listing, limit=FINDS_PER_DAY)[1]
+                rows = parse_repo_list(listing)[1]
+                finds[d] = [dict(row, topics=[]) for row in rows if REPO_NAME.fullmatch(row["full_name"])]
+        today = self.today or max([*finds, day or ""]) or date.today().isoformat()
+        if today == day:
+            extra = {row["full_name"].lower(): row for row in details}
+            if today in finds:
+                finds[today] = [extra.get(row["full_name"].lower(), row) for row in finds[today]]
+            else:
+                finds[today] = details
+        finds_today = finds.setdefault(today, [])
+        finds = dict(sorted(finds.items(), reverse=True))
         start = date.fromisoformat(today) - timedelta(days=RUN_HISTORY_DAYS - 1)
-        runs = [run_record(self.output_dir, (start + timedelta(days=n)).isoformat())
+        runs = [run_record(self.output_dir, (start + timedelta(days=n)).isoformat(), prefix)
                 for n in range(RUN_HISTORY_DAYS)]
         library = self.library.get(self.library_dir, [f["full_name"] for f in finds_today])
         ideas = read_ideas(self.ideas_dir)
         texts = [(f["full_name"], (f["full_name"] + " " + f["description"] + " "
                                    + " ".join(f["topics"])).lower()) for f in finds_today]
-        listed_texts = []
-        today_list = run_list_file(os.path.join(self.output_dir, today))
-        if today_list:
-            listed_texts = [(r["full_name"], (r["full_name"] + " " + r["description"]).lower())
-                            for r in parse_repo_list(today_list)[1]]
+        listed_texts = [(row["full_name"], (row["full_name"] + " " + row["description"]).lower())
+                        for row in finds_today]
 
         def mentions(word, rows):
             pattern = re.compile(r"(?<![a-z0-9])" + re.escape(word.lower()) + r"(?![a-z0-9])")
@@ -647,7 +692,7 @@ class Studio:
                 "refreshes": library_refreshes(self.library_dir, start.isoformat()) if self.library_dir else [],
                 "library": library["pages"], "libraryTotal": library["total"],
                 "duplicates": library["duplicates"], "ideas": ideas, "check": check,
-                "interests": interests, "settings": config, "score": score, "todayListed": len(listed_texts) or listed,
+                "interests": interests, "settings": config, "score": score, "todayListed": len(listed_texts),
                 "realMarks": self.mark_summary(), "marks": self.marks(),
                 "hideWords": list(settings.get("studio.hide_words") or []),
                 "editable": {"radar": bool(self.settings.get("studio.radar_settings_path")) and self.radar_settings() is not None,

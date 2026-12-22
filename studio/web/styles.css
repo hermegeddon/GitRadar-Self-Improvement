@@ -414,7 +414,25 @@ kbd.key{min-width:22px;height:22px;border-bottom-width:2px;color:var(--ink-2);ba
 .list-more{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 10px 6px;border-top:1px solid var(--line);margin-top:6px}
 /* the selected find and the reading pane share one selection fill */
 .today .list-body .row[aria-selected=true]{background:var(--selected);box-shadow:inset 3px 0 0 var(--accent-ink)}
-.today .pane{padding-top:0}
+.today .pane{padding-top:0;overflow-wrap:anywhere}
+/* Short Desktop panels: let controls scroll rather than squeezing out the rows. */
+.today .list-col{overflow:auto}
+.today .list-body{min-height:min(220px,48vh)}
+.today .list-more{flex-wrap:wrap}
+@media (max-width:1000px){
+  .split.today{grid-template-columns:minmax(314px,48%) minmax(224px,1fr)}
+  .today .list-head{padding:8px}
+  .today .actions{gap:4px}
+  .today .input{min-width:0}
+  .today .help-line{font-size:12px;line-height:16px}
+}
+@media (max-height:660px){
+  .today .list-head{max-height:42vh;overflow:auto;padding:6px}
+  .today .list-head h1,.today .help-line,.today .bulkbar>.muted{display:none}
+  .today .list-head .btn,.today .list-head .seg button{font-size:12px;padding:2px 5px}
+  .today .list-more,.today .bulkbar{margin:0;padding:4px 8px}
+  .today .list-body{min-height:110px}
+}
 .pane-head{background:var(--selected);box-shadow:inset 3px 0 0 var(--accent-ink);margin:0 -32px 0;padding:20px 32px 18px;border-bottom:1px solid var(--line)}
 .pane-head .prose{max-width:780px}
 .list-cols{display:flex;align-items:center;gap:14px;padding:0 10px 6px;color:var(--ink-3);font-size:12px;border-bottom:1px solid var(--line);margin-bottom:4px}

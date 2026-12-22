@@ -49,24 +49,34 @@ S.agent = (S.agent || []).filter(m => !m.pending);
 let saveTimer = null;
 let SYNCED_MARKS = JSON.parse(JSON.stringify(S.marks));
 let SAVE_FAILED = false;
-function syncMarks() {
-  /* Send every mark that differs from what the server last confirmed: a new mark, a change,
-     a clear or an undo all reduce to "this repo now has mark X, and had Y". */
+// Serialize changes so an undo cannot overtake its mark or an old response
+// replace a newer progress count. Re-check the desired state after each POST.
+let marking = false;
+window.addEventListener?.('beforeunload', e => {
+  if (marking) { e.preventDefault(); e.returnValue = true; }
+});
+async function syncMarks() {
+  if (marking) return;
   const keys = new Set([...Object.keys(S.marks), ...Object.keys(SYNCED_MARKS)]);
-  keys.forEach(k => {
-    const now = S.marks[k] ? S.marks[k].m : null, was = SYNCED_MARKS[k] ? SYNCED_MARKS[k].m : null;
-    if (now === was) return;
-    const name = (S.marks[k] || SYNCED_MARKS[k]).name || k;
-    if (now) SYNCED_MARKS[k] = S.marks[k]; else delete SYNCED_MARKS[k];
-    api('POST', '/api/mark', {name, mark: now, undo: was}).then(res => {
-      if (res.marks) D.realMarks = res.marks;
-      render();
-    }).catch(e => {
-      if (was) SYNCED_MARKS[k] = {m: was, name}; else delete SYNCED_MARKS[k];
-      if (was) S.marks[k] = {m: was, name, at: new Date().toISOString()}; else delete S.marks[k];
-      toast('Could not save the mark on ' + name + ': ' + e.message, null); render();
-    });
-  });
+  const k = [...keys].find(key => S.marks[key]?.m !== SYNCED_MARKS[key]?.m);
+  if (!k) return;
+  const prior = SYNCED_MARKS[k], desired = S.marks[k];
+  const name = (desired || prior).name || k;
+  marking = true;
+  try {
+    const res = await api('POST', '/api/mark', {name, mark: desired?.m ?? null, undo: prior?.m ?? null});
+    if (desired) SYNCED_MARKS[k] = desired; else delete SYNCED_MARKS[k];
+    if (res.marks) D.realMarks = res.marks;
+  } catch (e) {
+    if (S.marks[k] === desired) {
+      if (prior) S.marks[k] = prior; else delete S.marks[k];
+    }
+    toast('Could not save the mark on ' + name + ': ' + e.message, null);
+  } finally {
+    marking = false;
+    syncMarks();
+    if (!marking) render();
+  }
 }
 function arrangement() {
   const keep = Object.assign({}, S);
@@ -100,12 +110,18 @@ function evidenceOrigins(i) {
   return c;
 }
 
-/* ---- marks: the owner's real count comes from GitRadar's own marks file, read at build time (read-only) ---- */
-function realMarks() { return D.realMarks && D.realMarks.count != null ? D.realMarks.count : null; }
-function marksTotal() { return realMarks(); }
+/* The learner, not the number of clicks, determines eligibility. */
+function marksTotal() { return D.realMarks?.learning?.usable ?? null; }
 function marksMeter() {
-  const t = marksTotal() || 0; const need = D.settings.learning.min_marks || 100;
-  return `<div class="meter" role="img" aria-label="${t} of ${need} marks"><i style="width:${Math.min(100, 100 * t / need)}%"></i></div><div class="small ink2">${t} of ${need} marks. GitRadar starts learning what you like at ${need}.</div>`;
+  const p = D.realMarks?.learning;
+  if (!p) return '<div class="small ink2">Learning progress unavailable</div>';
+  const need = D.settings.learning.min_marks || 100;
+  const reasons = {marks: 'more qualifying marks needed', classes: 'more balance needed',
+    slice: 'not enough held-out examples', bulk: 'bulk marks detected'};
+  const state = p.ready ? 'Ready to train' : 'Not ready: ' + p.reasons.map(k => reasons[k]).join(', ');
+  return `<div class="meter" role="img" aria-label="${p.usable} of ${need} qualifying marks"><i style="width:${Math.min(100, 100 * p.usable / need)}%"></i></div>
+    <div class="small ink2">${p.usable} of ${need} qualifying marks · ${state}.</div>
+    <div class="small ink2">Useful: ${p.useful} · Not for me: ${p.not_useful} · Minimum ${p.min_each_class} each.</div>`;
 }
 
 /* ---- undo ---- */

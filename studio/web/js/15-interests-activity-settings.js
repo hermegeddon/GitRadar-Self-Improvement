@@ -73,7 +73,7 @@ VIEWS.activity = {
   crumbs() { return []; }, /* the tab row shows the tab; the breadcrumb ends at the place */
   render(r) {
     const tab = r.parts[0] || 'runs';
-    return `<div class="page"><div class="page-head"><div class="titles"><h1>Activity</h1><p class="sub">How GitRadar is doing: did this morning's run work, what reached your library, how well the idea check searches, and how close you are to 100 marks.</p></div></div>
+    return `<div class="page"><div class="page-head"><div class="titles"><h1>Activity</h1><p class="sub">How GitRadar is doing: did this morning's run work, what reached your library, how well the idea check searches, and which marks qualify for learning.</p></div></div>
       <nav class="tabs" role="tablist" aria-label="Activity">${ACT_TABS.map(t => `<a role="tab" href="#/activity/${t.id}" aria-selected="${t.id === tab}">${t.label}</a>`).join('')}</nav>
       ${({runs: actRuns, library: actLibrary, scores: actScores, marks: actMarks}[tab] || actRuns)()}</div>`;
   },
@@ -109,10 +109,10 @@ function actScores() {
 function actMarks() {
   const list = Object.values(S.marks).sort((a, b) => b.at.localeCompare(a.at)); const c = list.length;
   const by = Object.fromEntries(MARKS.map(m => [m.id, list.filter(x => x.m === m.id).length]));
-  const t = marksTotal();
-  return `<div style="max-width:820px"><div class="section-head"><h2>Marks towards learning</h2>${tip('marks')}</div><div class="scorebig" style="margin-top:4px">${t || 0} of ${D.settings.learning.min_marks || 100}</div>
+  return `<div style="max-width:820px"><div class="section-head"><h2>Marks towards learning</h2>${tip('marks')}</div>
     ${marksMeter()}
-    <p class="ink2">After ${D.settings.learning.min_marks || 100} marks GitRadar starts putting first the kind of finds you marked useful. Learning is ${D.settings.learning.enabled ? 'on' : 'off until then'}. Marks are kept in GitRadar's own marks file, so marks made anywhere count here.</p>
+    <p class="ink2">Only Useful and Not for me marks matched to a prior list count, once per repository. Training and activation are separate steps. Idea Check learning is ${D.settings.learning.enabled ? 'enabled' : 'off'}.</p>
+    <h3>All current marks</h3>
     <table class="table" style="max-width:420px"><tbody>${MARKS.map(m => `<tr><td>${icon(m.icon)} ${m.label}</td><td class="num">${by[m.id]}</td></tr>`).join('')}</tbody></table>
     <section class="section" style="margin-top:16px"><h2 style="margin-bottom:6px">${labelCount('Your marks, newest first', c)}</h2>${list.length ? list.slice(0, 30).map(x => `<div class="row dense" data-href="${repoHref(x.name)}"><div class="main"><div class="t" style="font-size:13px">${esc(x.name)}</div></div><span class="mark-word">${MARK[x.m].label}</span><span class="meta">${new Date(x.at).toTimeString().slice(0, 5)}</span><button class="btn ghost sm" data-act="mark-clear" data-name="${attr(x.name)}">Clear</button></div>`).join('') : `<p class="muted">${EMPTY} Open <a href="#/today">Today's finds</a> and press 1 to 4 on each find.</p>`}</section></div>`;
 }
@@ -179,7 +179,7 @@ function setPrivacy() {
   const need = D.settings.learning.min_marks || 100;
   return `<h2>Privacy</h2>
     <div class="set-row"><div class="main"><strong>Remember what idea checks showed</strong><span class="muted">Keeps a private record of what each idea check showed, so learning can tell "not marked" from "not seen".</span></div>${tog(S.settings.impressions, 'set-imp', 'imp', 'Remember what idea checks showed', !D.editable.own)}</div>
-    <div class="set-row"><div class="main"><strong>Learn from my marks</strong><span class="muted">Starts after ${need} marks. You have ${marksTotal() || 0}.</span></div><span class="ink2">${D.settings.learning.enabled ? 'On' : `Off until ${need}`}</span></div>
+    <div class="set-row"><div class="main"><strong>Learn from my marks</strong><span class="muted">${marksTotal() ?? "—"} of ${need} qualifying marks. Training is manual.</span></div><span class="ink2">${D.settings.learning.enabled ? 'On' : 'Off'}</span></div>
     <div class="set-row"><div class="main"><strong>Ask agent sees only what is in scope</strong><span class="muted">The agent gets the repo, idea or collection named at the top of its panel, not your whole list of finds and ideas.</span></div>${tog(S.settings.agentScopeOnly, 'set-scope', 'scope', 'Ask agent sees only what is in scope')}</div>
     <div class="set-row"><div class="main"><strong>Posts kept for "people asking"</strong><span class="muted">Older posts are ignored by the idea check.</span></div><span class="ink2">${D.settings.demandWindow} days</span></div>
     <p class="muted small" style="margin-top:12px">Everything GitRadar keeps stays on this machine. GitHub sees only the searches; a notes model, if set, sees the find summaries sent to it.</p>`;

@@ -117,14 +117,60 @@ class StudioCase(unittest.TestCase):
 
 
 class DataTests(StudioCase):
-    def test_todays_finds_are_the_runs_best_forty_from_the_radars_own_file(self):
+    def test_custom_daily_lists_and_legacy_history_are_complete(self):
+        self.radar.SETTINGS["output.file_prefix"] = "custom.1"
+        day = os.path.join(self.runs, "2026-12-10")
+        write(os.path.join(day, "custom.1-repos-daily.txt"),
+              "".join(f"[REPO] owner/repo{i} | score:90\n" for i in range(1, 302)))
+        write(os.path.join(day, "custom.1-manifest-daily.json"), '{"status":"complete"}')
+        write(os.path.join(day, "custom.1-2026-12-10-0630.html"), "")
+        write(os.path.join(self.runs, "2025-11-01", "github-radar-repos.txt"),
+              "[REPO] older/tool | stars:1\n")
+        data = self.studio.data()
+        self.assertEqual(len(data["finds"][data["today"]]), 301)
+        self.assertEqual(data["finds"][data["today"]][0]["topics"], ["agent"])
+        self.assertEqual(data["finds"]["2025-11-01"][0]["topics"], [])
+        self.assertEqual(data["runs"][-1]["started"], "06:30")
+        self.assertEqual(data["runs"][-1]["status"], "complete")
+
+    def test_todays_finds_fall_back_to_all_json_rows_without_a_list(self):
+        os.unlink(os.path.join(self.runs, "2026-12-10", "github-radar-repos-daily.txt"))
         data = self.studio.data()
         self.assertEqual(data["today"], "2026-12-10")
         self.assertEqual(data["now"], date.today().isoformat())  # the run's day and the real day can differ
         finds = data["finds"]["2026-12-10"]
-        self.assertEqual(len(finds), 40)
+        self.assertEqual(len(finds), 45)
         self.assertEqual(finds[0]["full_name"], "owner/repo1")
         self.assertNotIn("\u2014", finds[0]["why"])
+
+    def test_unsuitable_custom_list_does_not_hide_legacy_daily(self):
+        day = os.path.join(self.runs, "2026-12-09")
+        custom = os.path.join(day, "custom-repos.txt")
+        write(custom, "Radar (WEEKLY)\n")
+        expected = os.path.join(day, "github-radar-repos-daily.txt")
+        with self.subTest("weekly"):
+            self.assertEqual(self.module.run_list_file(day, "custom"), expected)
+        with self.subTest("unreadable"):
+            from unittest.mock import patch
+            def read(path, **kwargs):
+                if path == custom:
+                    raise PermissionError(path)
+                return open(path, **kwargs)
+            with patch.object(self.module, "open", read, create=True):
+                self.assertEqual(self.module.run_list_file(day, "custom"), expected)
+
+    def test_legacy_weekly_is_not_a_daily_scan_and_badges_are_supported(self):
+        write(os.path.join(self.runs, "2026-12-08", "gitradar-repos.txt"),
+              "**GitHub Radar** · 08/12/2026 07:00 (WEEKLY)\n[REPO] old/weekly | stars:5\n")
+        write(os.path.join(self.runs, "2026-12-07", "gitradar-repos.txt"),
+              "[NEW FIND] [REPO] old/tool | score:95 | url:javascript:invalid\n")
+        finds = self.studio.data()["finds"]
+        self.assertNotIn("2026-12-08", finds)
+        self.assertEqual(finds["2026-12-07"][0]["html_url"], "https://github.com/old/tool")
+
+    def test_invalid_folder_cannot_become_latest_run(self):
+        write(os.path.join(self.runs, "9999-99-99", "gitradar-repos.txt"), "[REPO] bad/day\n")
+        self.assertNotIn("9999-99-99", self.module.run_days(self.runs))
 
     def test_earlier_days_come_from_the_run_folders(self):
         data = self.studio.data()
@@ -154,7 +200,7 @@ class DataTests(StudioCase):
     def test_interest_words_are_counted_against_today(self):
         interest = self.studio.data()["interests"][0]
         self.assertEqual(interest["word"], "agent")
-        self.assertEqual(len(interest["finds"]), 40)
+        self.assertEqual(interest["finds"], ["owner/repo1"])
 
     def test_a_missing_score_file_is_unknown_not_zero(self):
         self.assertIsNone(self.studio.data()["score"]["latest"])
@@ -179,6 +225,23 @@ class DataTests(StudioCase):
 
 
 class MarkTests(StudioCase):
+    def test_progress_requires_evidence_and_binary_marks(self):
+        self.radar.SETTINGS["index.radar_lists_dir"] = self.runs
+        path = os.path.join(self.runs, date.today().isoformat(), "gitradar-repos-daily.txt")
+        write(path, "".join(f"[REPO] sample/r{i} | stars:5\n" for i in range(200)))
+        self.studio.mark("sample/other", "useful")
+        self.studio.mark("sample/r1", "tried")
+        result = self.studio.mark("sample/r180", "notforme")["marks"]
+        self.assertEqual(result["count"], 3)
+        progress = result.get("learning", {})
+        self.assertEqual(progress.get("usable"), 1)
+        self.assertEqual(progress["not_useful"], 1)
+        self.assertFalse(progress["ready"])
+        self.assertNotIn("sample", json.dumps(progress))
+        self.assertEqual(self.studio.data()["realMarks"], result)
+        cleared = self.studio.mark("sample/r180", None, undo_of="notforme")
+        self.assertEqual(cleared["marks"]["learning"]["usable"], 0)
+
     def test_a_mark_goes_through_the_radars_recorder(self):
         answer = self.studio.mark("owner/repo1", "notforme")
         self.assertEqual(answer["mark"], "notforme")
