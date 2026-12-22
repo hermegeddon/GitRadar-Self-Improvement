@@ -161,4 +161,11 @@ const names = a => Array.from(a.html.matchAll(/data-act="today-sel" data-name="(
   a.open('view=all&day=constructor');
   assert.equal(names(a).length, 4);
 }
+{
+  const a = app({[latest]: [{...row('a/scaled', 95.12), original_score: 100}, row('a/lower', 94.09)]});
+  a.open();
+  assert.match(a.html, /Score 95\.12/);
+  assert.match(a.html, /Rescored.*100\.00/);
+  assert.match(a.html, /Score 94\.09/);
+}
 console.log('Discovery views passed');

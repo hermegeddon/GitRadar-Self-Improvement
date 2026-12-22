@@ -153,12 +153,12 @@ def stars_score(stars):
     # log10(stars+1) * 5, capped at 20
     return min(20.0, math.log10(stars + 1) * 5)
 
-def recency_score(created_at_str):
+def recency_score(created_at_str, *, as_of=None):
     """Score based on how recent the repo is."""
     created_at = parse_date(created_at_str)
     if not created_at:
         return 0.0
-    now = datetime.now(timezone.utc)
+    now = as_of or datetime.now(timezone.utc)
     days_old = (now - created_at).days
     if days_old < 7:
         return 15.0
@@ -210,12 +210,12 @@ def topic_bonus_score(topics, stack):
             return float(stack["topic_bonus"])
     return 0.0
 
-def compute_score(repo, stack):
+def raw_score(repo, stack, *, as_of=None):
     """Compute the total score for a repo."""
     # Stars — None means unknown, and contributes no star score.
     s_score = stars_score(repo.get("stars"))
     # Recency
-    r_score = recency_score(repo.get("created_at", ""))
+    r_score = recency_score(repo.get("created_at", ""), as_of=as_of)
     # Language
     l_score = language_score(repo.get("language"), stack)
     # Framework
@@ -227,9 +227,33 @@ def compute_score(repo, stack):
     # Topic bonus
     t_score = topic_bonus_score(repo.get("topics", []), stack)
     
-    total = s_score + r_score + l_score + f_score + d_score + lic_score + t_score
-    # Clamp between 0 and 100
-    return max(0.0, min(100.0, total))
+    return s_score + r_score + l_score + f_score + d_score + lic_score + t_score
+
+
+def stack_ceiling(stack):
+    """Maximum of the seven components, independent of today's result set."""
+    def peak(key):
+        return max((float(v) for v in stack[key].values() if isinstance(v, (int, float))
+                    and math.isfinite(v) and v > 0), default=0.0)
+    topic = max(0.0, float(stack["topic_bonus"])) if stack["ecosystem_keywords"] else 0.0
+    # Same addition order as raw_score, including fractional preferences.
+    return 20.0 + 15.0 + peak("languages") + peak("frameworks") + 10.0 + peak("license_preferences") + topic
+
+
+def scale_score(total, ceiling):
+    """Keep the existing bands. Compress only the part above ADOPT's floor."""
+    if total <= 80 or ceiling < 100:
+        return max(0.0, min(100.0, total))
+    if total >= ceiling:
+        return 100.0
+    if ceiling == 100:
+        return min(99.99, total)
+    # The list and JSON use hundredths. Never round a near miss to perfect.
+    return min(99.99, 80.0 + 20.0 * (total - 80.0) / (ceiling - 80.0))
+
+
+def compute_score(repo, stack, *, as_of=None):
+    return scale_score(raw_score(repo, stack, as_of=as_of), stack_ceiling(stack))
 
 def classify_repo(score):
     """Classify repo based on score."""

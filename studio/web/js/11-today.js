@@ -133,7 +133,7 @@ VIEWS.today = {
             <label class="check" title="Tick"><input type="checkbox" data-change="today-check" data-name="${attr(f.full_name)}" ${TODAY_UI.checked.has(f.full_name) ? 'checked' : ''} aria-label="Select ${attr(f.full_name)}"></label>
             <span class="rk">${f.pos}</span>
             <div class="main"><div class="t" data-peek="${attr(f.full_name)}">${esc(f.full_name)}</div><div class="d" data-clamp>${esc(f.description || '')}</div></div>
-            <div style="display:flex;flex-direction:column;align-items:flex-end;gap:2px"><span class="meta">${f.stars != null ? n(f.stars) + ' stars' : ''}</span>${m ? `<span class="mark-word ${m}">${icon(MARK[m].icon)}${MARK[m].label}</span>` : ''}</div></div>`; }).join('')
+            <div style="display:flex;flex-direction:column;align-items:flex-end;gap:2px"><span class="meta">${stackPoints(f)}</span><span class="meta">${f.stars != null ? n(f.stars) + ' stars' : ''}</span>${m ? `<span class="mark-word ${m}">${icon(MARK[m].icon)}${MARK[m].label}</span>` : ''}</div></div>`; }).join('')
             : `<p class="muted" style="padding:12px">${!all.length ? view === 'queue' ? 'Review queue is empty.' : 'No discoveries in this view.' : 'No discoveries match these filters.'}
               ${all.length || (view === 'queue' && (TODAY_UI.lang || TODAY_UI.kind)) ? '<button class="btn sm" data-act="today-reset">Clear filters</button>' : ''}</p>`}
         </div>
@@ -141,6 +141,9 @@ VIEWS.today = {
       <div class="pane" data-scroll="todaypane-${attr(TODAY_UI.sel)}">${findPane(selected, list.length)}</div></div>`;
   },
 };
+function stackPoints(f) {
+  return Number.isFinite(f.score) ? 'Score ' + f.score.toFixed(2) : '';
+}
 function findPane(row, total) {
   if (!row) return '<p class="muted">Pick a find on the left.</p>';
   const name = row.full_name; const m = markOf(name);
@@ -148,7 +151,8 @@ function findPane(row, total) {
   const text = repoText(f);
   const hits = interestHits(text); const ideas = ideaMatches(text); const slug = mainSlug(f);
   const inIdeas = allIdeas().filter(i => ideaEvidence(i).some(e => repoKey(e.name) === repoKey(name)));
-  return `<div class="pane-head"><div class="muted small">Find ${row.pos} of ${total} · First seen ${fdate(row.first)}</div>
+  return `<div class="pane-head"><div class="muted small">Find ${row.pos} of ${total} · First seen ${fdate(row.first)}${stackPoints(row) ? ' · ' + stackPoints(row) : ''}</div>
+    ${Number.isFinite(row.original_score) ? `<div class="small ink2">Rescored with the current stack at scan time · saved score ${row.original_score.toFixed(2)}</div>` : ''}
     <h1 style="margin:2px 0 6px">${esc(f.full_name)}</h1>
     <p class="prose" style="margin:0">${esc(f.description || 'No description.')}</p></div>
   <div style="max-width:780px">

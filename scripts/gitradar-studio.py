@@ -19,6 +19,8 @@ served with, and every request must name this server as its host, so another web
 in the same browser cannot write through it.
 """
 
+import hashlib
+import io
 import html
 import importlib.util
 import json
@@ -113,10 +115,11 @@ def scan_head(lines):
     return head
 
 
-def parse_repo_list(path, limit=None):
+def parse_repo_list(path, limit=None, *, snapshot=None):
     """A run's repo list file: (header counts, rows in the order the run listed them)."""
     rows, current, head_lines = [], None, []
-    with open(path, encoding="utf-8", errors="replace") as handle:
+    with (open(path, encoding="utf-8", errors="replace") if snapshot is None else
+          io.StringIO(snapshot.decode("utf-8", errors="replace"))) as handle:
         for number, line in enumerate(handle):
             if number < 5:
                 head_lines.append(line)
@@ -171,9 +174,79 @@ def run_list_file(folder, prefix="github-radar"):
     return None
 
 
+def projected_scores(radar, folder, prefix, day):
+    """Read-only view of a fully reproducible, pre-scaling daily generation.
+
+    No reconstruction from list-only history. The first new-scale scan fails
+    the old-score check and uses its actual published values instead.
+    """
+    try:
+        manifest = read_json(os.path.join(folder, prefix + "-manifest-daily.json"))
+        if not manifest or manifest.get("status") != "complete" or manifest.get("partial"):
+            return None
+        listing = run_list_file(folder, prefix)
+        if not listing or manifest["repos_text"] != os.path.basename(listing):
+            return None
+        with open(listing, "rb") as handle:
+            report = handle.read()
+        if hashlib.sha256(report).hexdigest() != manifest["repos_text_sha256"]:
+            return None
+        saved = parse_repo_list(listing, snapshot=report)[1]
+        if not all(REPO_NAME.fullmatch(f["full_name"]) for f in saved):
+            return None
+        with open(os.path.join(radar.DATA_DIR, "discoveries-daily.json"), "rb") as handle:
+            raw = handle.read()
+        if hashlib.sha256(raw).hexdigest() != manifest["discoveries_sha256"]:
+            return None
+        doc = json.loads(raw)
+        when = datetime.fromisoformat(doc["collected_at"].replace("Z", "+00:00"))
+        if (when.tzinfo is None or when.date().isoformat() != day or manifest["date"] != day
+                or doc["mode"] != "daily" or manifest["mode"] != "daily"
+                or doc["collected_at"] != manifest["collected_at"]
+                or len(doc["repos"]) != manifest["repos_found"] or len(saved) != manifest["repos_listed"]):
+            return None
+        details = {row["full_name"]: row for row in _snapshot_finds(doc)[1]}
+        scorer = radar._load_score_module()
+        stack = scorer.load_stack()
+        ceiling = scorer.stack_ceiling(stack)
+        if ceiling <= 100:
+            return None
+        required = {"stars", "created_at", "language", "topics", "description", "license"}
+        projected = {}
+        for repo in doc["repos"]:
+            if repo["score_source"] != "config/stack.json" or not required.issubset(repo):
+                return None
+            points = scorer.raw_score(repo, stack, as_of=when)
+            old = round(max(0.0, min(100.0, points)), 2)
+            score = round(scorer.scale_score(points, ceiling), 2)
+            label = scorer.classify_repo(score)
+            if repo["score"] != old or repo["classification"] != label:
+                return None
+            if label != "NOISE":
+                projected[repo["full_name"]] = (old, label, score)
+        if set(projected) != {f["full_name"] for f in saved} or len(projected) != len(saved):
+            return None
+        result = []
+        for row in saved:
+            old, label, score = projected[row["full_name"]]
+            detail = details[row["full_name"]]
+            if any(f["score"] != old or f["classification"] != label for f in (row, detail)):
+                return None
+            result.append(dict(detail, score=score, original_score=old,
+                               why=f"{radar.CLASSIFICATION_REASONS[label]} (score {score:.2f}, {label})"))
+        if any(f["score"] != f["original_score"] for f in result):
+            return sorted(result, key=lambda f: -f["score"])
+    except (OSError, KeyError, TypeError, ValueError, AttributeError, ArithmeticError):
+        pass  # Unavailable or incomplete evidence: keep the original scan.
+    return None
+
+
 def todays_finds(data_dir):
     """The latest daily run's best finds, from the radar's own discoveries file."""
-    doc = read_json(os.path.join(data_dir, "discoveries-daily.json"), {}) or {}
+    return _snapshot_finds(read_json(os.path.join(data_dir, "discoveries-daily.json"), {}) or {})
+
+
+def _snapshot_finds(doc):
     repos = [r for r in doc.get("repos") or [] if isinstance(r, dict) and r.get("full_name")]
     day = (doc.get("collected_at") or "")[:10] or None
     repos.sort(key=lambda r: -(r.get("score") or 0))
@@ -621,7 +694,10 @@ class Studio:
         if today == day:
             extra = {row["full_name"].lower(): row for row in details}
             if today in finds:
-                finds[today] = [extra.get(row["full_name"].lower(), row) for row in finds[today]]
+                preview = None
+                if radar_settings["scoring.engine"] == "stack":
+                    preview = projected_scores(self.radar, os.path.join(self.output_dir, day), prefix, day)
+                finds[today] = preview or [extra.get(row["full_name"].lower(), row) for row in finds[today]]
             else:
                 finds[today] = details
         finds_today = finds.setdefault(today, [])
