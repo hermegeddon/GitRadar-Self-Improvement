@@ -26,6 +26,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 STATE_PATH_NAMES = (
     "DATA_DIR",
+    "SIGNALS_DB_FILE",
+    "LOCAL_INSTALLS_CACHE_FILE",
     "CACHE_FILE",
     "OUTPUT_FILE",
     "METRICS_FILE",

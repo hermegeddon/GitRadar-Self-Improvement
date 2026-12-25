@@ -22,7 +22,7 @@
   },
   "scoring": {
     "engine": "stack",
-    "stack_path": "stack.json",
+    "stack_path": "",
     "relevance_words": {
       "high": [
         "mcp server",

@@ -28,7 +28,8 @@ PRIVATE_DIGESTS = {
 }
 GENERIC_NAMES = {
     "runner", "ubuntu", "root", "admin", "user", "test", "home", "default",
-    "localhost", "github", "actions",
+    "localhost", "github", "actions", "desktop", "laptop", "local", "localdomain",
+    "lan", "macbook", "workstation", "server",
 }
 WORDS = re.compile(r"[^\W_]+")
 PATTERNS = {
@@ -48,8 +49,9 @@ STUDIO_FIXTURES = {
 
 
 def private_identifiers():
-    values = [socket.gethostname(), Path.home().name]
-    values.extend(os.environ.get(key, "") for key in ("USER", "LOGNAME", "USERNAME", "HOSTNAME", "COMPUTERNAME"))
+    hosts = (socket.gethostname(), os.environ.get("HOSTNAME", ""), os.environ.get("COMPUTERNAME", ""))
+    values = [Path.home().name]
+    values.extend(os.environ.get(key, "") for key in ("USER", "LOGNAME", "USERNAME"))
     values.extend(os.environ.get("GITRADAR_PRIVATE_ALIASES", "").split(","))
     try:
         values.append(getpass.getuser())
@@ -61,13 +63,20 @@ def private_identifiers():
             values.extend((account.pw_name, account.pw_gecos.partition(",")[0]))
         except (KeyError, OSError):
             pass
-    return {word for value in values for word in WORDS.findall(value.lower())
-            if len(word) >= 4 and word not in GENERIC_NAMES}
+    identifiers = {word for value in values for word in WORDS.findall(value.lower())}
+    for host in hosts:
+        host = host.strip().lower()
+        identifiers.update((host, host.partition(".")[0]))
+    return {name for name in identifiers if len(name) >= 4 and name not in GENERIC_NAMES}
 
 
 def violations(path, text, identifiers, digests=PRIVATE_DIGESTS):
-    words = set(WORDS.findall(text.lower()))
-    if words & identifiers or any(hashlib.sha256(word.encode()).hexdigest() in digests for word in words):
+    folded = text.lower()
+    words = set(WORDS.findall(folded))
+    # Keep compound hosts intact so shared labels and suffixes never become private words.
+    host_match = any(re.search(rf"(?:^|[\W_]){re.escape(name)}(?=$|[\W_])", folded)
+                     for name in identifiers if not name.isalnum() and name in folded)
+    if host_match or words & identifiers or any(hashlib.sha256(word.encode()).hexdigest() in digests for word in words):
         yield "private-identifier"
     for rule, pattern in PATTERNS.items():
         if pattern.search(text):
@@ -96,44 +105,92 @@ def git_files(*args):
     return [os.fsdecode(name) for name in listing.split(b"\0") if name]
 
 
-def tracked_bytes(name):
+def read_tracked(name):
+    """Return file bytes or link text, without traversing a linked parent."""
     path = ROOT
     for part in Path(name).parts:
         path /= part
-        if path.is_symlink():
-            return None
+        if os.path.islink(path):
+            return os.readlink(path)
     return path.read_bytes()
+
+
+def tracked_failures(name, identifiers):
+    path_rules = set(violations(name, name, identifiers))
+    # The filename itself can contain the credential that triggered the rule.
+    label = "<redacted>" if path_rules else name
+    for rule in path_rules:
+        yield f"{label}:{rule}"
+    try:
+        data = read_tracked(name)
+    except OSError:
+        yield f"{label}:unreadable"
+        return
+    if isinstance(data, str):
+        text = data
+    elif data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = data.decode("utf-16", errors="replace")
+    elif b"\0" in data:
+        return
+    else:
+        text = data.decode("utf-8", errors="replace")
+    for rule in violations(name, text, identifiers):
+        yield f"{label}:{rule}"
 
 
 class PublicHygieneTests(unittest.TestCase):
     def test_public_stack_is_unchanged(self):
-        data = tracked_bytes("config/stack.json")
-        if data is None or hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest() != STACK_SHA256:
+        data = read_tracked("config/stack.json")
+        if not isinstance(data, bytes) or hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest() != STACK_SHA256:
             self.fail("config/stack.json:canonical-digest")
 
     def test_tracked_files(self):
         identifiers = private_identifiers()
         failures = set()
         for name in git_files():
-            try:
-                data = tracked_bytes(name)
-            except OSError:
-                failures.add(f"{name}:unreadable")
-                continue
-            if data is None or b"\0" in data:
-                continue
-            text = data.decode("utf-8", errors="replace")
-            failures.update(f"{name}:{rule}" for rule in violations(name, text, identifiers))
+            failures.update(tracked_failures(name, identifiers))
         if failures:
             self.fail("\n".join(sorted(failures)))
 
     def test_no_unignored_config(self):
         names = git_files("--others", "--exclude-standard", "--", "config/")
         if names:
-            self.fail("\n".join(f"{name}:untracked-config" for name in names))
+            identifiers = private_identifiers()
+            labels = ["<redacted>" if any(violations(name, name, identifiers)) else name for name in names]
+            self.fail("\n".join(f"{label}:untracked-config" for label in labels))
 
 
 class ScannerTests(unittest.TestCase):
+    def test_compound_hosts_do_not_flag_generic_words(self):
+        desktop = "DESKTOP-" + "1234"
+        host = "my" + "host"
+        with (patch.object(socket, "gethostname", return_value=desktop),
+              patch.dict(os.environ, HOSTNAME=host + ".local", COMPUTERNAME=desktop)):
+            identifiers = private_identifiers()
+        self.assertTrue({desktop.lower(), host, host + ".local"} <= identifiers)
+        self.assertFalse(list(violations("example", "desktop local 1234", identifiers)))
+        for sample in (host, desktop.lower(), host + ".local"):
+            self.assertEqual(list(violations("example", sample, identifiers)), ["private-identifier"])
+
+    def test_sensitive_path_is_scanned_and_redacted_even_for_binary_files(self):
+        name = "docs/ghp_" + "Z" * 36 + ".bin"
+        with patch.object(Path, "read_bytes", return_value=b"\0"):
+            self.assertEqual(list(tracked_failures(name, set())), ["<redacted>:github-token"])
+
+    def test_link_target_is_scanned_without_opening_it(self):
+        target = "../ghp_" + "Z" * 36
+        with (patch.object(os.path, "islink", return_value=True),
+              patch.object(os, "readlink", return_value=target),
+              patch.object(Path, "read_bytes", side_effect=AssertionError("followed link"))):
+            self.assertEqual(list(tracked_failures("link", set())), ["link:github-token"])
+
+    def test_utf16_byte_order_marks_precede_binary_detection(self):
+        marker = "ghp_" + "Z" * 36
+        for encoding in ("utf-16-le", "utf-16-be"):
+            data = ("\ufeff" + marker).encode(encoding)
+            with patch.object(Path, "read_bytes", return_value=data):
+                self.assertEqual(list(tracked_failures("sample", set())), ["sample:github-token"])
+
     def test_credentials_and_private_networks(self):
         samples = {
             "github-token": "ghp_" + "Z" * 36,

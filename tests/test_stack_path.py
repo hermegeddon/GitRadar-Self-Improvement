@@ -72,6 +72,15 @@ class StackLoaderTests(StackCase):
             self.stack.write_text('{"topic_bonus": 1}', encoding="utf-8")
             self.assertEqual(self.score.load_stack()["topic_bonus"], 1)
 
+    def test_unknown_keys_are_rejected_only_for_strict_or_explicit_stacks(self):
+        self.stack.write_text('{"language": {"sample": 2}, "topic_bonus": 1}', encoding="utf-8")
+        with patch.object(self.score, "STACK_FILE", self.stack):
+            self.assertEqual(self.score.load_stack()["topic_bonus"], 1)
+            with self.assertRaisesRegex(ValueError, "unknown stack key: language"):
+                self.score.load_stack(strict=True)
+            with self.assertRaisesRegex(ValueError, "unknown stack key: language"):
+                self.score.load_stack(self.stack)
+
     def test_unreadable_file_and_bad_utf8(self):
         with self.assertRaises(OSError):
             self.score.load_stack(self.root)
@@ -149,18 +158,32 @@ class RadarStackTests(StackCase):
             with self.subTest(root=root), self.assertRaises(radar.SettingsError):
                 radar.load_settings(self.write_settings(local_installs={"roots": [root]}))
 
-    def test_integer_minima_and_defaults(self):
+    def test_integer_bounds_and_defaults(self):
         radar = load_script(DISCOVER)
-        for key, minimum, default in (
-            ("signals.daily_top", 0, 60), ("signals.library_cap", 0, 40),
-            ("signals.vitality_window_days", 30, 400), ("signals.vitality_max_pages", 1, 5),
-            ("signals.stale_after_days", 1, 21), ("local_installs.ttl_seconds", 60, 900),
+        for key, minimum, maximum, default in (
+            ("signals.daily_top", 0, 500, 60), ("signals.library_cap", 0, 500, 40),
+            ("signals.vitality_window_days", 30, 3650, 400), ("signals.vitality_max_pages", 1, 50, 5),
+            ("signals.stale_after_days", 1, 365, 21), ("local_installs.ttl_seconds", 60, 86400, 900),
         ):
             self.assertEqual(radar.SETTINGS[key], default)
-            self.assertEqual(radar.load_settings(self.write_settings(**{key: minimum}))[key], minimum)
-            for value in (minimum - 1, True, float(minimum)):
+            for value in (minimum, maximum):
+                self.assertEqual(radar.load_settings(self.write_settings(**{key: value}))[key], value)
+            for value in (minimum - 1, maximum + 1, True, float(minimum)):
                 with self.subTest(key=key, value=value), self.assertRaises(radar.SettingsError):
                     radar.load_settings(self.write_settings(**{key: value}))
+
+    def test_copied_example_uses_bundled_stack(self):
+        example = SCRIPTS.parent / "config" / "settings.example.json"
+        self.settings.write_bytes(example.read_bytes())
+        radar = load_script(DISCOVER, "--settings", str(self.settings))
+        self.assertIsNone(radar.STACK_PATH)
+        self.assertEqual(radar.score_all([{"language": "Python"}])[0]["score"], 30)
+
+    def test_keywords_bypass_missing_override(self):
+        path = self.write_settings(scoring={"engine": "keywords", "stack_path": "missing.json"})
+        radar = load_script(DISCOVER, "--settings", path)
+        with patch.object(radar, "_load_score_module", side_effect=AssertionError("loaded stack")):
+            self.assertEqual(radar.score_all([]), [])
 
     def test_discovery_refuses_override_before_collection_or_fallback(self):
         path = self.write_settings(scoring={"stack_path": self.stack.name},

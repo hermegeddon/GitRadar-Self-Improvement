@@ -97,10 +97,6 @@ def _is_count(value):
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
-def _count_at_least(minimum):
-    return lambda value: _is_count(value) and value >= minimum
-
-
 def _is_optional_path(value):
     return value is None or value == "" or _is_text(value)
 
@@ -182,6 +178,14 @@ def _is_path_list(value):
 
 Setting = collections.namedtuple("Setting", "check default wanted is_path", defaults=(False,))
 
+
+def _bounded_count(default, minimum, maximum):
+    def in_range(value):
+        return _is_count(value) and minimum <= value <= maximum
+
+    return Setting(in_range, default, f"a whole number from {minimum} to {maximum}")
+
+
 # dotted key -> Setting(check, default, what the value must be, is_path)
 # A path may be absolute, start with ~, or be relative to the settings file.
 SETTING_SPECS = {
@@ -217,11 +221,11 @@ SETTING_SPECS = {
     "scoring.engine": Setting(_is_scoring_engine, "stack", 'one of "stack" or "keywords"'),
     "scoring.stack_path": Setting(_is_optional_path, None, "a file path, null or empty string", True),
     "signals.db_path": Setting(_is_optional_path, None, "a file path, null or empty string", True),
-    "signals.daily_top": Setting(_is_count, 60, "a whole number, 0 or more"),
-    "signals.library_cap": Setting(_is_count, 40, "a whole number, 0 or more"),
-    "signals.vitality_window_days": Setting(_count_at_least(30), 400, "a whole number, 30 or more"),
-    "signals.vitality_max_pages": Setting(_count_at_least(1), 5, "a whole number, 1 or more"),
-    "signals.stale_after_days": Setting(_count_at_least(1), 21, "a whole number, 1 or more"),
+    "signals.daily_top": _bounded_count(60, 0, 500),
+    "signals.library_cap": _bounded_count(40, 0, 500),
+    "signals.vitality_window_days": _bounded_count(400, 30, 3650),
+    "signals.vitality_max_pages": _bounded_count(5, 1, 50),
+    "signals.stale_after_days": _bounded_count(21, 1, 365),
     "local_installs.roots": Setting(
         _is_install_roots, [], 'a list of objects with a non-empty path and kind "installed" or "cloned"'
     ),
@@ -229,7 +233,7 @@ SETTING_SPECS = {
     "local_installs.external_manifest_path": Setting(
         _is_optional_path, None, "a file path, null or empty string", True
     ),
-    "local_installs.ttl_seconds": Setting(_count_at_least(60), 900, "a whole number, 60 or more"),
+    "local_installs.ttl_seconds": _bounded_count(900, 60, 86400),
     "scoring.weights.high": Setting(_is_score, 20, "a whole number from 0 to 100"),
     "scoring.weights.generic": Setting(_is_score, 5, "a whole number from 0 to 100"),
     "scoring.weights.signal_floor": Setting(_is_score, 20, "a whole number from 0 to 100"),
@@ -535,6 +539,8 @@ STOP_AFTER_REFUSAL = SETTINGS["runs.stop_after_refusal"]
 # folders beside scripts/ and can be moved with the settings file.
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = SETTINGS["paths.data_dir"] or os.path.join(_SCRIPT_DIR, "..", "data")
+SIGNALS_DB_FILE = SETTINGS["signals.db_path"] or os.path.join(DATA_DIR, "repo-signals.sqlite")
+LOCAL_INSTALLS_CACHE_FILE = SETTINGS["local_installs.cache_path"] or os.path.join(DATA_DIR, "local-installs.json")
 CACHE_FILE = os.path.join(DATA_DIR, "cache.json")
 OUTPUT_FILE = os.path.join(DATA_DIR, "discoveries.json")
 METRICS_FILE = os.path.join(DATA_DIR, "metrics.json")

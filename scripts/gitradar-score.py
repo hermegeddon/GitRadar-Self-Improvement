@@ -29,10 +29,12 @@ def _check_weight(key, value):
         raise ValueError(f"{key} must be a finite number")
 
 
-def _validate_stack(stack, defaults):
+def _validate_stack(stack, defaults, *, strict):
     if not isinstance(stack, dict):
         raise ValueError("stack must be a JSON object")
     for key, value in stack.items():
+        if strict and key not in defaults:
+            raise ValueError(f"unknown stack key: {key}")
         default = defaults.get(key)
         if isinstance(default, dict):
             if not isinstance(value, dict):
@@ -123,16 +125,17 @@ def load_stack(path=None, *, strict=False):
         ]
     }
     source = STACK_FILE if path is None else path
+    strict = strict or path is not None
     try:
         with open(source, encoding="utf-8") as f:
             user_stack = json.load(f)
-        _validate_stack(user_stack, defaults)
+        _validate_stack(user_stack, defaults, strict=strict)
     except OSError:
-        if strict or path is not None:
+        if strict:
             raise
         return defaults
     except (ValueError, OverflowError, RecursionError) as exc:
-        if strict or path is not None:
+        if strict:
             raise ValueError(f"invalid stack in {source}: {exc}") from exc
         return defaults
 

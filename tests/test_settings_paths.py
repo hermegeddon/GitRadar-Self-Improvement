@@ -32,6 +32,8 @@ class DefaultLayoutTests(SettingsCase):
 
     def test_state_files_live_in_the_data_folder(self):
         for name, leaf in (
+            ("SIGNALS_DB_FILE", "repo-signals.sqlite"),
+            ("LOCAL_INSTALLS_CACHE_FILE", "local-installs.json"),
             ("CACHE_FILE", "cache.json"),
             ("OUTPUT_FILE", "discoveries.json"),
             ("METRICS_FILE", "metrics.json"),
@@ -73,6 +75,14 @@ class DefaultLayoutTests(SettingsCase):
 
 
 class SettingsLayoutTests(SettingsCase):
+    def test_signal_and_install_overrides_are_settings_relative_and_isolated(self):
+        path = self.write_settings({"signals": {"db_path": "custom.sqlite"},
+                                    "local_installs": {"cache_path": "inventory.json"}})
+        module = self.load("--settings", path)
+        for name, leaf in (("SIGNALS_DB_FILE", "custom.sqlite"), ("LOCAL_INSTALLS_CACHE_FILE", "inventory.json")):
+            self.assertEqual(module._real_state_paths[name], os.path.join(os.path.dirname(path), leaf))
+            self.assertEqual(getattr(module, name), os.path.join(module._isolated_data_dir, leaf))
+
     def test_folders_and_prefix_come_from_the_settings_file(self):
         folder = tempfile.mkdtemp(prefix="gitradar-layout-")
         self.addCleanup(shutil.rmtree, folder, True)

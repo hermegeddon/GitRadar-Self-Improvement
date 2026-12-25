@@ -18,17 +18,17 @@ The file is checked before the run does anything. An unknown key (the message su
 | `enrich.api_key_env` | not set | The name of the environment variable that holds the API key. The key itself is never read from the file, and is never printed. |
 | `enrich.audience` | `"a software developer"` | Who the model is told the picks are for. |
 | `scoring.engine` | `"stack"` | `stack` ranks with stack preferences. `keywords` uses only the keyword rules. |
-| `scoring.stack_path` | not set | JSON preferences for the stack scorer. An empty string or `null` uses the bundled `config/stack.json` with built-in defaults. An unreadable or invalid override stops discovery before collection. |
+| `scoring.stack_path` | not set | An empty string or `null` uses the bundled `config/stack.json` with built-in defaults. When `scoring.engine` is `"stack"`, an unreadable or invalid override stops discovery before collection. `"keywords"` bypasses the stack scorer. |
 | `signals.db_path` | not set: repo-signals.sqlite in paths.data_dir | SQLite file for repository signals. |
-| `signals.daily_top` | `60` | Number of top daily results to check for signals. Zero disables these checks. |
-| `signals.library_cap` | `40` | Maximum library repos with missing or stale signals to refresh per run. Zero disables library refreshes. |
-| `signals.vitality_window_days` | `400` | Days of commit history to examine for vitality, at least 30. |
-| `signals.vitality_max_pages` | `5` | Maximum pages of 100 commits to read per repo, at least one. |
-| `signals.stale_after_days` | `21` | Age in days when vitality needs a refresh, at least one. |
+| `signals.daily_top` | `60` | Number of top daily results to check for signals, from 0 to 500. Zero disables these checks. |
+| `signals.library_cap` | `40` | Maximum library repos with missing or stale signals to refresh per run, from 0 to 500. Zero disables library refreshes. |
+| `signals.vitality_window_days` | `400` | Days of commit history to examine for vitality, from 30 to 3650. |
+| `signals.vitality_max_pages` | `5` | Maximum pages of 100 commits to read per repo, from 1 to 50. |
+| `signals.stale_after_days` | `21` | Age in days when vitality needs a refresh, from 1 to 365. |
 | `local_installs.roots` | `[]` (see `config/settings.example.json`) | Folders to scan. Each entry has exactly a non-empty `path` and a `kind` of `"installed"` or `"cloned"`. Paths expand `~` and resolve from the settings folder. |
 | `local_installs.cache_path` | not set: local-installs.json in paths.data_dir | Snapshot file for local installations and clones. |
 | `local_installs.external_manifest_path` | not set | Optional JSON inventory from another machine. Leave empty to disable it. |
-| `local_installs.ttl_seconds` | `900` | Minimum seconds between inventory refreshes, at least 60. |
+| `local_installs.ttl_seconds` | `900` | Minimum seconds between inventory refreshes, from 60 to 86400. |
 | `scoring.relevance_words.high` | a short generic list: see `config/settings.example.json` | Words that raise a repo's relevance a lot. Distinct, lowercase words. |
 | `scoring.relevance_words.generic` | a short generic list: see `config/settings.example.json` | Words that raise a repo's relevance a little. Distinct, lowercase words. |
 | `scoring.weights.high` | `20` | Relevance points for each high-signal word a repo has (relevance is capped at 100). |
