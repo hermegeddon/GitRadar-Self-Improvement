@@ -63,11 +63,11 @@ function toast(text, undo) {
 /* ---- repo hover preview ---- */
 let peekTimer = null, peekFor = null;
 function peekHtml(name) {
-  const r = repo(name); if (!r) return '';
-  const note = marksOf(r.full_name).note;
+  const r = repoOrPage(name); if (!r) return '';
+  const note = !r.noRepo && marksOf(r.full_name).note;
   return `<h3>${esc(r.full_name)}</h3><div class="d">${esc(r.description || 'No description.')}</div>
     <dl class="facts small"><dt>Stars</dt><dd>${n(r.stars)}</dd><dt>Language</dt><dd>${esc(r.language || 'unknown')}</dd>
-    <dt>Kind</dt><dd>${esc(classWord(r.classification))}</dd><dt>Your marks</dt><dd>${esc(markWords(r.full_name))}</dd>${note ? `<dt>Your note</dt><dd class="note-text">${esc(note)}</dd>` : ''}
+    <dt>Kind</dt><dd>${esc(classWord(r.classification))}</dd><dt>Your marks</dt><dd>${esc(r.noRepo ? EMPTY : markWords(r.full_name))}</dd>${note ? `<dt>Your note</dt><dd class="note-text">${esc(note)}</dd>` : ''}
     <dt>In your library</dt><dd>${mainSlug(r) ? 'Yes' : 'Not yet'}</dd></dl>
     <p class="small ink2" style="margin:8px 0 0">Why it was picked: ${esc(pickedBecause(r))}</p>`;
 }
@@ -194,14 +194,15 @@ function setTheme(t) { S.settings.theme = t; save(); render(); }
 
 /* ---- compare 2 to 4 repos ---- */
 function openCompare(names) {
-  names = [...new Set(names)].slice(0, 4);
-  if (names.length < 2) { toast('Pick two to four repos to compare', null); return; }
-  const rs = names.map(repo);
+  const unique = new Map(names.map(id => [repoItemKey(id), id]));
+  const rs = [...unique.values()].map(repoOrPage).filter(Boolean).slice(0, 4);
+  if (rs.length < 2) { toast('Pick two to four repos to compare', null); return; }
+  names = rs.map(recordId);
   const rows = [
     ['What it is', r => r.description || 'No description'], ['Kind', r => classWord(r.classification)], ['Stars', r => n(r.stars)],
     ['Forks', r => n(r.forks)], ['Language', r => r.language || 'unknown'], ['Created', r => fdate(r.created)], ['Last push', r => fdate(r.pushed)],
     ['Open issues', r => n(r.issues)], ['Licence', r => r.license || 'unknown'], ['Why it was picked', r => pickedBecause(r)],
-    ['Your marks', r => markWords(r.full_name)], ['In your library', r => mainSlug(r) ? 'Yes' : 'No']];
+    ['Your marks', r => r.noRepo ? EMPTY : markWords(r.full_name)], ['In your library', r => mainSlug(r) ? 'Yes' : 'No']];
   const known = rs.filter(r => r.stars != null).sort((a, b) => b.stars - a.stars);
   const newest = rs.filter(r => r.created).sort((a, b) => b.created.localeCompare(a.created));
   const summary = [known.length ? `${known[0].full_name} has the most stars (${n(known[0].stars)}).` : '', newest.length > 1 ? `${newest[0].full_name} is the newest (created ${fdate(newest[0].created)}).` : '',
@@ -210,7 +211,7 @@ function openCompare(names) {
       <label class="actions small"><input type="checkbox" id="cmp-diff" ${diffOnly ? 'checked' : ''}> Show differences only</label>
       <button class="btn ghost icon" data-act="close" aria-label="Close">${icon('x')}</button></div>
     <div class="dialog-body"><p class="ink2" style="margin-top:0">${esc(summary)}</p>
-      <table class="compare"><thead><tr><th></th>${rs.map(r => `<td><a href="${repoHref(r.full_name)}" data-act="cmp-open" data-to="${repoHref(r.full_name)}">${esc(r.full_name)}</a></td>`).join('')}</tr></thead><tbody>
+      <table class="compare"><thead><tr><th></th>${rs.map(r => `<td><a href="${repoHref(recordId(r))}" data-act="cmp-open" data-to="${repoHref(recordId(r))}">${esc(r.full_name)}</a></td>`).join('')}</tr></thead><tbody>
       ${rows.map(([label, f]) => { const vals = rs.map(f); const same = vals.every(v => v === vals[0]); if (diffOnly && same) return ''; return `<tr class="${same ? 'same' : ''}"><th>${label}${same ? '<div class="small muted">Same for all</div>' : ''}</th>${vals.map(v => `<td>${esc(v)}</td>`).join('')}</tr>`; }).join('')}
       </tbody></table></div>
     <div class="dialog-foot"><button class="btn" data-act="cmp-ask">${icon('agent')}Ask agent about these</button><button class="btn" data-act="cmp-collect">${icon('folderplus')}Add all to a collection</button><button class="btn primary" data-act="close">Done</button></div>`;
@@ -223,9 +224,10 @@ function openCompare(names) {
 
 /* ---- add to collection ---- */
 function openCollectPicker(items) {
+  const matches = item => x => sameCollectionItem(x.kind, x.id, item.kind, item.id);
   const label = items.length === 1 ? (items[0].kind === 'idea' ? idea(items[0].id).title : items[0].id) : `${items.length} items`;
   const draw = () => `<div class="dialog-head"><h2>Add ${esc(label)} to a collection</h2><button class="btn ghost icon" data-act="close" aria-label="Close">${icon('x')}</button></div>
-    <div class="dialog-body"><div class="picker-list">${S.collections.length ? S.collections.map(c => `<label><input type="checkbox" name="col" value="${c.id}" ${items.every(it => c.items.some(x => x.kind === it.kind && x.id === it.id)) ? 'checked' : ''}> ${esc(c.name)} <span class="muted small">${plural(c.items.length, 'item')}</span></label>`).join('') : `<p class="muted">${EMPTY} Name your first collection below.</p>`}</div>
+    <div class="dialog-body"><div class="picker-list">${S.collections.length ? S.collections.map(c => `<label><input type="checkbox" name="col" value="${c.id}" ${items.every(it => c.items.some(matches(it))) ? 'checked' : ''}> ${esc(c.name)} <span class="muted small">${plural(c.items.length, 'item')}</span></label>`).join('') : `<p class="muted">${EMPTY} Name your first collection below.</p>`}</div>
       <form class="actions" style="margin-top:12px" data-submit="col-new"><input class="input" id="col-name" placeholder="New collection name" aria-label="New collection name" style="flex:1"><button class="btn" type="submit">${icon('plus')}Create</button></form></div>
     <div class="dialog-foot"><button class="btn" data-act="close">Cancel</button><button class="btn primary" data-act="col-save">Save</button></div>`;
   const el = openModal(draw(), {label: 'Add to collection', center: true, name: 'collect'});
@@ -237,8 +239,14 @@ function openCollectPicker(items) {
   ACT['col-save'] = () => {
     const before = JSON.stringify(S.collections);
     const chosen = $$('input[name=col]', el).map(i => [i.value, i.checked]);
-    let added = 0;
-    chosen.forEach(([id, on]) => { const c = collection(id); items.forEach(it => { const has = c.items.some(x => x.kind === it.kind && x.id === it.id); if (on && !has) { c.items.push(it); added++; } if (!on && has) c.items = c.items.filter(x => !(x.kind === it.kind && x.id === it.id)); }); });
+    for (const [id, on] of chosen) {
+      const c = collection(id);
+      for (const item of items) {
+        const match = matches(item);
+        if (on && !c.items.some(match)) c.items.push(item);
+        if (!on) c.items = c.items.filter(x => !match(x));
+      }
+    }
     closeModal();
     const names = chosen.filter(c => c[1]).map(c => collection(c[0]).name);
     doAction(names.length ? `Saved to ${names.join(', ')}` : 'Removed from collections', () => {}, () => { S.collections = JSON.parse(before); });
@@ -257,8 +265,15 @@ function openIdeaPicker(names) {
     closeModal();
     const st = ideaState(id); const before = (st.added || []).slice();
     doAction(`Added to ${i.title} as ${REL[rel].label.toLowerCase()}`, () => {
-      st.added = (st.added || []).concat(names.filter(nm => !(st.added || []).some(a => a.name === nm)).map(nm => { const r = repo(nm); return {id: 'add-' + uid(), rel, name: r.full_name, kind: 'repo', stars: r.stars, why: r.description || '', source: 'Added by you from ' + (r.findDays.length ? "Today's finds" : 'the library') + ', ' + fdate(D.today), link: r.url}; }));
-      names.forEach(nm => logEvent(`Added ${nm} (${REL[rel].label.toLowerCase()})`, id));
+      st.added = before.slice();
+      for (const name of names) {
+        const r = repoOrPage(name);
+        if (!r || st.added.some(a => a.name === r.full_name)) continue;
+        const origin = r.findDays.length ? "Today's finds" : 'the library';
+        st.added.push({id: 'add-' + uid(), rel, name: r.full_name, kind: 'repo', stars: r.stars,
+          why: r.description || '', source: 'Added by you from ' + origin + ', ' + fdate(D.today), link: r.url});
+        logEvent(`Added ${r.full_name} (${REL[rel].label.toLowerCase()})`, id);
+      }
     }, () => { st.added = before; });
   };
 }

@@ -20,14 +20,18 @@ function app(finds = history, {api, marks = {}, library = []} = {}) {
   window.GR_DATA.marks = Object.fromEntries(Object.entries(marks).map(([name, m]) => [name, record(name, m)]));
   const toasts = [];
   const ctx = vm.createContext({window, URLSearchParams, stubApi: api, toasts, document: {addEventListener() {}, querySelector() {return null;}}});
-  for (const file of ['00-util', '01-store', '02-shell', '04-agent', '09-signals', '10-home', '11-today', '13-library', '15-interests-activity-settings']) {
+  for (const file of ['00-util', '01-store', '02-shell', '03-layers', '04-agent', '09-signals', '10-home', '11-today', '13-library', '14-search-collections', '15-interests-activity-settings']) {
     vm.runInContext(fs.readFileSync(path.join(__dirname, '../studio/web/js', file + '.js'), 'utf8'), ctx);
   }
   return vm.runInContext(`
     toast = (text, undo) => toasts.push({text, undo});
     save = stubApi ? syncMarks : () => {};
     if (stubApi) api = stubApi;
-    let html, href;
+    let html, href, modal, boxes = [];
+    openModal = content => {
+      modal = content;
+      return {addEventListener() {}, querySelectorAll() {return boxes;}};
+    };
     go = hash => href = hash;
     render = () => html = VIEWS.today.render(ROUTE);
     ({open(query='') { ROUTE = {place:'today', q:new URLSearchParams(query)}; render(); },
@@ -38,9 +42,66 @@ function app(finds = history, {api, marks = {}, library = []} = {}) {
       go(place, ...parts) { ROUTE = {place, parts, q: new URLSearchParams()}; html = VIEWS[place].render(ROUTE); },
       marks(name) { return marksOf(name); }, toasts, undoLast, agentContext,
       get href() { return href; }, get html() { return html; }, get sel() { return TODAY_UI.sel; },
-      ACT, CHG, INP, S, placeCount, VIEWS})`, ctx);
+      get modal() { return modal; },
+      chooseCollection(value, checked) { boxes = [{value, checked}]; ACT['col-save'](); },
+      repo, repoHref, repoItemKey, inCollections, collectionPage, searchAll, SEARCH_UI, LIB_UI,
+      openCompare, openCollectPicker, agentActs, peekHtml, ACT, CHG, INP, S, placeCount, VIEWS})`, ctx);
 }
 const names = a => Array.from(a.html.matchAll(/data-act="today-sel" data-name="([^"]+)/g), m => m[1]);
+{
+  const library = [
+    {slug: 'outside-tool', title: 'Outside Tool', repo: null, desc: 'Offline editor', tags: ['text'], language: 'Rust'},
+    {slug: 'owner-repo', title: 'Owner/Repo', repo: 'owner/repo', desc: 'Sample', tags: []},
+    {slug: 'friendly', title: 'Friendly', repo: 'org/other', desc: 'A different title', tags: []},
+  ];
+  const a = app(history, {library});
+  a.open();
+  const item = id => ({kind: 'repo', id});
+  assert.equal(a.repo('outside-tool'), undefined);
+  assert.equal(a.repo('owner/repo').full_name, 'Owner/Repo');
+  assert.equal(a.repoItemKey('OUTSIDE TOOL'), 'page:outside-tool');
+  assert.equal(a.repoHref('Outside Tool'), '#/library/page/outside-tool');
+  assert.equal(a.repoItemKey('Friendly'), 'org/other');
+  assert.match(a.peekHtml('outside-tool'), /Offline editor/);
+  assert.equal(a.agentContext(item('outside-tool')).repo.name, 'Outside Tool');
+  assert.ok(!a.agentActs(item('Outside Tool')).some(act => act.do === 'mark'));
+  for (const where of ['', 'library', 'finds', 'marked']) {
+    a.SEARCH_UI.where = where;
+    const results = a.searchAll('outside-tool text').repos;
+    if (where === 'finds' || where === 'marked') assert.equal(results.length, 0);
+    else assert.equal(results[0].noRepo, true);
+  }
+  const c = {id: 'saved', name: 'Saved', items: [item('Outside Tool'), item('owner/repo')]};
+  a.S.collections.push(c);
+  assert.equal(a.inCollections('repo', 'outside-tool')[0], c);
+  assert.equal(a.inCollections('repo', 'OWNER/REPO')[0], c);
+  assert.match(a.collectionPage(c), /data-item="outside-tool"/);
+  assert.match(a.collectionPage(c), /Owner\/Repo/);
+  a.openCollectPicker([item('Owner/Repo')]);
+  assert.match(a.modal, /value="saved" checked/);
+  a.chooseCollection('saved', true);
+  assert.equal(c.items.length, 2);
+  a.chooseCollection('saved', false);
+  assert.equal(c.items.length, 1);
+  a.chooseCollection('saved', true);
+  const remove = id => a.ACT['col-remove']({dataset: {id: c.id, kind: 'repo', item: id}});
+  remove('owner/REPO');
+  remove('outside-tool');
+  assert.equal(c.items.length, 0);
+  c.items.push(item('outside-tool'));
+  remove('Outside Tool');
+  assert.equal(c.items.length, 0);
+  a.openCompare(['unknown', 'Outside Tool', 'outside-tool', 'OWNER/REPO', 'Owner/Repo']);
+  assert.match(a.modal, /Compare 2 repos/);
+  assert.match(a.modal, /#\/library\/page\/outside-tool/);
+  a.LIB_UI.checked = new Set(['friendly', 'outside-tool']);
+  a.ACT['lib-compare']();
+  assert.match(a.modal, /org\/other/);
+  assert.match(a.modal, /Outside Tool/);
+  a.ACT['lib-collect']();
+  a.chooseCollection('saved', true);
+  assert.deepEqual(c.items.map(x => x.id), ['org/other', 'outside-tool']);
+}
 {
   const fresh = (name, overrides = {}) => ({...row('org/' + name), vitality_tier: 'new',
     readiness_score: 50, commit_days_14d: 5, last_commit_date: '2026-04-02', ...overrides});

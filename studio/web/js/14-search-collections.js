@@ -20,6 +20,14 @@ function searchAll(q) {
     if (SEARCH_UI.where === 'marked' && !markOf(r.full_name)) continue;
     repos.push(r);
   }
+  if (SEARCH_UI.where !== 'finds' && SEARCH_UI.where !== 'marked') {
+    for (const p of livePages()) {
+      if (p.repo || !hit([p.title, p.slug, p.desc, p.why, pageTags(p).join(' ')].join(' '))) continue;
+      if (SEARCH_UI.kind && p.classification !== SEARCH_UI.kind) continue;
+      if (SEARCH_UI.lang && (p.language || 'unknown') !== SEARCH_UI.lang) continue;
+      repos.push(pageToRecord(p));
+    }
+  }
   repos.sort((a, b) => (repoKey(a.full_name).includes(terms[0]) ? 0 : 1) - (repoKey(b.full_name).includes(terms[0]) ? 0 : 1) || (b.stars || 0) - (a.stars || 0));
   const ideas = allIdeas().filter(i => hit([i.title, i.pitch, i.problem, i.concept, i.mvp, i.competition, i.direction, ideaState(i.id).notes].join(' ')));
   const notes = [];
@@ -46,7 +54,7 @@ VIEWS.search = {
     const total = res.repos.length + res.ideas.length + res.notes.length;
     const qs = t => '#/search?q=' + encodeURIComponent(q) + (t !== 'all' ? '&type=' + t : '');
     const show = t => type === 'all' || type === t;
-    const kinds = [...new Set([...REPOS.values()].map(x => x.classification).filter(Boolean))].sort();
+    const kinds = [...new Set([...REPOS.values(), ...livePages()].map(x => x.classification).filter(Boolean))].sort();
     const langs = [...new Set(res.repos.map(x => x.language || 'unknown'))].sort();
     const saved = S.saved;
     return `<div class="page wide" style="max-width:1320px"><div style="display:grid;grid-template-columns:220px minmax(0,1fr);gap:32px">
@@ -63,7 +71,7 @@ VIEWS.search = {
             <span class="muted small">Repo filters apply to repos only. ${SEARCH_UI.full === q ? `Searched all ${n(D.libraryTotal)} library pages.` : `Searching all ${n(D.libraryTotal)} library pages${ELL}`}</span></div>
           ${total ? '' : `<div class="state-box"><p>Nothing yet for "${esc(q)}". Try fewer words, or <button class="btn sm" data-act="check-from-search">run an idea check on it</button></p></div>`}
           ${show('ideas') && res.ideas.length ? `<section class="section"><h2 style="margin-bottom:6px">${labelCount('Ideas', res.ideas.length)}</h2>${res.ideas.map(i => `<div class="row" data-href="#/ideas/${i.id}"><span class="rk">${ideaRank(i.id)}</span><div class="main"><div class="t">${hl(i.title, q)}</div><div class="d">${hl(i.pitch, q)}</div></div><span class="meta">${STATUSES.find(s => s.id === ideaStatus(i)).label}</span></div>`).join('')}</section>` : ''}
-          ${show('repos') && res.repos.length ? `<section class="section"><h2 style="margin-bottom:6px">${labelCount('Repos', res.repos.length)}</h2>${res.repos.slice(0, type === 'repos' ? 200 : 25).map(x => `<div class="row" data-href="${repoHref(x.full_name)}"><div class="main"><div class="t" data-peek="${attr(x.full_name)}">${hl(x.full_name, q)}</div><div class="d">${hl(x.description, q)}</div>${signalBadges(x)}</div><span class="meta">${mainSlug(x) ? 'In your library' : 'Finds ' + fday(x.findDays[0])}</span><span class="mark-words">${markBadges(x.full_name)}</span></div>`).join('')}
+          ${show('repos') && res.repos.length ? `<section class="section"><h2 style="margin-bottom:6px">${labelCount('Repos', res.repos.length)}</h2>${res.repos.slice(0, type === 'repos' ? 200 : 25).map(x => `<div class="row" data-href="${repoHref(recordId(x))}"><div class="main"><div class="t" data-peek="${attr(recordId(x))}">${hl(x.full_name, q)}</div><div class="d">${hl(x.description, q)}</div>${signalBadges(x)}</div><span class="meta">${mainSlug(x) ? 'In your library' : 'Finds ' + fday(x.findDays[0])}</span><span class="mark-words">${x.noRepo ? '' : markBadges(x.full_name)}</span></div>`).join('')}
             ${type === 'all' && res.repos.length > 25 ? `<p><a href="${qs('repos')}">See all ${res.repos.length} repos</a></p>` : ''}</section>` : ''}
           ${show('notes') && res.notes.length ? `<section class="section"><h2 style="margin-bottom:6px">${labelCount('Notes', res.notes.length)}</h2>${res.notes.map(x => `<div class="row" data-href="${x.href}"><div class="main"><div class="t">${hl(x.title, q)}</div><div class="d">${hl(x.text, q)}</div></div><span class="meta">${esc(x.where)}</span></div>`).join('')}</section>` : ''}`
         : `<div class="state-box"><h1 style="margin-bottom:6px">Search everything</h1><p class="ink2">Repos from your library and daily finds, your ideas and their briefs, and notes (evidence notes, your own notes and plan steps).</p></div>`}
@@ -101,14 +109,14 @@ SUB['col-create-ok'] = () => ACT['col-create-ok']();
 ACT['col-create-ok'] = () => { const name = $('#col-create-name').value.trim(); if (!name) return; closeModal(); const c = {id: uid(), name, items: [], created: new Date().toISOString()}; doAction(`Created collection ${name}`, () => { S.collections.push(c); }, () => { S.collections = S.collections.filter(x => x.id !== c.id); }); go('#/collections/' + c.id); };
 function collectionPage(c) {
   if (!c) return `<div class="page"><div class="note">${icon('info')}<div class="grow">This collection no longer exists.</div><a class="btn sm" href="#/collections">All collections</a></div></div>`;
-  const repos = c.items.filter(x => x.kind === 'repo').map(x => repo(x.id)).filter(Boolean); const ideas = c.items.filter(x => x.kind === 'idea').map(x => idea(x.id)).filter(Boolean);
+  const repos = c.items.filter(x => x.kind === 'repo').map(x => repoOrPage(x.id)).filter(Boolean); const ideas = c.items.filter(x => x.kind === 'idea').map(x => idea(x.id)).filter(Boolean);
   return `<div class="page"><div class="page-head"><div class="titles"><h1>${esc(c.name)}</h1><p class="sub">${plural(repos.length, 'repo')} and ${plural(ideas.length, 'idea')}.</p></div>
     <div class="actions"><button class="btn" data-act="col-compare" data-id="${c.id}" ${repos.length < 2 ? 'disabled' : ''}>${icon('compare')}Compare repos</button><button class="btn" data-act="col-ask" data-id="${c.id}">${icon('agent')}Ask agent</button><button class="btn" data-act="col-rename" data-id="${c.id}">${icon('edit')}Rename</button><button class="btn danger" data-act="col-delete" data-id="${c.id}">${icon('trash')}Delete</button></div></div>
     ${c.items.length ? '' : `<p class="muted">${EMPTY} Use "Add to collection" on any repo or idea to put it here.</p>`}
     ${ideas.length ? `<section class="section"><h2 style="margin-bottom:6px">Ideas</h2>${ideas.map(i => `<div class="row" data-href="#/ideas/${i.id}"><span class="rk">${ideaRank(i.id)}</span><div class="main"><div class="t">${esc(i.title)}</div><div class="d">${inlineMd(i.pitch)}</div></div><button class="btn ghost sm" data-act="col-remove" data-id="${c.id}" data-kind="idea" data-item="${attr(i.id)}">Remove</button></div>`).join('')}</section>` : ''}
-    ${repos.length ? `<section class="section"><h2 style="margin-bottom:6px">Repos</h2>${repos.map(r => `<div class="row" data-href="${repoHref(r.full_name)}"><div class="main"><div class="t" data-peek="${attr(r.full_name)}">${esc(r.full_name)}</div><div class="d">${esc(r.description || '')}</div></div><span class="meta">${n(r.stars)} stars</span><button class="btn ghost sm" data-act="col-remove" data-id="${c.id}" data-kind="repo" data-item="${attr(r.full_name)}">Remove</button></div>`).join('')}</section>` : ''}</div>`;
+    ${repos.length ? `<section class="section"><h2 style="margin-bottom:6px">Repos</h2>${repos.map(r => `<div class="row" data-href="${repoHref(recordId(r))}"><div class="main"><div class="t" data-peek="${attr(recordId(r))}">${esc(r.full_name)}</div><div class="d">${esc(r.description || '')}</div></div><span class="meta">${n(r.stars)} stars</span><button class="btn ghost sm" data-act="col-remove" data-id="${c.id}" data-kind="repo" data-item="${attr(recordId(r))}">Remove</button></div>`).join('')}</section>` : ''}</div>`;
 }
-ACT['col-remove'] = el => { const c = collection(el.dataset.id); const before = c.items.slice(); doAction('Removed from ' + c.name, () => { c.items = before.filter(x => !(x.kind === el.dataset.kind && x.id === el.dataset.item)); }, () => { c.items = before; }); };
+ACT['col-remove'] = el => { const c = collection(el.dataset.id); const before = c.items.slice(); doAction('Removed from ' + c.name, () => { c.items = before.filter(x => !sameCollectionItem(x.kind, x.id, el.dataset.kind, el.dataset.item)); }, () => { c.items = before; }); };
 ACT['col-compare'] = el => openCompare(collection(el.dataset.id).items.filter(x => x.kind === 'repo').map(x => x.id).slice(0, 4));
 ACT['col-ask'] = el => { AGENT.scope = {kind: 'collection', id: el.dataset.id}; toggleAgent(true); };
 ACT['col-rename'] = el => { const c = collection(el.dataset.id); openModal(`<div class="dialog-head"><h2>Rename collection</h2></div><form class="dialog-body" data-submit="col-rename-ok"><label class="field">Name<input class="input" id="col-rn" value="${attr(c.name)}" autofocus></label></form><div class="dialog-foot"><button class="btn" data-act="close">Cancel</button><button class="btn primary" data-act="col-rename-ok">Rename</button></div>`, {label: 'Rename collection', center: true});

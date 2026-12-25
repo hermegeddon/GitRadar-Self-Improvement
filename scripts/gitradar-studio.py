@@ -1170,17 +1170,32 @@ def is_loopback_url(url):
             and not parts.username and not parts.password)
 
 
+PATH_CHAR = r"""[^\s"'<>)\],;]"""
+PRIVATE_PATH = re.compile(
+    rf"\bfile://{PATH_CHAR}+"
+    rf"|(?<!\w)[A-Za-z]:[\\/]{PATH_CHAR}*"
+    rf"|\\\\{PATH_CHAR}+"
+    rf"|(?<!\w)~[\\/]{PATH_CHAR}+"
+    rf"|(?i:(?<!\w)(?<!:/)/(?:home|users|mnt|tmp|var|etc|opt|root|private|srv|usr|nix|proc|sys|dev|run|"
+    rf"media|volumes|applications|library)[\\/]{PATH_CHAR}*)"
+)
+
+
 def without_notes(value):
     """Strip private notes and filesystem locations from nested agent context."""
     if isinstance(value, dict):
         private = {"note", "notes", "roots", "local_installs", "path", "paths"}
-        return {key: without_notes(item) for key, item in value.items()
-                if str(key).lower().split(".")[-1] not in private
-                and not str(key).lower().endswith(("_path", "_dir"))}
+        result = {}
+        for key, item in value.items():
+            field = key.lower().split(".")[-1] if isinstance(key, str) else ""
+            if field in private or field.endswith(("_path", "_dir")):
+                continue
+            result[without_notes(key)] = without_notes(item)
+        return result
     if isinstance(value, list):
         return [without_notes(item) for item in value]
-    if isinstance(value, str) and re.search(r"(?<![\w:/])(?:[A-Za-z]:[\\/]|\\\\|~/|/[^/\s])", value):
-        return "[private path]"
+    if isinstance(value, str):
+        return PRIVATE_PATH.sub("[private path]", value)
     return value
 
 
@@ -1210,7 +1225,7 @@ class Agent:
         context_text = json.dumps(without_notes(context), ensure_ascii=False)[:60_000] if context is not None else "{}"
         body = {"model": self.model, "messages": [
             {"role": "system", "content": AGENT_SYSTEM},
-            {"role": "user", "content": f"Asking about: {scope}\n\nContext (JSON):\n{context_text}\n\nQuestion: {question.strip()}"}]}
+            {"role": "user", "content": f"Asking about: {without_notes(scope)}\n\nContext (JSON):\n{context_text}\n\nQuestion: {question.strip()}"}]}
         import urllib.error
         import urllib.request
         request = urllib.request.Request(self.url, data=json.dumps(body).encode("utf-8"), method="POST",

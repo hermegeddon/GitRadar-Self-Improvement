@@ -744,6 +744,32 @@ class AgentTests(unittest.TestCase):
         self.assertIn("Hermes Prism", body["messages"][1]["content"])
         self.assertEqual(answer["html"], "<p>Use <strong>it</strong>, now.</p>")
 
+    def test_only_local_path_spans_are_removed_from_keys_values_and_scope(self):
+        keep = ["/review slash command", "*/5 cron", "</b> bold", "https://github.com/users/repo",
+                "/v1/chat/completions"]
+        self.assertEqual(self.module.without_notes(keep), keep)
+        paths = ["file:///home/alice/x", "file:///C:/Users/alice/x", "/home/alice/x", "C:/Users/alice/x",
+                 r"C:\Users\alice\x", r"\\server\alice\x", "~/alice/x", "/Volumes/alice/x"]
+        for path in paths:
+            with self.subTest(path=path):
+                text = f"before path:{path}, after"
+                self.assertEqual(self.module.without_notes(text), "before path:[private path], after")
+        context = {"/home/alice/key": "read file:///home/alice/x then /review", "example": keep,
+                   "cache_dir": "alice", "repo.note": "alice", 7: "seven"}
+        clean = self.module.without_notes(context)
+        self.assertEqual(clean, {"[private path]": "read [private path] then /review", "example": keep, 7: "seven"})
+
+        def opener(request, timeout=None):
+            prompt = json.loads(request.data)["messages"][1]["content"]
+            self.assertNotIn("alice", prompt)
+            self.assertIn("Asking about: Project [private path] today", prompt)
+            self.assertIn("read [private path] then /review", prompt)
+            for phrase in keep:
+                self.assertIn(phrase, prompt)
+            return FakeAnswer(b'{"choices":[{"message":{"content":"ok"}}]}')
+
+        self.agent().ask("why?", "Project file:///C:/Users/alice/x today", context, opener=opener)
+
     def test_nested_notes_and_filesystem_locations_stay_private(self):
         def opener(request, timeout=None):
             self.assertNotIn(b"private-fixture", request.data)

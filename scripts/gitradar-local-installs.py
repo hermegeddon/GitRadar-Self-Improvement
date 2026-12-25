@@ -52,11 +52,21 @@ def _load_radar(settings_path):
     return radar
 
 
+def print_snapshot(payload, as_json, action):
+    if as_json:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+        return
+    stats = payload["stats"]
+    print(f"{action} {stats.get('installed', 0)} installed, {stats.get('cloned', 0)} cloned, "
+          f"{stats.get('overlaps', 0)} overlaps.")
+
+
 def main(argv=None):
     parser = _ArgumentParser(description=__doc__)
     parser.add_argument("--settings", metavar="PATH", help="radar settings JSON")
     parser.add_argument("--dry-run", action="store_true", help="scan without writing the cache")
     parser.add_argument("--json", action="store_true", help="print the snapshot as JSON")
+    parser.add_argument("--force", action="store_true", help="rescan even when the cached snapshot is still fresh")
     args = parser.parse_args(argv)
     dry_run = args.dry_run or os.environ.get("DRY_RUN") == "1"
 
@@ -64,7 +74,7 @@ def main(argv=None):
     write_bytecode = sys.dont_write_bytecode
     try:
         sys.dont_write_bytecode = True
-        from gitradar_local_installs import scan_local_installs, write_installs_cache
+        from gitradar_local_installs import read_installs_cache, scan_local_installs, write_installs_cache
 
         radar = _load_radar(args.settings)
     except (SystemExit, OSError, ValueError, RecursionError):
@@ -72,6 +82,14 @@ def main(argv=None):
         return 2
     finally:
         sys.dont_write_bytecode = write_bytecode
+
+    if not dry_run and not args.force:
+        cached = read_installs_cache(radar.LOCAL_INSTALLS_CACHE_FILE,
+                                     ttl_seconds=radar.SETTINGS["local_installs.ttl_seconds"])
+        if not cached["missing"] and not cached["stale"]:
+            payload = {key: cached[key] for key in ("schema", "generated_at", "repos", "overlaps", "stats")}
+            print_snapshot(payload, args.json, "Fresh cache:")
+            return 0
 
     payload = scan_local_installs(
         radar.SETTINGS["local_installs.roots"],
@@ -84,12 +102,7 @@ def main(argv=None):
         except OSError as exc:
             print(exc, file=sys.stderr)
             return 1
-    if args.json:
-        print(json.dumps(payload, indent=2, sort_keys=True))
-    else:
-        stats = payload["stats"]
-        action = "Scanned" if dry_run else "Cached"
-        print(f"{action} {stats['installed']} installed, {stats['cloned']} cloned, {stats['overlaps']} overlaps.")
+    print_snapshot(payload, args.json, "Scanned" if dry_run else "Cached")
     return 0
 
 

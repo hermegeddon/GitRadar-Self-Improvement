@@ -487,6 +487,36 @@ class LocalInventoryTests(unittest.TestCase):
         self.assertEqual(again.returncode, 0, again.stderr)
         self.assertEqual(cache_path.read_bytes(), before)
 
+    def test_cli_reuses_fresh_snapshot_until_force_or_expiry_and_previews_live_data(self):
+        root = self.directory / "installed"
+        settings = self.directory / "settings.json"
+        cache = self.directory / "cache.json"
+        self.write(settings, json.dumps({"local_installs": {
+            "roots": [{"path": root.name, "kind": "installed"}],
+            "cache_path": cache.name, "ttl_seconds": 60,
+        }}))
+
+        def snapshot(*flags):
+            run = self.run_cli("--settings", str(settings), "--json", *flags)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            return json.loads(run.stdout)
+
+        self.git_repo(root, "https://github.com/sample/first")
+        first = snapshot()
+        self.git_repo(root, "https://github.com/sample/second")
+        original = cache.read_bytes(), cache.stat().st_mtime_ns
+        self.assertEqual(snapshot(), first)
+        self.assertIn("Fresh cache:", self.run_cli("--settings", str(settings)).stdout)
+        self.assertEqual(list(snapshot("--dry-run")["repos"]), ["sample/second"])
+        self.assertEqual((cache.read_bytes(), cache.stat().st_mtime_ns), original)
+        forced = snapshot("--force")
+        self.assertEqual(list(forced["repos"]), ["sample/second"])
+        self.assertEqual(json.loads(cache.read_bytes()), forced)
+        self.git_repo(root, "https://github.com/sample/third")
+        expired = datetime.now(timezone.utc) - timedelta(seconds=120)
+        self.write(cache, json.dumps(dict(forced, generated_at=expired.isoformat())))
+        self.assertEqual(list(snapshot()["repos"]), ["sample/third"])
+
     def test_cli_settings_and_argument_errors_omit_private_values(self):
         bad_path = self.directory / "private-settings.json"
         for args in (("--settings", str(bad_path)), (str(bad_path),)):

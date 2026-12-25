@@ -36,6 +36,17 @@ class Librarian(unittest.TestCase):
             ranked = lib.rank([repo(i) for i in range(4)], marks, set(), ['agent'])
             self.assertEqual([row['mark'] for row in ranked], ['useful', 'tried', 'investigate', None])
 
+    def test_blank_marks_are_empty_but_broken_marks_fail_closed(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'outcomes.json'
+            for raw in ('', ' \t\n'):
+                path.write_text(raw)
+                self.assertEqual(lib.read_marks(path), {})
+            for raw in ('{broken', '[]', 'null'):
+                path.write_text(raw)
+                with self.subTest(raw=raw), self.assertRaises(ValueError):
+                    lib.read_marks(path)
+
     def test_selection(self):
         marks = {'org/r0': 'irrelevant', 'org/r8': 'useful', 'org/r2': 'already-known'}
         rows = [repo(i) for i in range(10)] + [repo(8), dict(repo(1), full_name='../bad')]

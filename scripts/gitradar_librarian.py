@@ -22,9 +22,14 @@ NAME = r'[A-Za-z0-9][A-Za-z0-9-]{0,38}/(?!\.{1,2}$)[A-Za-z0-9_.-]{1,100}'
 
 def read_marks(path):
     try:
-        outcomes = json.loads(path.read_text(encoding='utf-8'))
+        raw = path.read_text(encoding='utf-8')
     except FileNotFoundError:
         return {}
+    if not raw.strip():
+        return {}
+    outcomes = json.loads(raw)
+    if not isinstance(outcomes, dict):
+        raise ValueError("outcomes.json must contain a JSON object")
     radar = runpy.run_path(str(Path(__file__).with_name('gitradar-discover.py')))
     return radar['resolve_all_marks'](outcomes)
 

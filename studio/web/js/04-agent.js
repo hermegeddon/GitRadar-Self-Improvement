@@ -5,7 +5,7 @@ const AGENT = {open: false, pinned: null, scope: null};
 function routeScope() {
   const r = ROUTE;
   if (r.place === 'today') { const sel = TODAY_UI.sel; if (sel) return {kind: 'repo', id: sel}; }
-  if (r.place === 'library' && r.parts[0] === 'page') { const p = PAGES.get(r.parts[1]); if (p?.repo) return {kind: 'repo', id: p.repo}; }
+  if (r.place === 'library' && r.parts[0] === 'page') { const p = PAGES.get(r.parts[1]); if (p) return {kind: 'repo', id: p.repo || p.slug}; }
   if (r.place === 'library' && r.parts[0] === 'repo') return {kind: 'repo', id: r.parts.slice(1).join('/')};
   if (r.place === 'ideas' && r.parts[0]) return {kind: 'idea', id: r.parts[0]};
   if (r.place === 'collections' && r.parts[0] && collection(r.parts[0])) return {kind: 'collection', id: r.parts[0]};
@@ -74,15 +74,15 @@ function agentContext(s) {
   // Your marks, but never your note on a repo: notes are private and stay on this page.
   const marks = name => { const {verdict, want, tried, known} = marksOf(name); return {verdict, want, tried, known}; };
   const pick = r => r && {name: r.full_name, description: r.description, stars: r.stars, language: r.language,
-    topics: r.topics, kind: r.classification, why: r.why, marks: marks(r.full_name), inLibrary: !!mainSlug(r)};
+    topics: r.topics, kind: r.classification, why: r.why, marks: r.noRepo ? {} : marks(r.full_name), inLibrary: !!mainSlug(r)};
   const ideaFacts = i => i && {title: i.title, direction: i.direction, pitch: i.pitch, problem: i.problem, mvp: i.mvp,
     competition: i.competition, risk: i.risk, gonogo: i.gonogo, status: ideaStatus(i), rank: ideaRank(i.id),
     steps: ideaTasks(i).map(t => ({text: t.text, done: t.done})), evidence: ideaEvidence(i).slice(0, 40).map(e => ({rel: e.rel, name: e.name, why: e.why}))};
   const base = {today: D.today};
-  if (s.kind === 'repo') return Object.assign(base, {repo: pick(repo(s.id) || {full_name: s.id})});
-  if (s.kind === 'repos') return Object.assign(base, {repos: s.ids.map(x => pick(repo(x) || {full_name: x}))});
+  if (s.kind === 'repo') return Object.assign(base, {repo: pick(repoOrPage(s.id) || {full_name: s.id})});
+  if (s.kind === 'repos') return Object.assign(base, {repos: s.ids.map(x => pick(repoOrPage(x) || {full_name: x}))});
   if (s.kind === 'idea') return Object.assign(base, {idea: ideaFacts(idea(s.id))});
-  if (s.kind === 'collection') { const c = collection(s.id); return Object.assign(base, {collection: c && {name: c.name, items: c.items.map(it => it.kind === 'repo' ? pick(repo(it.id) || {full_name: it.id}) : {idea: (idea(it.id) || {}).title})}}); }
+  if (s.kind === 'collection') { const c = collection(s.id); return Object.assign(base, {collection: c && {name: c.name, items: c.items.map(it => it.kind === 'repo' ? pick(repoOrPage(it.id) || {full_name: it.id}) : {idea: (idea(it.id) || {}).title})}}); }
   const finds = (D.finds[D.today] || []);
   const wide = {finds: finds.slice(0, 40).map(f => ({name: f.full_name, description: f.description, marks: marks(f.full_name)})),
     ideas: ideasOrdered().map(i => ({title: i.title, status: ideaStatus(i), checked: ideaChecked(i)})),
@@ -91,7 +91,12 @@ function agentContext(s) {
 }
 /* The page's own actions for the scope: they run here, on your data, not through the agent. */
 function agentActs(s) {
-  if (s.kind === 'repo') return [{label: 'Mark useful', do: 'mark', arg: s.id}, {label: 'Add to an idea', do: 'idea', arg: s.id}, {label: 'Add to a collection', do: 'collect', arg: s.id}];
+  if (s.kind === 'repo') {
+    const acts = [{label: 'Add to an idea', do: 'idea', arg: s.id}, {label: 'Add to a collection', do: 'collect', arg: s.id}];
+    const r = repoOrPage(s.id);
+    if (!r?.noRepo) acts.unshift({label: 'Mark useful', do: 'mark', arg: r?.full_name || s.id});
+    return acts;
+  }
   if (s.kind === 'repos') return [{label: 'Open the comparison', do: 'compare', arg: s.ids.join('|')}];
   if (s.kind === 'idea') return [{label: 'Open the plan', do: 'open', arg: '#/ideas/' + s.id + '/plan'}, {label: 'Run an idea check', do: 'check', arg: s.id}, {label: 'Park this idea', do: 'park', arg: s.id}];
   if (s.kind === 'collection') return [{label: 'Open the collection', do: 'open', arg: '#/collections/' + s.id}];

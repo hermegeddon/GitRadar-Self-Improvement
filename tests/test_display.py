@@ -1,6 +1,9 @@
 """Integration checks for transient Studio and Index readings."""
 
+import importlib.util
 import json
+import tempfile
+import unittest
 import sqlite3
 import subprocess
 import sys
@@ -9,11 +12,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+# Direct unittest module paths do not put the sibling harnesses on sys.path.
+if __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 from learn_harness import LearnCase
 from test_gitradar import ROOT
 from test_studio import StudioCase
 
 sys.path.insert(0, str(ROOT / "scripts"))
+from gitradar_display import DisplayData
 from gitradar_local_installs import scan_local_installs, write_installs_cache
 from gitradar_signals_core import open_writer, record_weekly
 
@@ -43,6 +51,21 @@ def seed_display(folder):
     write_installs_cache(folder / "local-installs.json", cache)
 
 
+class DisplayDataTests(unittest.TestCase):
+    def test_only_verified_pages_match_sidecars(self):
+        with tempfile.TemporaryDirectory() as root:
+            seed_display(Path(root))
+            display = DisplayData({}, root)
+            pages = [{"slug": "owner-repo1", "repo": None}, {"slug": "alias", "repo": "Owner/Repo1"}]
+            unknown, exact = display.pages(pages)
+            self.assertIsNone(unknown["weekly_activity"])
+            self.assertIsNone(unknown["install_status"])
+            self.assertEqual(exact["weekly_activity"]["activity_kind"], "new")
+            self.assertEqual(exact["install_status"], "installed")
+            self.assertNotIn("install_status", pages[1])
+
+
+@unittest.skipUnless(importlib.util.find_spec("fcntl"), "discovery and Studio require fcntl")
 class StudioDisplayTests(StudioCase):
     def test_cached_pages_are_immutable_and_readings_follow_external_updates(self):
         library = Path(self.library)
@@ -116,6 +139,7 @@ class StudioDisplayTests(StudioCase):
             self.assertEqual(db.read_bytes(), content)
 
 
+@unittest.skipUnless(importlib.util.find_spec("fcntl"), "Index requires fcntl")
 class IndexDisplayTests(LearnCase):
     def search(self):
         return subprocess.check_output([sys.executable, ROOT / "scripts/gitradar-index.py", "search",

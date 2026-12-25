@@ -219,6 +219,23 @@ class PageTests(StudioCase):
         for route in ("today", "library"):
             self.assertIn("Cautions unknown", self.page(route))
 
+    def test_non_github_page_can_be_read_and_compared_without_marks(self):
+        Path(self.library, "outside-tool.md").write_text(
+            "---\ntitle: Outside tool\nupstream_url: https://gitlab.com/sample/tool\n---\n"
+            "An offline utility for library readers.\n")
+        tab = self.browser.open(f"http://127.0.0.1:{self.port}/#/library/page/outside-tool")
+        text = self.browser.drawn(tab)
+        self.assertNotIn(BROKEN, text)
+        self.assertIn("Outside tool", text)
+        self.assertIn("An offline utility for library readers.", text)
+        self.assertFalse(self.browser.evaluate(tab, "!!document.querySelector('.markbar, .repo-note')"))
+        self.browser.evaluate(tab, """document.querySelector('[data-act="compare-with"]').click()""")
+        self.assertIn("Compare Outside tool with...", self.browser.evaluate(
+            tab, """document.querySelector('[role="dialog"]').innerText"""))
+        self.browser.evaluate(tab, """document.querySelector('input[name="cw"]').click();
+                                     document.querySelector('[data-act="cw-go"]').click()""")
+        self.assertTrue(self.browser.evaluate(tab, """!!document.querySelector('.compare a[href="#/library/page/outside-tool"]')"""))
+
     def test_full_library_search_joins_an_unloaded_page_by_url_only(self):
         seed_display(Path(self.data))
         self.module.LIBRARY_LOADED = 0

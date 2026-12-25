@@ -206,7 +206,7 @@ function addLibraryPage(p) {
   if (PAGES?.has(p.slug)) Object.assign(PAGES.get(p.slug), p);
   else if (PAGES) { PAGES.set(p.slug, p); D.library.push(p); }
   if (!p.repo) return;
-  const name = p.repo;
+  const name = repoKey(p.title) === repoKey(p.repo) ? p.title : p.repo;
   const k = repoKey(name);
   const r = REPOS.get(k) || {full_name: name, libSlugs: [], findDays: []};
   copySignals(r, p);
@@ -244,9 +244,41 @@ function livePages() { return D.library.filter(p => !pageMerged(p)); }
 function dupPairs() { return D.duplicates.filter(pair => pair.every(s => PAGES.has(s) && !pageMerged(PAGES.get(s)))); }
 function libraryTotal() { return D.libraryTotal - D.library.filter(pageMerged).length; }
 function mainSlug(r) { return (r.libSlugs || []).find(s => !pageMerged(PAGES.get(s))) || null; }
+function pageToRecord(p) {
+  const rec = {full_name: p.title, description: p.desc || '', stars: p.stars, language: p.language,
+    classification: p.classification, created: p.created, pushed: null, why: p.why, url: p.url || '',
+    topics: [], libSlugs: [p.slug], findDays: [], noRepo: !p.repo};
+  copySignals(rec, p);
+  return rec;
+}
+function findPage(id) {
+  const exact = PAGES.get(id);
+  if (exact && !pageMerged(exact)) return exact;
+  const key = repoKey(id);
+  if (!key) return null;
+  const matches = p => [p.slug, p.title, p.repo].some(value => repoKey(value) === key);
+  return livePages().find(matches) || exact || D.library.find(matches);
+}
+function repoOrPage(id) {
+  const r = repo(id);
+  if (r) return r;
+  const page = findPage(id);
+  return page ? (page.repo && repo(page.repo)) || pageToRecord(page) : null;
+}
+function recordId(r) { return r.noRepo ? r.libSlugs[0] : r.full_name; }
+function repoItemKey(id) {
+  const r = repo(id);
+  if (r) return repoKey(r.full_name);
+  const p = findPage(id);
+  if (!p) return repoKey(id);
+  return p.repo ? repoKey(p.repo) : 'page:' + repoKey(p.slug);
+}
+function sameCollectionItem(aKind, aId, bKind, bId) {
+  return aKind === bKind && (aKind === 'repo' ? repoItemKey(aId) === repoItemKey(bId) : aId === bId);
+}
 function repoHref(name) {
-  const r = repo(name); if (!r) return '#/library';
-  const s = mainSlug(r);
+  const r = repoOrPage(name); if (!r) return '#/library';
+  const s = mainSlug(r) || (r.noRepo && r.libSlugs[0]);
   return s ? '#/library/page/' + encodeURIComponent(s) : '#/library/repo/' + r.full_name.split('/').map(encodeURIComponent).join('/');
 }
 function marksOf(name) { return S.marks[repoKey(name)] || BLANK_MARKS; }
@@ -300,7 +332,7 @@ function ideaNext(i) {
 
 /* ---- collections ---- */
 function collection(id) { return S.collections.find(c => c.id === id); }
-function inCollections(kind, id) { return S.collections.filter(c => c.items.some(it => it.kind === kind && it.id === id)); }
+function inCollections(kind, id) { return S.collections.filter(c => c.items.some(it => sameCollectionItem(it.kind, it.id, kind, id))); }
 
 /* ---- notifications: built from real events in the data ---- */
 function notifications() {
