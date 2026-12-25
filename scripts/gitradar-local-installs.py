@@ -6,6 +6,7 @@ import builtins
 import importlib.util
 import io
 import json
+import os
 import sys
 from contextlib import redirect_stderr
 from pathlib import Path
@@ -34,13 +35,20 @@ def _load_radar(settings_path):
     if sys.platform == "win32":
         radar.__dict__["__builtins__"] = dict(vars(builtins), __import__=_settings_only_import)
     real_argv = sys.argv
+    original_dry_run = os.environ.pop("DRY_RUN", None)
     try:
-        sys.argv = ["gitradar-local-installs.py", *(["--settings", settings_path] if settings_path else [])]
+        sys.argv = ["gitradar-local-installs.py"]
+        if settings_path is not None:
+            sys.argv.extend(["--settings", settings_path])
         # Discovery includes values and file paths in its diagnostics.
         with redirect_stderr(io.StringIO()):
             spec.loader.exec_module(radar)
     finally:
         sys.argv = real_argv
+        if original_dry_run is not None:
+            os.environ["DRY_RUN"] = original_dry_run
+        else:
+            os.environ.pop("DRY_RUN", None)
     return radar
 
 
@@ -50,6 +58,7 @@ def main(argv=None):
     parser.add_argument("--dry-run", action="store_true", help="scan without writing the cache")
     parser.add_argument("--json", action="store_true", help="print the snapshot as JSON")
     args = parser.parse_args(argv)
+    dry_run = args.dry_run or os.environ.get("DRY_RUN") == "1"
 
     # Importing adjacent scripts must not create bytecode files during a dry run.
     write_bytecode = sys.dont_write_bytecode
@@ -58,12 +67,7 @@ def main(argv=None):
         from gitradar_local_installs import scan_local_installs, write_installs_cache
 
         radar = _load_radar(args.settings)
-    except SystemExit as exc:
-        if exc.code == 0:
-            return 0
-        print("Could not load local installs settings.", file=sys.stderr)
-        return 2
-    except (OSError, ValueError, RecursionError):
+    except (SystemExit, OSError, ValueError, RecursionError):
         print("Could not load local installs settings.", file=sys.stderr)
         return 2
     finally:
@@ -73,7 +77,7 @@ def main(argv=None):
         radar.SETTINGS["local_installs.roots"],
         external_manifest_path=radar.SETTINGS["local_installs.external_manifest_path"],
     )
-    if not args.dry_run:
+    if not dry_run:
         try:
             write_installs_cache(radar.LOCAL_INSTALLS_CACHE_FILE, payload)
         except OSError as exc:
@@ -83,7 +87,7 @@ def main(argv=None):
         print(json.dumps(payload, indent=2, sort_keys=True))
     else:
         stats = payload["stats"]
-        action = "Scanned" if args.dry_run else "Cached"
+        action = "Scanned" if dry_run else "Cached"
         print(f"{action} {stats['installed']} installed, {stats['cloned']} cloned, {stats['overlaps']} overlaps.")
     return 0
 

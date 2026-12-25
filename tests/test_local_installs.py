@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -45,6 +46,7 @@ class RemoteUrlTests(unittest.TestCase):
             "https://GitHub.COM/Sample-Org/Project.Name_2.git/",
             "https://account:dummy-secret-value@github.com/Sample-Org/Project.Name_2",
             "ssh://git@github.com/Sample-Org/Project.Name_2.git",
+            "ssh://git@ssh.github.com:443/Sample-Org/Project.Name_2.git",
             "git@github.com:Sample-Org/Project.Name_2.git",
         ):
             with self.subTest(url=url):
@@ -55,6 +57,9 @@ class RemoteUrlTests(unittest.TestCase):
         for url in (
             "git@custom-alias:Sample-Org/Example-Plugin.git",
             "ssh://git@custom-alias/Sample-Org/Example-Plugin.git/",
+            "git@github.com-work:Sample-Org/Example-Plugin.git",
+            "git@work-github.com:Sample-Org/Example-Plugin.git",
+            "gh-work:Sample-Org/Example-Plugin.git",
         ):
             self.assertEqual(scanner.normalize_github_repo_url(url), expected)
 
@@ -64,6 +69,10 @@ class RemoteUrlTests(unittest.TestCase):
             "https://github.com.evil.tld/sample/example",
             "git@not-github.com:sample/example.git",
             "ssh://git@github.com.evil.tld/sample/example",
+            "git@evilgithub.com:sample/example.git",
+            "git@github.com-work.evil.tld:sample/example.git",
+            "https://work-github.com/sample/example",
+            "https://ssh.github.com/sample/example",
             "https://github.com@sample.invalid/sample/example",
             "https://github.com/sample/example/tree/main",
             "https://github.com/sample/%2e%2e",
@@ -71,6 +80,8 @@ class RemoteUrlTests(unittest.TestCase):
             "https://github.com/with_underscore/example",
             "https://github.com/sample/exam\tple",
             "D:\\sample\\example",
+            "D:/sample/example",
+            "D:sample/example",
             "sample/example",
             None,
         )
@@ -186,6 +197,35 @@ class LocalInventoryTests(unittest.TestCase):
         self.assertNotIn("loop-back", cache["overlaps"])
         self.assertNotIn("forbidden", cache["overlaps"])
 
+    def test_linked_configured_roots_are_scanned(self):
+        target = self.directory / "checkout-root"
+        self.git_repo(target / "checkout", "https://github.com/sample/linked-root")
+        linked = self.directory / "linked-root"
+        self.directory_link(linked, target)
+
+        for kind in ("cloned", "installed"):
+            with self.subTest(kind=kind):
+                cache = self.snapshot((linked, kind))
+                self.assertEqual(cache["stats"]["roots_scanned"], 1)
+                self.assertEqual(cache["repos"]["sample/linked-root"]["status"], kind)
+
+    def test_linked_installed_containers_allow_entry_links_and_deduplicate(self):
+        installed = self.directory / "inventory"
+        installed.mkdir()
+        target = installed / "deployed-entries"
+        target.mkdir()
+        deployed = self.git_repo(self.directory / "checkout", "https://github.com/sample/container-link")
+        self.directory_link(target / "entry", deployed)
+        self.directory_link(target / "loop-back", installed)
+        self.directory_link(installed / "skills", target)
+        self.directory_link(installed / "plugins", target)
+
+        cache = self.snapshot((installed, "installed"))
+        self.assertEqual(cache["repos"], {
+            "sample/container-link": {"status": "installed", "source_kind": "git_remote", "count": 1},
+        })
+        self.assertNotIn("loop-back", cache["overlaps"])
+
     def test_json_and_yaml_install_metadata(self):
         inventory = self.directory / "inventory"
         self.write(inventory / "plugins/one/plugin.yaml", (
@@ -216,6 +256,63 @@ class LocalInventoryTests(unittest.TestCase):
         self.assertEqual(scanner.match_repo_install_status(cache, "sample/alias-plugin"),
                          {"status": "possible_overlap", "source_kind": "plugin_manifest"})
         self.assertNotIn("sensitive-location", json.dumps(cache))
+
+    def test_plugin_metadata_only_accepts_declared_repository_fields(self):
+        inventory = self.directory / "inventory"
+        self.write(inventory / "json-plugin/plugin.json", '{"repo":"a/mine","dependencies":[{"repo":"b/dep"}]}')
+        self.write(inventory / "json-object/plugin.json", json.dumps({
+            "repository": {"url": "https://github.com/sample/json-object"},
+            "devDependencies": {"source": "https://github.com/sample/json-dev"},
+            "author": {"repo": "sample/json-author"},
+        }))
+        self.write(inventory / "yaml-plugin/plugin.yaml", (
+            'repository:\n'
+            '  url: https://github.com/sample/yaml-plugin\n'
+            '  nested:\n'
+            '    url: https://github.com/sample/yaml-nested\n'
+            'peerDependencies:\n'
+            '  - repo: sample/yaml-peer\n'
+            'requires:\n'
+            '  repo: sample/yaml-requires\n'
+            'homepage: https://github.com/sample/yaml-homepage\n'
+            'docs:\n'
+            '  repository:\n'
+            '    url: https://github.com/sample/yaml-docs\n'
+        ))
+
+        cache = self.snapshot((inventory, "installed"))
+        self.assertEqual(set(cache["repos"]), {"a/mine", "sample/json-object", "sample/yaml-plugin"})
+        self.assertIsNone(scanner.match_repo_install_status(cache, "b/dep")["status"])
+
+    def test_skills_lock_metadata_is_scoped_to_skill_entries(self):
+        inventory = self.directory / "inventory"
+        self.write(inventory / ".skills-manager.lock", json.dumps({
+            "repo": "sample/lock-root",
+            "skills": [{
+                "source": {"repo": "sample/locked"},
+                "dependencies": [{"repo": "sample/dependency"}],
+            }],
+            "docs": {"repo": "sample/lock-docs"},
+        }))
+        self.write(inventory / "skills/first/.skills-manager.lock", (
+            'repo: sample/yaml-root\n'
+            'skills:\n'
+            '  first:\n'
+            '    source:\n'
+            '      repo: sample/yaml-locked\n'
+            '    dependencies:\n'
+            '      repo: sample/yaml-dependency\n'
+        ))
+        self.write(inventory / "skills/second/.skills-manager.lock", (
+            'skills:\n'
+            '  - repository:\n'
+            '      url: https://github.com/sample/yaml-list\n'
+            '    requires:\n'
+            '      repo: sample/yaml-requirement\n'
+        ))
+
+        cache = self.snapshot((inventory, "installed"))
+        self.assertEqual(set(cache["repos"]), {"sample/locked", "sample/yaml-locked", "sample/yaml-list"})
 
     def test_install_status_priority_counts_and_privacy(self):
         clones = self.directory / "cloned"
@@ -263,8 +360,7 @@ class LocalInventoryTests(unittest.TestCase):
         valid = self.git_repo(self.directory / "valid", "https://github.com/sample/valid")
         file = self.directory / "file"
         self.write(file, "not a folder")
-        unreadable = self.directory / "unreadable"
-        unreadable.mkdir()
+        unreadable = self.git_repo(self.directory / "unreadable", "https://github.com/sample/unreadable")
         original_scandir = os.scandir
 
         def scandir(path):
@@ -276,7 +372,8 @@ class LocalInventoryTests(unittest.TestCase):
             cache = self.snapshot((file, "cloned"), (self.directory / "missing", "cloned"),
                                   (unreadable, "cloned"), (valid, "cloned"))
         self.assertEqual(set(cache["repos"]), {"sample/valid"})
-        self.assertEqual(cache["stats"]["roots_skipped"], 2)
+        self.assertEqual(cache["stats"]["roots_scanned"], 1)
+        self.assertEqual(cache["stats"]["roots_skipped"], 3)
 
     def test_external_manifest_merges_only_exact_versioned_entries(self):
         cloned = self.git_repo(self.directory / "cloned", "https://github.com/sample/shared")
@@ -355,11 +452,13 @@ class LocalInventoryTests(unittest.TestCase):
         self.assertEqual(path.read_bytes(), before)
         self.assertEqual(list(self.directory.iterdir()), [path])
 
-    def run_cli(self, *args):
+    def run_cli(self, *args, scripts=SCRIPTS, dry_run=False):
         env = dict(os.environ)
         env.pop("DRY_RUN", None)
+        if dry_run:
+            env["DRY_RUN"] = "1"
         return subprocess.run(
-            [sys.executable, str(SCRIPTS / "gitradar-local-installs.py"), *args],
+            [sys.executable, str(scripts / "gitradar-local-installs.py"), *args],
             cwd=self.directory, env=env, capture_output=True, text=True, timeout=20,
         )
 
@@ -396,6 +495,32 @@ class LocalInventoryTests(unittest.TestCase):
             self.assertEqual(run.stdout, "")
             self.assertNotIn("private-settings", run.stderr)
             self.assertNotIn(str(self.directory), run.stderr)
+
+    def test_cli_rejects_an_explicitly_empty_settings_path(self):
+        scripts = self.directory / "scripts"
+        scripts.mkdir()
+        for name in ("gitradar-local-installs.py", "gitradar_local_installs.py", "gitradar-discover.py"):
+            shutil.copyfile(SCRIPTS / name, scripts / name)
+
+        run = self.run_cli("--settings", "", "--json", scripts=scripts)
+        self.assertEqual(run.returncode, 2)
+        self.assertEqual(run.stdout, "")
+        self.assertFalse((self.directory / "data" / "local-installs.json").exists())
+
+    def test_cli_environment_dry_run_still_emits_json_without_writing(self):
+        installed = self.git_repo(self.directory / "installed", "https://github.com/sample/environment")
+        settings = self.directory / "settings.json"
+        cache = self.directory / "installs.json"
+        self.write(cache, "preexisting cache")
+        self.write(settings, json.dumps({"local_installs": {
+            "roots": [{"path": installed.name, "kind": "installed"}],
+            "cache_path": cache.name,
+        }}))
+
+        run = self.run_cli("--settings", str(settings), "--json", dry_run=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(set(json.loads(run.stdout)["repos"]), {"sample/environment"})
+        self.assertEqual(cache.read_text(encoding="utf-8"), "preexisting cache")
 
 
 if __name__ == "__main__":

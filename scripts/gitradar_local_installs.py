@@ -23,19 +23,26 @@ _SOURCE_KINDS = (
 _PRUNED_DIRS = {
     ".git", "node_modules", ".venv", "venv", "__pycache__", ".tox", "target", "dist", "build",
 }
+_INSTALL_CONTAINERS = {"skills", "plugins"}
 _GENERIC_NAMES = {
     "skills", "plugins", "docs", "cli", "tools", "scripts", "app", "core", "src", "lib",
     "test", "tests", "main", "data", "config", "web", "server", "client", "agent", "agents",
 }
 _OWNER = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _REPO = re.compile(r"[a-z0-9_.-]{1,100}")
-_SCP_REMOTE = re.compile(r"[^@/:\s]+@([a-z0-9_.-]+):([^/].*)", re.IGNORECASE)
+_SCP_REMOTE = re.compile(r"(?:([^@/:\\\s]+)@)?([a-z0-9_.-]+):([^/\\].*)", re.IGNORECASE)
+_SSH_HOST = re.compile(r"[a-z0-9_.-]+")
+_GITHUB_ACCOUNT_ALIAS = re.compile(r"(?:github\.com-[a-z0-9-]+|[a-z0-9-]+-github\.com)")
 _WINDOWS_DRIVE = re.compile(r"([a-zA-Z]):[/\\]")
 _REMOTE_SECTION = re.compile(r'remote\s+"(origin|upstream)"', re.IGNORECASE)
 _GIT_SECTION = re.compile(r"\[([^\]]+)\]\s*(?:[#;].*)?")
 _GIT_URL = re.compile(r'url\s*=\s*(?:"([^"\\]*)"|([^"#;\s]+))\s*(?:[#;].*)?', re.IGNORECASE)
-_METADATA_FIELDS = {"source", "url", "repo", "repository", "repo_url", "repository_url"}
-_YAML_FIELD = re.compile(r"""(\s*(?:-\s+)?)["']?([\w-]+)["']?\s*:\s*(.*)""")
+_PLUGIN_REPO_FIELDS = {("source",), ("url",), ("repo",), ("repository",), ("repository", "url")}
+_LOCK_REPO_FIELDS = _PLUGIN_REPO_FIELDS | {("source", "repo"), ("source", "url")}
+_UNRELATED_METADATA = {
+    "dependencies", "devDependencies", "peerDependencies", "requires", "author", "homepage", "docs",
+}
+_YAML_FIELD = re.compile(r"""("[^"]*"|'[^']*'|[\w.-]+)\s*:(?:[ \t]+(.*)|$)""")
 _YAML_SCALAR = re.compile(r'''"([^"\\]*)"|'([^']*)'|([^"'\s#]+)''')
 
 
@@ -69,7 +76,9 @@ def normalize_github_repo_url(raw_url):
 
     scp = _SCP_REMOTE.fullmatch(url)
     if scp:
-        host, repo_path = scp.groups()
+        user, host, repo_path = scp.groups()
+        if user is None and len(host) == 1 and host.isalpha():
+            return None  # A Windows drive-relative path has the same spelling.
         is_ssh = True
     else:
         try:
@@ -89,9 +98,10 @@ def normalize_github_repo_url(raw_url):
     repo = _repo_identity(repo_path.lower().removesuffix("/").removesuffix(".git"))
     if repo is None:
         return None
-    if host == "github.com":
+    if host == "github.com" or (is_ssh and host == "ssh.github.com"):
         return {"repo_norm": repo, "exact": True}
-    if is_ssh and "github.com" not in host and re.fullmatch(r"[a-z0-9_.-]+", host):
+    account_alias = host != "not-github.com" and _GITHUB_ACCOUNT_ALIAS.fullmatch(host)
+    if is_ssh and _SSH_HOST.fullmatch(host) and ("github.com" not in host or account_alias):
         return {"repo_norm": None, "bare_name": repo.split("/")[1], "exact": False}
     return None
 
@@ -190,49 +200,102 @@ def _json_document(text):
         return None
 
 
-def _json_metadata_fields(document):
-    pending = [document]
-    while pending:
-        item = pending.pop()
-        if isinstance(item, list):
-            pending.extend(item)
-        elif isinstance(item, dict):
-            for key, value in item.items():
-                if key in _METADATA_FIELDS and isinstance(value, str):
-                    yield key, value
-                elif isinstance(value, (dict, list)):
-                    pending.append(value)
+def _json_metadata_fields(document, *, skill_lock):
+    if not isinstance(document, dict):
+        return
+    entries = [document]
+    if skill_lock and "skills" in document:
+        skills = document["skills"]
+        if isinstance(skills, dict):
+            entries = [entry for name, entry in skills.items() if name not in _UNRELATED_METADATA]
+        elif isinstance(skills, list):
+            entries = skills
+        else:
+            return
+
+    paths = sorted(_LOCK_REPO_FIELDS if skill_lock else _PLUGIN_REPO_FIELDS)
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        for path in paths:
+            parent = entry if len(path) == 1 else entry.get(path[0])
+            if isinstance(parent, dict) and isinstance(value := parent.get(path[-1]), str):
+                yield path[-1], value
 
 
-def _yaml_metadata_fields(text):
-    """Extract simple mapping scalars from block YAML metadata."""
-    block_indent = None
-    for line in text.splitlines():
-        if not line.strip() or line.lstrip().startswith("#"):
+def _yaml_mapping_fields(text):
+    """Read block mapping paths without interpreting YAML tags or scalar content."""
+    parents = []
+    base_indent = None
+    for raw_line in text.splitlines():
+        line = raw_line.lstrip(" ")
+        if not line.strip() or line.startswith("#"):
             continue
-        indent = len(line) - len(line.lstrip())
-        if block_indent is not None and indent > block_indent:
+        if line in ("---", "..."):
+            if line == "..." or base_indent is not None:
+                break
             continue
-        block_indent = None
-        field = _YAML_FIELD.fullmatch(line)
+
+        indent = len(raw_line) - len(line)
+        if base_indent is None:
+            base_indent = indent
+        is_item = line == "-" or line.startswith("- ")
+        while parents and parents[-1][0] >= indent:
+            # YAML permits an unindented sequence directly under the skills key.
+            if is_item and parents == [(indent, "skills", True)]:
+                break
+            parents.pop()
+        if (not parents and indent != base_indent) or (parents and not parents[-1][2]):
+            continue
+
+        if is_item:
+            parents.append((indent, None, True))
+            value = line[1:].lstrip()
+            indent += len(line) - len(value)
+            line = value
+            if not line or line.startswith("#"):
+                continue
+        field = _YAML_FIELD.fullmatch(line.rstrip())
         if not field:
+            parents.append((indent, None, False))
             continue
-        prefix, key, value = field.groups()
+
+        key, value = field.groups()
+        key = key.strip("\"'")
+        value = (value or "").strip()
+        if value.startswith("#"):
+            value = ""
         scalar = _YAML_SCALAR.fullmatch(value.split(" #", 1)[0].rstrip())
-        if value.startswith(("|", ">")):
-            block_indent = len(prefix)
-        elif scalar and key in _METADATA_FIELDS:
-            yield key, next(part for part in scalar.groups() if part is not None)
+        scalar_value = next(part for part in scalar.groups() if part is not None) if scalar else None
+        path = tuple(parent[1] for parent in parents) + (key,)
+        yield path, scalar_value
+        parents.append((indent, key, not value))
+
+
+def _yaml_metadata_fields(text, *, skill_lock):
+    allowed = _LOCK_REPO_FIELDS if skill_lock else _PLUGIN_REPO_FIELDS
+    root_fields = []
+    has_skill_entries = False
+    for path, value in _yaml_mapping_fields(text):
+        if skill_lock and path[0] == "skills":
+            has_skill_entries = True
+            if len(path) >= 3 and path[1] not in _UNRELATED_METADATA and path[2:] in allowed and value is not None:
+                yield path[-1], value
+        elif path in allowed and value is not None:
+            root_fields.append((path[-1], value))
+    if not has_skill_entries:
+        yield from root_fields
 
 
 def _metadata_identities(path):
     text = _read_text(path)
     if not text:
         return
+    skill_lock = path.name == ".skills-manager.lock"
     if path.suffix == ".json" or text.lstrip().startswith(("{", "[")):
-        fields = _json_metadata_fields(_json_document(text))
+        fields = _json_metadata_fields(_json_document(text), skill_lock=skill_lock)
     else:
-        fields = _yaml_metadata_fields(text)
+        fields = _yaml_metadata_fields(text, skill_lock=skill_lock)
     for field, value in fields:
         remote = normalize_github_repo_url(value)
         if remote:
@@ -252,7 +315,8 @@ def _directory_evidence(root, kind, max_depth):
         info = _file_info(directory)
         if info is None:
             continue
-        if is_entry and _is_link(info):
+        is_container = kind == "installed" and depth == 1 and name.lower() in _INSTALL_CONTAINERS
+        if (depth == 0 or is_entry or is_container) and _is_link(info):
             try:
                 directory = Path(os.path.realpath(directory, strict=True))
             except (OSError, ValueError):
@@ -264,34 +328,39 @@ def _directory_evidence(root, kind, max_depth):
         identity = (info.st_dev, info.st_ino)
         if identity in visited:
             continue
-        visited.add(identity)
         marker = _file_info(directory / ".git")
         if marker is not None and (
             _is_link(marker) or not (stat.S_ISDIR(marker.st_mode) or stat.S_ISREG(marker.st_mode))
         ):
             marker = None
+        descend = marker is None and depth < max_depth
+        if descend or depth == 0:
+            try:
+                with os.scandir(directory) as entries:
+                    if descend:
+                        entry_children = kind == "installed" and (depth == 0 or is_container)
+                        pending.extend(_child_directories(entries, depth, entry_children))
+            except OSError:
+                continue
+        visited.add(identity)
         yield directory, identity, marker, is_entry, name
-        if marker is not None or depth >= max_depth:
+
+
+def _child_directories(entries, depth, entry_children):
+    # A container can share its target with a directory that has weaker traversal rules.
+    if depth == 0 and entry_children:
+        ordered = sorted(entries, key=lambda item: (item.name.lower() not in _INSTALL_CONTAINERS, item.name))
+    else:
+        ordered = sorted(entries, key=lambda item: item.name)
+    children = []
+    for entry in ordered:
+        name = entry.name.lower()
+        if name in _PRUNED_DIRS:
             continue
-        # Installed roots may be the skills/plugins directory or its parent.
-        entry_children = kind == "installed" and (
-            depth == 0 or (depth == 1 and not is_entry and name.lower() in {"skills", "plugins"})
-        )
-        pending.extend(_child_directories(directory, depth, entry_children))
-
-
-def _child_directories(directory, depth, entry_children):
-    try:
-        with os.scandir(directory) as entries:
-            for entry in sorted(entries, key=lambda item: item.name):
-                name = entry.name.lower()
-                if name in _PRUNED_DIRS:
-                    continue
-                is_entry = entry_children and not (depth == 0 and name in {"skills", "plugins"})
-                if is_entry or entry.is_dir(follow_symlinks=False):
-                    yield Path(entry.path), depth + 1, is_entry
-    except OSError:
-        return
+        is_entry = entry_children and not (depth == 0 and name in _INSTALL_CONTAINERS)
+        if entry_children or entry.is_dir(follow_symlinks=False):
+            children.append((Path(entry.path), depth + 1, is_entry))
+    return children
 
 
 def _schema_matches(document):
