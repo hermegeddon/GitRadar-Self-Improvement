@@ -174,7 +174,17 @@ def run_list_file(folder, prefix="github-radar"):
     return None
 
 
-def projected_scores(radar, folder, prefix, day):
+def _daily_settings(radar):
+    path = radar.SETTINGS.get("studio.radar_settings_path")
+    if not path:
+        return None
+    try:
+        return radar.load_settings(path)
+    except radar.SettingsError:
+        return None
+
+
+def projected_scores(radar, folder, prefix, day, radar_settings=None):
     """Read-only view of a fully reproducible, pre-scaling daily generation.
 
     No reconstruction from list-only history. The first new-scale scan fails
@@ -206,8 +216,13 @@ def projected_scores(radar, folder, prefix, day):
                 or len(doc["repos"]) != manifest["repos_found"] or len(saved) != manifest["repos_listed"]):
             return None
         details = {row["full_name"]: row for row in _snapshot_finds(doc)[1]}
+        if radar_settings is None:
+            radar_settings = _daily_settings(radar) or radar.SETTINGS
+        if radar_settings.get("scoring.engine") != "stack":
+            return None
+        stack_path = radar_settings.get("scoring.stack_path") or radar.SETTINGS.get("scoring.stack_path")
         scorer = radar._load_score_module()
-        stack = scorer.load_stack()
+        stack = scorer.load_stack(stack_path, strict=True) if stack_path else scorer.load_stack()
         ceiling = scorer.stack_ceiling(stack)
         if ceiling <= 100:
             return None
@@ -696,7 +711,8 @@ class Studio:
             if today in finds:
                 preview = None
                 if radar_settings["scoring.engine"] == "stack":
-                    preview = projected_scores(self.radar, os.path.join(self.output_dir, day), prefix, day)
+                    preview = projected_scores(self.radar, os.path.join(self.output_dir, day), prefix, day,
+                                               radar_settings)
                 finds[today] = preview or [extra.get(row["full_name"].lower(), row) for row in finds[today]]
             else:
                 finds[today] = details
@@ -814,13 +830,7 @@ class Studio:
     # -- settings
     def radar_settings(self):
         """The daily radar's settings, read fresh (they can change outside the studio)."""
-        path = self.settings.get("studio.radar_settings_path")
-        if not path:
-            return None
-        try:
-            return self.radar.load_settings(path)
-        except self.radar.SettingsError:
-            return None
+        return _daily_settings(self.radar)
 
     def edit_settings(self, changes):
         if not isinstance(changes, list) or not changes:

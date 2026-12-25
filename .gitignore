@@ -1,6 +1,10 @@
 # User-generated data (cache, discoveries, thresholds, metrics, recommendations)
 data/
 
+# Local settings and Studio's copies of edited files
+config/settings.json
+*.studio-bak-*
+
 # Generated reports (HTML, repo lists, run records)
 output/
 

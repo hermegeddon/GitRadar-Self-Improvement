@@ -6,7 +6,7 @@ classifies into labels (ADOPT, EXTRACT, FORK/PRODUCT, PLUGIN/SKILL, INSPIRATION,
 and outputs recommendations.json.
 
 Usage:
-    python3 scripts/gitradar-score.py [--input DISCOVERIES_JSON] [--output RECOMMENDATIONS_JSON]
+    python3 scripts/gitradar-score.py [--stack PATH] [--input DISCOVERIES_JSON] [--output RECOMMENDATIONS_JSON]
 
 Defaults:
     --input: data/discoveries.json
@@ -24,8 +24,30 @@ import math
 DATA_DIR = os.path.join(os.path.dirname(__file__), "..", "data")
 STACK_FILE = os.path.join(os.path.dirname(__file__), "..", "config", "stack.json")
 
-def load_stack():
-    """Load stack preferences from config/stack.json, merging with defaults for safety."""
+def _check_weight(key, value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{key} must be a finite number")
+
+
+def _validate_stack(stack, defaults):
+    if not isinstance(stack, dict):
+        raise ValueError("stack must be a JSON object")
+    for key, value in stack.items():
+        default = defaults.get(key)
+        if isinstance(default, dict):
+            if not isinstance(value, dict):
+                raise ValueError(f"{key} must be an object of weights")
+            for name, weight in value.items():
+                _check_weight(f"{key}.{name}", weight)
+        elif isinstance(default, list):
+            if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+                raise ValueError(f"{key} must be a list of strings")
+        elif key == "topic_bonus":
+            _check_weight(key, value)
+
+
+def load_stack(path=None, *, strict=False):
+    """Only the implicit bundled file may fall back to built-in preferences."""
     # Built-in defaults (same as in config/stack.json)
     defaults = {
         "name": "default",
@@ -100,21 +122,27 @@ def load_stack():
             "unlocker", "crack", "cracked", "free download", "spammer"
         ]
     }
+    source = STACK_FILE if path is None else path
     try:
-        with open(STACK_FILE) as f:
+        with open(source, encoding="utf-8") as f:
             user_stack = json.load(f)
-        # Deep merge: user values override defaults
-        def deep_merge(base, update):
-            for key, value in update.items():
-                if key in base and isinstance(base[key], dict) and isinstance(value, dict):
-                    deep_merge(base[key], value)
-                else:
-                    base[key] = value
-        deep_merge(defaults, user_stack)
+        _validate_stack(user_stack, defaults)
+    except OSError:
+        if strict or path is not None:
+            raise
         return defaults
-    except (json.JSONDecodeError, OSError):
-        # If file missing or invalid, return hard-coded defaults
+    except (ValueError, OverflowError, RecursionError) as exc:
+        if strict or path is not None:
+            raise ValueError(f"invalid stack in {source}: {exc}") from exc
         return defaults
+
+    # Weight maps have one numeric leaf per preference. Lists replace the entire selection.
+    for key, value in user_stack.items():
+        if isinstance(defaults.get(key), dict):
+            defaults[key].update(value)
+        else:
+            defaults[key] = value
+    return defaults
 
 def load_json_file(filepath):
     """Load a JSON file, return empty dict if not found or invalid."""
@@ -272,14 +300,17 @@ def classify_repo(score):
 
 def main():
     parser = argparse.ArgumentParser(description="Score and classify GitRadar discoveries.")
+    parser.add_argument("--stack", help="Stack preferences JSON file (default: config/stack.json)")
     parser.add_argument("--input", default=os.path.join(DATA_DIR, "discoveries.json"),
                         help="Input discoveries JSON file (default: data/discoveries.json)")
     parser.add_argument("--output", default=os.path.join(DATA_DIR, "recommendations.json"),
                         help="Output recommendations JSON file (default: data/recommendations.json)")
     args = parser.parse_args()
 
-    # Load stack preferences
-    stack = load_stack()
+    try:
+        stack = load_stack(args.stack) if args.stack is not None else load_stack()
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
     # Load discoveries
     discoveries = load_json_file(args.input)
     if not discoveries or "repos" not in discoveries:

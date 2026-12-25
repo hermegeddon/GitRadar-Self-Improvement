@@ -97,6 +97,24 @@ def _is_count(value):
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
+def _count_at_least(minimum):
+    return lambda value: _is_count(value) and value >= minimum
+
+
+def _is_optional_path(value):
+    return value is None or value == "" or _is_text(value)
+
+
+def _is_install_roots(value):
+    return isinstance(value, list) and all(
+        isinstance(root, dict)
+        and root.keys() == {"path", "kind"}
+        and _is_text(root["path"])
+        and root["kind"] in ("installed", "cloned")
+        for root in value
+    )
+
+
 def _is_demand_window(value):
     # Fixed by the approved design, not tuned: the one window is 365 days.
     return value == 365 and isinstance(value, int) and not isinstance(value, bool)
@@ -196,9 +214,22 @@ SETTING_SPECS = {
         ["python", "typescript", "rust", "cli", "tui", "terminal", "proxy", "filter", "automation"],
         "a list of distinct lowercase words (no blanks)",
     ),
-    # Which scorer ranks the repos: "stack" reads config/stack.json (falling back to the
-    # keyword rules if it cannot load); "keywords" always uses the keyword rules below.
     "scoring.engine": Setting(_is_scoring_engine, "stack", 'one of "stack" or "keywords"'),
+    "scoring.stack_path": Setting(_is_optional_path, None, "a file path, null or empty string", True),
+    "signals.db_path": Setting(_is_optional_path, None, "a file path, null or empty string", True),
+    "signals.daily_top": Setting(_is_count, 60, "a whole number, 0 or more"),
+    "signals.library_cap": Setting(_is_count, 40, "a whole number, 0 or more"),
+    "signals.vitality_window_days": Setting(_count_at_least(30), 400, "a whole number, 30 or more"),
+    "signals.vitality_max_pages": Setting(_count_at_least(1), 5, "a whole number, 1 or more"),
+    "signals.stale_after_days": Setting(_count_at_least(1), 21, "a whole number, 1 or more"),
+    "local_installs.roots": Setting(
+        _is_install_roots, [], 'a list of objects with a non-empty path and kind "installed" or "cloned"'
+    ),
+    "local_installs.cache_path": Setting(_is_optional_path, None, "a file path, null or empty string", True),
+    "local_installs.external_manifest_path": Setting(
+        _is_optional_path, None, "a file path, null or empty string", True
+    ),
+    "local_installs.ttl_seconds": Setting(_count_at_least(60), 900, "a whole number, 60 or more"),
     "scoring.weights.high": Setting(_is_score, 20, "a whole number from 0 to 100"),
     "scoring.weights.generic": Setting(_is_score, 5, "a whole number from 0 to 100"),
     "scoring.weights.signal_floor": Setting(_is_score, 20, "a whole number from 0 to 100"),
@@ -397,6 +428,11 @@ def load_settings(path):
     if not isinstance(document, dict):
         raise SettingsError(f"{path} must hold one JSON object at the top level")
 
+    here = os.path.dirname(os.path.abspath(path))
+
+    def resolve_path(value):
+        return os.path.normpath(os.path.join(here, os.path.expanduser(value)))
+
     problems = []
     bad_keys = set()
     for dotted, value, known in _walk_settings(document):
@@ -411,8 +447,9 @@ def load_settings(path):
             shown = "(not shown)" if dotted in SECRET_SHAPED else json.dumps(value)
             problems.append(f'"{dotted}" must be {spec.wanted}, got {shown}')
         elif spec.is_path:
-            here = os.path.dirname(os.path.abspath(path))
-            values[dotted] = os.path.normpath(os.path.join(here, os.path.expanduser(value)))
+            values[dotted] = resolve_path(value) if value else None
+        elif dotted == "local_installs.roots":
+            values[dotted] = [dict(root, path=resolve_path(root["path"])) for root in value]
         else:
             values[dotted] = value
     for group in SETTING_GROUPS:
@@ -455,6 +492,7 @@ ENRICH_AUDIENCE = SETTINGS["enrich.audience"]
 ATTACH_TAG = SETTINGS["output.attach_tag"]
 STDOUT_FORMAT = SETTINGS["output.stdout_format"]
 SCORING_ENGINE = SETTINGS["scoring.engine"]
+STACK_PATH = SETTINGS["scoring.stack_path"]
 RELEVANCE_HIGH = list(SETTINGS["scoring.relevance_words.high"])
 RELEVANCE_GENERIC = list(SETTINGS["scoring.relevance_words.generic"])
 RELEVANCE_HIGH_WEIGHT = SETTINGS["scoring.weights.high"]
@@ -2132,8 +2170,17 @@ def _load_score_module():
         _score_module = module
         return module
     except Exception as e:
-        print(f"WARN: config-driven scorer unavailable ({e}); using fallback", file=sys.stderr)
+        print(f"WARN: config-driven scorer unavailable ({e})", file=sys.stderr)
         return None
+
+
+def _explicit_stack(module):
+    if module is None:
+        raise SettingsError("scoring.stack_path requires the stack scorer")
+    try:
+        return module.load_stack(STACK_PATH, strict=True)
+    except (OSError, ValueError) as exc:
+        raise SettingsError(f"scoring.stack_path: {exc}") from exc
 
 
 CLASSIFICATION_REASONS = {
@@ -2149,7 +2196,7 @@ CLASSIFICATION_REASONS = {
 def score_all(repos):
     """Score, classify and explain every repo, then sort by score descending.
 
-    Uses the documented config/stack.json preferences through
+    Uses the configured stack preferences through
     gitradar-score.py so the configured stack actually shapes the output,
     unless the settings choose the keyword scorer (scoring.engine).
     The rationale is deterministic — it states the score and label — and is
@@ -2162,7 +2209,9 @@ def score_all(repos):
 
     module = _load_score_module()
     stack = None
-    if module is not None:
+    if STACK_PATH:
+        stack = _explicit_stack(module)
+    elif module is not None:
         try:
             stack = module.load_stack()
         except Exception as e:
@@ -2184,7 +2233,8 @@ def score_all(repos):
         scored.append(r)
 
     if module is not None:
-        print(f"SCORE: using config/stack.json via gitradar-score.py", file=sys.stderr)
+        source = "scoring.stack_path" if STACK_PATH else "config/stack.json"
+        print(f"SCORE: using {source} via gitradar-score.py", file=sys.stderr)
     else:
         print("SCORE: config-driven scorer unavailable; builtin keywords only", file=sys.stderr)
     return sorted(scored, key=lambda x: x.get("score", 0), reverse=True)
@@ -3134,6 +3184,9 @@ def build_text_summary(repos, stats, extra_stats, filter_reasons=None):
 
 
 def main():
+    # Studio imports the settings reader even when historical preferences are unavailable.
+    if SCORING_ENGINE == "stack" and STACK_PATH:
+        _explicit_stack(_load_score_module())
     reset_acquisition()
     thresholds = load_thresholds()
     queries = build_queries(thresholds)
@@ -3358,4 +3411,8 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except SettingsError as exc:
+        print(f"{os.path.basename(__file__)}: settings error: {exc}", file=sys.stderr)
+        sys.exit(2)

@@ -22,6 +22,7 @@
   },
   "scoring": {
     "engine": "stack",
+    "stack_path": "stack.json",
     "relevance_words": {
       "high": [
         "mcp server",
@@ -83,6 +84,20 @@
       "product": "Could become a standalone product or fork.",
       "tool": "High-score repo: evaluate for adoption before installing."
     }
+  },
+  "signals": {
+    "db_path": "../data/repo-signals.sqlite",
+    "daily_top": 60,
+    "library_cap": 40,
+    "vitality_window_days": 400,
+    "vitality_max_pages": 5,
+    "stale_after_days": 21
+  },
+  "local_installs": {
+    "roots": [],
+    "cache_path": "../data/local-installs.json",
+    "external_manifest_path": "",
+    "ttl_seconds": 900
   },
   "lanes": {
     "catalogue": {
