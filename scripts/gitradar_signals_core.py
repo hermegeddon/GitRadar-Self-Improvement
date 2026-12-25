@@ -170,14 +170,22 @@ def upsert_family(db, repo, family, values):
 
 
 def record_weekly(db, generation, repos, now):
-    """Publish the whole cohort together. Replaying a generation preserves its first reading."""
+    """Keep the first measured reading, allowing a retry to fill an outage gap."""
     db.executemany("""
         INSERT INTO weekly_activity
         SELECT ?, repo_norm, pushed_at, activity_kind, pitch_similarity,
                description_ratio, readme_ratio, ?
         FROM repo_signals WHERE repo_norm=?
-        ON CONFLICT(generation, repo_norm) DO NOTHING
+        ON CONFLICT(generation, repo_norm) DO UPDATE SET
+            pushed_at=excluded.pushed_at, activity_kind=excluded.activity_kind,
+            pitch_similarity=excluded.pitch_similarity, description_ratio=excluded.description_ratio,
+            readme_ratio=excluded.readme_ratio, recorded_at=excluded.recorded_at
+        WHERE weekly_activity.activity_kind IS NULL
     """, ((generation, now, repo) for repo in repos))
+
+
+def _query_map(db, query):
+    return {row["repo_norm"]: dict(row) for row in db.execute(query)}
 
 
 def _read_map(db_path, query):
@@ -190,7 +198,7 @@ def _read_map(db_path, query):
             db.execute("PRAGMA query_only=ON")
             db.execute("PRAGMA busy_timeout=100")
             db.row_factory = sqlite3.Row
-            return {row["repo_norm"]: dict(row) for row in db.execute(query)}
+            return _query_map(db, query)
     except (OSError, sqlite3.Error):
         return {}
 
@@ -207,19 +215,58 @@ def utc_time(value):
         return None
 
 
-def read_repo_signals_map(db_path, *, stale_after_days=21, as_of=None):
-    """Return raw signal rows plus days_since_last_commit and vitality_stale."""
+SIGNAL_COLUMNS = ", ".join(" ".join(FAMILIES.values()).split())
+SIGNAL_QUERY = (f"SELECT repo_norm, {SIGNAL_COLUMNS}, saturated, execution_doubt, hook, "
+                "doubt, curated_description_sha256, curated_readme_pitch_sha256, curated_at "
+                "FROM repo_signals")
+
+
+def _with_age(rows, stale_after_days, as_of):
     now = utc_time(as_of) if as_of is not None else datetime.now(timezone.utc)
-    columns = ", ".join(" ".join(FAMILIES.values()).split())
-    rows = _read_map(db_path, f"SELECT repo_norm, {columns}, saturated, execution_doubt, hook, "
-                     "doubt, curated_description_sha256, curated_readme_pitch_sha256, curated_at "
-                     "FROM repo_signals")
     for row in rows.values():
         last = utc_time(row["last_commit_date"])
         checked = utc_time(row["vitality_checked_at"])
         row["days_since_last_commit"] = (now.date() - last.date()).days if last else None
         row["vitality_stale"] = checked is None or now - checked > timedelta(days=stale_after_days)
     return rows
+
+
+def read_repo_signals_map(db_path, *, stale_after_days=21, as_of=None):
+    """Return raw signal rows plus days_since_last_commit and vitality_stale."""
+    return _with_age(_read_map(db_path, SIGNAL_QUERY), stale_after_days, as_of)
+
+
+def load_previous(db, *, stale_after_days, as_of):
+    """A writer must never mistake a failed read for missing pitch baselines."""
+    return _with_age(_query_map(db, SIGNAL_QUERY), stale_after_days, as_of)
+
+
+def repo_name(value):
+    if not isinstance(value, str):
+        return None
+    value = value.strip().lower().removesuffix(".git")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,38}/[a-z0-9_.-]{1,100}", value):
+        return None
+    if value.startswith("unknown/") or value.split("/")[1] in (".", ".."):
+        return None
+    return value
+
+
+def resolve_library_repo(fields):
+    """Resolve front matter in index order, never guessing from a page slug."""
+    for key in ("title", "repo_full_name", "full_name", "repo"):
+        name = repo_name(fields.get(key))
+        if name:
+            return name
+    for key in ("upstream_url", "repo_url", "github_url", "url"):
+        url = fields.get(key)
+        if not url:
+            continue
+        if not isinstance(url, str):
+            return None
+        match = re.fullmatch(r"https?://github\.com/([^/?#]+/[^/?#]+)/?(?:[?#].*)?", url.strip(), re.I)
+        return repo_name(match[1]) if match else None
+    return None
 
 
 def read_latest_weekly_activity(db_path):
@@ -314,16 +361,18 @@ def link_count(endpoint, status, link, body):
 def credibility(row, today):
     """A young owner is under 30 days old. Flag over 100 stars per commit."""
     keys = ("stars", "is_archived", "is_fork", "has_license", "test_count", "tree_truncated")
-    if row.get("overview_error") or row.get("tree_error") or any(row.get(k) is None for k in keys):
+    if row.get("overview_error") or any(row.get(k) is None for k in keys):
+        return None, 0.0
+    if row.get("vitality_error") and not row.get("vitality_tier"):
         return None, 0.0
 
     stars, commits = row["stars"], row.get("commit_count")
     no_tests = not row["tree_truncated"] and row["test_count"] == 0
     extreme = (stars > 1000 and commits is not None and commits <= 5 and no_tests
-               and not row.get("vitality_error") and row.get("vitality_tier") not in (None, "new"))
+               and row.get("vitality_tier") not in (None, "new"))
     penalty = 25.0 if extreme else 0.0
     owner = utc_time(row.get("owner_created_at"))
-    if commits is None or owner is None or row.get("owner_error") or row["tree_truncated"]:
+    if commits is None or owner is None or row["tree_truncated"]:
         return None, penalty
     evidence = {
         "no_license": not row["has_license"], "no_tests_detected": no_tests,
@@ -359,12 +408,15 @@ def pitch_diff(previous, description, readme, pushed_at, now):
     return compare_pitch(previous, normalize_text(description), readme_pitch(readme), pushed_at, now)
 
 
-def compare_pitch(previous, description, pitch, pushed_at, now):
+def compare_pitch(previous, description, pitch, pushed_at, now, *, topics=()):
     """Compare the same normalized excerpts used for practicality evidence."""
+    # Version the normalized topic input separately from the two pitch hashes.
+    normalized_topics = json.dumps(sorted({topic.lower() for topic in topics}))
+    topics_hash = hashlib.sha256(normalized_topics.encode()).hexdigest()
     result = {
         "description_sha256": hashlib.sha256(description.encode()).hexdigest(),
         "readme_pitch_sha256": hashlib.sha256(pitch.encode()).hexdigest(),
-        "normalization_version": "1", "pitch_checked_at": now, "pitch_error": None,
+        "normalization_version": "1+topics." + topics_hash, "pitch_checked_at": now, "pitch_error": None,
     }
     first = previous.get("baseline_set_at") is None
     if first:
@@ -382,7 +434,9 @@ def compare_pitch(previous, description, pitch, pushed_at, now):
         elif previous.get("pushed_at") != pushed_at:
             result["activity_kind"] = "minor_or_code_push"
         else:
-            result["activity_kind"] = previous.get("activity_kind") or "unchanged"
+            prior = previous.get("activity_kind")
+            sticky = prior in ("substantive_update", "minor_or_code_push")
+            result["activity_kind"] = prior if sticky else "unchanged"
 
     if first or "activity_changed_at" in result:
         result.update(baseline_description_text=description, baseline_readme_pitch_text=pitch,
@@ -412,6 +466,8 @@ def relevance_score(repo, stack):
 
 
 def readiness_score(row):
+    if row.get("tree_error") and row.get("test_count") is None:
+        return None
     points = {"active": 35, "maintained": 30, "new": 20, "gone-quiet": 10, "one-burst": 8}
     score = points.get(row.get("vitality_tier"))
     if score is None:
@@ -429,19 +485,21 @@ def readiness_score(row):
 
 def practicality(paths, topics, description, pitch):
     evidence = "\n".join([*paths, *topics, description or "", pitch or ""]).lower()
+    evidence = evidence.replace("windows subsystem for linux", "wsl")
 
     def has(pattern):
         return bool(re.search(pattern, evidence))
 
     cross = has(r"\bcross[- ]platform (?:cli|web|command.line)|\bwindows,? (?:macos|linux)")
-    unsupported = has(r"\b(?:no windows support|windows (?:is )?(?:unsupported|not supported)"
-                      r"|(?:does not|doesn't) support windows)\b")
-    windows = not unsupported and (cross or has(
+    wsl_only = has(r"\bon windows[, ]+(?:use|via|requires?|through) wsl\b")
+    unsupported = has(r"\b(?:no windows support|windows (?:is )?(?:unsupported|not supported))\b"
+                      r"|(?:\bnot|n't|\bnever|\bno)\b[^.\n]{0,45}\b(?:on|for|support\w*|run\w*|work\w*) windows\b")
+    windows = not (unsupported or wsl_only) and (cross or has(
         r"\.ps1\b|\bwindows-(?:latest|20\d\d)|\bwindows (?:ci|install|support)"
         r"|\b(?:supports?|on|for) windows\b"))
     if not cross and has(r"\bpackage\.swift\b|\.xcodeproj\b|\b(?:macos|osascript)[- ]only\b"):
         platform = "macos-only"
-    elif not windows and has(r"\b(?:linux[- ]only|systemd|wayland)\b"):
+    elif wsl_only or (not windows and has(r"\b(?:linux[- ]only|systemd|wayland)\b")):
         platform = "linux-or-wsl"
     elif windows:
         platform = "windows-ok"

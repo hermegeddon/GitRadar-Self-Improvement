@@ -53,12 +53,16 @@ class TransportTests(unittest.TestCase):
     def test_redirect_auth_scope(self):
         handler = cli.SafeRedirect()
         request = Request("https://api.github.com/repos/a/b", headers={"Authorization": "Bearer example"})
+        request.add_unredirected_header("Host", "api.github.com")
+        request.add_unredirected_header("X-Private", "one request only")
         for code in (301, 307):
             same = handler.redirect_request(request, None, code, "", {}, "https://api.github.com/repos/a/c")
             self.assertEqual(same.get_header("Authorization"), "Bearer example")
             for host in ("github.com", "api.github.com.example.org", "api.github.com:9999"):
                 other = handler.redirect_request(request, None, code, "", {}, f"https://{host}/repo")
                 self.assertFalse(other.has_header("Authorization"))
+                self.assertFalse(other.has_header("Host"))
+                self.assertFalse(other.has_header("X-private"))
             self.assertIsNone(handler.redirect_request(request, None, code, "", {}, "http://api.github.com/repo"))
 
     def test_rate_limit_and_timeout(self):
@@ -75,6 +79,30 @@ class TransportTests(unittest.TestCase):
             self.assertNotIn("private", str(exc.exception))
         with patch.object(cli.time, "time", return_value=30):
             self.assertEqual(cli.retry_delay({"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "37"}), 7)
+
+    def test_excessive_retry_wait_stops_requests_without_sleep(self):
+        for status in (403, 429, 503):
+            api = cli.GitHub("example", "test")
+            error = HTTPError("", status, "", {"Retry-After": "3600"}, None)
+            with (patch.object(cli.urllib.request, "urlopen", side_effect=error) as fetch,
+                  patch.object(cli.time, "sleep") as sleep):
+                for _ in range(2):
+                    with self.assertRaisesRegex(cli.FetchError, "rate limit wait exceeds cap") as caught:
+                        api.graphql("query")
+                    self.assertEqual(caught.exception.status, status)
+                self.assertEqual(api.resume_at, 0)
+                fetch.assert_called_once()
+                sleep.assert_not_called()
+
+    def test_long_reset_after_success_cannot_delay_next_call(self):
+        api = cli.GitHub("example", "test")
+        fields = {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "3601"}
+        with (patch.object(cli.urllib.request, "urlopen", return_value=response({}, fields)),
+              patch.object(cli.time, "time", return_value=1), patch.object(cli.time, "sleep") as sleep):
+            self.assertEqual(api.graphql("query"), {})
+            with self.assertRaisesRegex(cli.FetchError, "rate limit wait exceeds cap"):
+                api.graphql("query")
+            sleep.assert_not_called()
 
     def test_transport_only_consumes_replayable_fields_and_text(self):
         spec = importlib.util.spec_from_file_location("signals_replay", SCRIPTS / "gitradar-replay.py")
@@ -131,6 +159,9 @@ class EnrichmentTests(unittest.TestCase):
         self.stars = 1000
         self.push = "2026-01-01T00:00:00Z"
         self.readme = b"Offline tool"
+        self.description = "Tool"
+        self.paths = ["install.ps1"]
+        self.topics = []
         self.calls = []
         self.opener = Mock()
         self.opener.open.side_effect = self.github
@@ -187,10 +218,11 @@ class EnrichmentTests(unittest.TestCase):
                 else:
                     data[alias].update(createdAt="2020-01-01T00:00:00Z", pushedAt=self.push,
                                        stargazerCount=self.stars, isFork=False, isArchived=False,
-                                       licenseInfo={"spdxId": "MIT"}, description="Tool")
+                                       licenseInfo={"spdxId": "MIT"}, description=self.description,
+                                       repositoryTopics={"nodes": [{"topic": {"name": t}} for t in self.topics]})
             return response({"data": data, "errors": errors})
         if path.endswith("/git/trees/abc123?recursive=1"):
-            return response({"truncated": False, "tree": [{"type": "blob", "path": "install.ps1"}]})
+            return response({"truncated": False, "tree": [{"type": "blob", "path": p} for p in self.paths]})
         if path.endswith("/commits?per_page=1"):
             return response([{}], {"Link": '<https://api.github.com/items?page=3>; rel="last"'})
         if path.endswith("/contributors?per_page=1&anon=1"):
@@ -205,6 +237,163 @@ class EnrichmentTests(unittest.TestCase):
 
     def rows(self):
         return cli.signals.read_repo_signals_map(self.db)
+
+    def test_cached_path_evidence_wins_over_text_even_after_readme_error(self):
+        self.publish([{"full_name": "a/b"}])
+        self.description = "A tool for Windows users"
+        self.paths = ["Package.swift", "gpio/driver.py"]
+        self.invoke()
+        self.assertEqual(self.rows()["a/b"]["platform_fit"], "macos-only")
+        self.calls.clear()
+        with patch.object(cli.signals, "practicality", side_effect=AssertionError):
+            for readme in (self.readme, self.readme, 503):
+                self.readme = readme
+                self.invoke()
+                row = self.rows()["a/b"]
+                self.assertEqual((row["platform_fit"], row["buy_in"]), ("macos-only", "hardware"))
+        self.assertFalse(any("/git/trees/" in path for path in self.calls))
+
+    def test_cached_powershell_evidence_and_changed_inputs(self):
+        self.publish([{"full_name": "a/b"}])
+        self.description = "systemd"
+        self.invoke()
+        self.invoke()
+        self.assertEqual(self.rows()["a/b"]["platform_fit"], "windows-ok")
+        for key, value in [("readme", b"New pitch"), ("description", "Linux only"), ("topics", ["esp32"]),
+                           ("topics", [])]:
+            setattr(self, key, value)
+            self.calls.clear()
+            self.invoke()
+            self.assertIn("/repos/a/b/git/trees/abc123?recursive=1", self.calls)
+            row = self.rows()["a/b"]
+            self.assertEqual(row["platform_fit"], "windows-ok")
+            self.assertEqual(row["buy_in"], "hardware" if self.topics else "unknown")
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute("UPDATE repo_signals SET rubric_version='obsolete', platform_fit=NULL")
+            db.commit()
+        self.calls.clear()
+        self.invoke()
+        self.assertIn("/repos/a/b/git/trees/abc123?recursive=1", self.calls)
+        self.assertEqual(self.rows()["a/b"]["platform_fit"], "windows-ok")
+
+    def test_overview_failure_and_open_circuit_preserve_scores(self):
+        self.stars = 2000
+        self.publish([{"full_name": "a/b"}])
+        self.invoke()
+        before = self.rows()["a/b"]
+        self.assertEqual(before["star_farm_penalty"], 25)
+        self.assertIsNotNone(before["caution_flags_json"])
+        for error in ("HTTP 502", "GraphQL circuit open"):
+            with patch.object(cli.signals.GraphQL, "batch", return_value={"a/b": cli.FetchError(error)}):
+                self.invoke()
+            self.assertEqual(self.rows()["a/b"], dict(before, overview_error=error))
+
+    def test_history_timeout_and_failed_tree_retain_measured_scores(self):
+        self.stars = 2000
+        self.publish([{"full_name": "a/b"}])
+        self.invoke()
+        before = self.rows()["a/b"]
+        with patch.object(cli.signals.GraphQL, "histories", return_value={"a/b": cli.FetchError("timeout")}):
+            self.invoke()
+        history_failed = self.rows()["a/b"]
+        self.assertEqual(history_failed["vitality_error"], "timeout")
+        self.push = "2026-01-03T00:00:00Z"
+        with patch.object(cli.GitHub, "tree", side_effect=cli.FetchError("unavailable")):
+            self.invoke()
+        tree_failed = self.rows()["a/b"]
+        self.assertEqual(tree_failed["tree_error"], "unavailable")
+        for row in (history_failed, tree_failed):
+            for key in ("readiness_score", "star_farm_penalty", "caution_flags_json", "vitality_tier", "test_count"):
+                self.assertEqual(row[key], before[key], key)
+
+    def test_library_cap_prioritizes_unmeasured_then_oldest_then_failed(self):
+        self.publish([])
+        for name in ("a", "b", "c", "z"):
+            (self.library / (name + ".md")).write_text(f"---\nrepo_full_name: Lib/{name}\n---\n")
+        with closing(cli.signals.open_writer(self.db)) as db:
+            db.executemany("INSERT INTO repo_signals (repo_norm, overview_error, vitality_checked_at) VALUES (?,?,?)",
+                           [("lib/a", "HTTP 502", None), ("lib/b", None, "2020-01-01"),
+                            ("lib/c", None, "2019-01-01")])
+            db.commit()
+        for name in ("z", "c", "b", "a"):
+            self.calls.clear()
+            self.invoke()
+            self.assertIn(f"/repos/lib/{name}/readme?ref=abc123", self.calls)
+            self.assertEqual(self.calls.count("/users/lib"), 1)
+
+    def test_previous_is_loaded_through_writer_and_read_failure_aborts(self):
+        self.publish([{"full_name": "a/b"}])
+        self.invoke()
+        before = self.rows()["a/b"]
+        self.opener.open.reset_mock()
+
+        def unavailable(db, **kwargs):
+            self.assertEqual(db.execute("PRAGMA busy_timeout").fetchone()[0], 5000)
+            raise sqlite3.OperationalError("locked")
+
+        with (patch.object(cli.signals, "read_repo_signals_map", side_effect=AssertionError),
+              patch.object(cli.signals, "load_previous", side_effect=unavailable)):
+            self.assertEqual(cli.main(["enrich", "--settings", str(self.settings)]), 1)
+        self.opener.open.assert_not_called()
+        self.assertEqual(self.rows()["a/b"], before)
+
+    def test_weekly_interruption_keeps_completed_repositories(self):
+        self.publish([{"full_name": "a/b", "new_activity": True},
+                      {"full_name": "a/c", "new_activity": True}], mode="weekly")
+        with (patch.object(cli.GitHub, "readme", side_effect=["pitch", KeyboardInterrupt()]),
+              self.assertRaises(KeyboardInterrupt)):
+            self.invoke("--mode", "weekly")
+        self.assertEqual(list(self.rows()), ["a/b"])
+        self.assertEqual(list(cli.signals.read_latest_weekly_activity(self.db)), ["a/b"])
+        self.invoke("--mode", "weekly")
+        snapshot = cli.signals.read_latest_weekly_activity(self.db)
+        self.assertEqual(set(snapshot), {"a/b", "a/c"})
+        self.assertEqual(snapshot["a/b"]["activity_kind"], "new")
+
+    def test_cached_tree_retries_only_missing_counters(self):
+        self.publish([{"full_name": "a/b"}])
+        self.invoke()
+        for commits, contributors in ((None, 1), (3, None), (None, None)):
+            with closing(sqlite3.connect(self.db)) as db:
+                db.execute("UPDATE repo_signals SET commit_count=?, contributor_count=?", (commits, contributors))
+                db.commit()
+            self.calls.clear()
+            self.invoke()
+            self.assertEqual("/repos/a/b/commits?per_page=1" in self.calls, commits is None)
+            self.assertEqual("/repos/a/b/contributors?per_page=1&anon=1" in self.calls, contributors is None)
+            self.assertFalse(any("/git/trees/" in path for path in self.calls))
+            row = self.rows()["a/b"]
+            self.assertEqual((row["commit_count"], row["contributor_count"]), (3, 1))
+
+    def test_push_survives_readme_failure_and_recovery(self):
+        self.publish([{"full_name": "a/b"}])
+        self.invoke()
+        before = self.rows()["a/b"]
+        self.push = "2026-01-03T00:00:00Z"
+        self.readme = 503
+        self.invoke()
+        error = self.rows()["a/b"]
+        self.assertEqual(error["pitch_error"], "HTTP 503")
+        self.readme = b"Offline tool"
+        self.invoke()
+        recovered = self.rows()["a/b"]
+        self.assertIsNone(recovered["pitch_error"])
+        for row in (error, recovered):
+            self.assertEqual(row["pushed_at"], self.push)
+            self.assertEqual(row["activity_kind"], "minor_or_code_push")
+            self.assertEqual(row["baseline_set_at"], before["baseline_set_at"])
+
+    def test_configuration_errors_exit_two_before_network(self):
+        self.publish([{"full_name": "a/b"}])
+        stack = self.root / "stack.json"
+        args = ["enrich", "--settings", str(self.settings)]
+        stack.write_text('{"languages": {"python": "wrong"}}')
+        self.assertEqual(cli.main(args), 2)
+        stack.unlink()
+        self.assertEqual(cli.main(args), 2)
+        self.settings.write_text('{"signals": {"library_cap": -1}}')
+        self.assertEqual(cli.main(args), 2)
+        self.opener.open.assert_not_called()
 
     def test_dry_run_and_missing_today_do_not_touch_any_state(self):
         self.invoke()
@@ -233,7 +422,7 @@ class EnrichmentTests(unittest.TestCase):
         files = self.publish([{"full_name": "a/noise", "classification": "NOISE"},
                               {"full_name": "A/B", "language": "Python"}, {"full_name": "a/c"}])
         (self.library / "a-b.md").write_text("---\ntitle: a-b\n---\nhttps://github.com/a/b\n")
-        (self.library / "bad.md").write_text("---\nupstream_url: https://github.com.example.org/a/b\ntitle: a/c\n---\n")
+        (self.library / "bad.md").write_text("---\nupstream_url: https://github.com.example.org/a/b\ntitle: a-c\n---\n")
         for name in ("d", "e"):
             (self.library / (name + ".md")).write_text(f"---\nupstream_url: https://github.com/Lib/{name}\n---\n")
         self.invoke()

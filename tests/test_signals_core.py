@@ -108,6 +108,30 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(rows["a/b"]["generation"], "second")
         self.assertEqual(rows["a/b"]["activity_kind"], "new")
 
+    def test_snapshot_repairs_only_an_outage_reading(self):
+        db = self.writer()
+        with db:
+            core.upsert_family(db, "a/b", "overview", {"overview_error": "failed"})
+            core.record_weekly(db, "generation", ["a/b"], "first")
+            core.upsert_family(db, "a/b", "overview", {"pushed_at": "push"})
+            core.upsert_family(db, "a/b", "pitch", {
+                "activity_kind": "minor_or_code_push", "pitch_similarity": 0.96,
+                "description_ratio": 0.96, "readme_ratio": 1.0})
+            core.record_weekly(db, "generation", ["a/b"], "second")
+            core.upsert_family(db, "a/b", "pitch", {"activity_kind": "substantive_update"})
+            core.record_weekly(db, "generation", ["a/b"], "third")
+        self.assertEqual(core.read_latest_weekly_activity(self.path)["a/b"], {
+            "generation": "generation", "repo_norm": "a/b", "pushed_at": "push",
+            "activity_kind": "minor_or_code_push", "pitch_similarity": 0.96,
+            "description_ratio": 0.96, "readme_ratio": 1.0, "recorded_at": "second"})
+
+    def test_writer_does_not_swallow_previous_read_errors(self):
+        db = self.writer()
+        db.execute("DROP TABLE repo_signals")
+        with self.assertRaises(sqlite3.OperationalError):
+            core.load_previous(db, stale_after_days=21, as_of=TODAY)
+        self.assertEqual(core.read_repo_signals_map(self.path), {})
+
 
 class VitalityTests(unittest.TestCase):
     def tier(self, age, days, truncated=False):
@@ -168,6 +192,64 @@ class VitalityTests(unittest.TestCase):
 
 
 class SignalRulesTests(unittest.TestCase):
+    def test_library_identity_precedence_and_normalization(self):
+        for fields, expected in [
+            ({"title": "A/B", "upstream_url": "https://github.com/c/d"}, "a/b"),
+            ({"title": "A/B", "upstream_url": "https://example.org/c/d"}, "a/b"),
+            ({"repo_full_name": "C/D.git", "repo_url": "https://example.org/c/d"}, "c/d"),
+            ({"title": "ordinary title", "repo_full_name": "A/B", "full_name": "c/d"}, "a/b"),
+            ({"full_name": "A/B", "repo": "c/d"}, "a/b"),
+            ({"repo": "A/B"}, "a/b"),
+            ({"repo_url": "https://github.com/A/B.git/"}, "a/b"),
+            ({"upstream_url": "https://github.com/A/B/?query#anchor"}, "a/b"),
+            ({"upstream_url": "https://github.com/A/B.git#anchor"}, "a/b"),
+            ({"github_url": "https://github.com/A/B"}, "a/b"),
+            ({"url": "https://github.com/A/B"}, "a/b"),
+            ({"upstream_url": "https://github.com.example.org/A/B"}, None),
+            ({"repo_url": "https://example.org/A/B", "url": "https://github.com/A/B"}, None),
+            ({"title": "unknown/abc"}, None),
+            ({"repo_url": "https://github.com/UNKNOWN/repo"}, None),
+            ({"title": "A/..", "repo": "A/B/C"}, None),
+        ]:
+            with self.subTest(fields=fields):
+                self.assertEqual(core.resolve_library_repo(fields), expected)
+
+    def test_windows_negations_wsl_and_positive_support(self):
+        for text, expected in [
+            ("Not supported on Windows.", "unknown"),
+            ("Does not run on Windows.", "unknown"),
+            ("Not yet tested on Windows", "unknown"),
+            ("Doesn't work on Windows", "unknown"),
+            ("Linux only. On Windows use WSL.", "linux-or-wsl"),
+            ("On Windows, use WSL", "linux-or-wsl"),
+            ("Windows Subsystem for Linux ... systemd", "linux-or-wsl"),
+            ("Windows Subsystem for Linux", "unknown"),
+            ("A tool for Windows users", "windows-ok"),
+            ("Supports Windows", "windows-ok"),
+        ]:
+            with self.subTest(text=text):
+                self.assertEqual(core.practicality([], [], text, "")[0], expected)
+
+    def test_new_is_one_observation_but_changes_stay_visible(self):
+        previous = {}
+        observations = [
+            ("start", "p", "new"), ("start", "p", "unchanged"), ("start", "p", "unchanged"),
+            ("rewrite", "p", "substantive_update"), ("rewrite", "p", "substantive_update"),
+            ("rewrite", "q", "minor_or_code_push"), ("rewrite", "q", "minor_or_code_push"),
+        ]
+        for index, (pitch, push, expected) in enumerate(observations):
+            fields = core.pitch_diff(previous, "desc", pitch, push, str(index))
+            self.assertEqual(fields["activity_kind"], expected)
+            previous.update(fields, pushed_at=push)
+
+    def test_failed_first_measurement_does_not_invent_scores(self):
+        row = dict(stars=3000, commit_count=2, is_fork=0, is_archived=0, has_license=1,
+                   tree_truncated=0, test_count=0, owner_created_at="2020-01-01")
+        for failed in (dict(vitality_error="timeout"), dict(tree_error="timeout", test_count=None,
+                                                             vitality_tier="active")):
+            self.assertIsNone(core.readiness_score({**row, **failed}))
+            self.assertEqual(core.credibility({**row, **failed}, TODAY), (None, 0.0))
+
     def test_tree_blob_patterns(self):
         tests = ["tests/a", "test/a", "eval/a", "evals/a", "__tests__/a", "spec/a",
                  "e2e/a", "pkg/test_x.py", "x_test.go", "x.test.js", "a.spec.ts", "evals.json"]

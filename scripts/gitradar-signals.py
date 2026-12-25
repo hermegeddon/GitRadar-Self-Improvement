@@ -27,6 +27,13 @@ import gitradar_signals_core as signals
 from gitradar_signals_core import FetchError
 
 
+MAX_RETRY_WAIT = 60
+
+
+class SettingsError(Exception):
+    """Configuration errors have the same exit status as discovery."""
+
+
 def load_radar(settings, mode):
     script = Path(__file__).with_name("gitradar-discover.py")
     spec = importlib.util.spec_from_file_location("gitradar_discover_for_signals", script)
@@ -35,6 +42,12 @@ def load_radar(settings, mode):
     try:
         sys.argv = [str(script), "--settings", settings, "--mode", mode]
         spec.loader.exec_module(radar)
+    except SystemExit as exc:
+        if exc.code != 2:
+            raise
+        raise SettingsError("invalid discovery settings") from exc
+    except radar.SettingsError as exc:
+        raise SettingsError(str(exc)) from exc
     finally:
         sys.argv = original
     return radar
@@ -66,16 +79,6 @@ def committed(radar, latest):
     return None
 
 
-def repo_name(value):
-    if not isinstance(value, str):
-        return None
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}", value):
-        return None
-    if value.split("/")[1] in (".", ".."):
-        return None
-    return value.lower()
-
-
 def library_repo(path):
     try:
         with path.open(encoding="utf-8") as page:
@@ -91,11 +94,13 @@ def library_repo(path):
                 return None
     except (OSError, UnicodeError):
         return None
-    url = fields.get("upstream_url") or fields.get("github_url") or fields.get("url")
-    if url:
-        match = re.fullmatch(r"https://github\.com/([^/]+/[^/]+)/?", url, re.I)
-        return repo_name(match[1]) if match else None
-    return repo_name(fields.get("full_name") or fields.get("repo") or fields.get("title"))
+    return signals.resolve_library_repo(fields)
+
+
+def library_priority(previous, name):
+    row = previous.get(name, {})
+    checked = row.get("vitality_checked_at")
+    return bool(row.get("overview_error")), checked is not None, checked or "", name
 
 
 def select_targets(radar, rows, previous, top):
@@ -109,15 +114,16 @@ def select_targets(radar, rows, previous, top):
                 continue
         elif row.get("classification") == "NOISE" or len(selected) >= top:
             continue
-        name = repo_name(row.get("full_name"))
+        name = signals.repo_name(row.get("full_name"))
         if name:
             selected.setdefault(name, row)
 
-    snapshot = list(selected) if weekly else []
+    snapshot = set(selected) if weekly else set()
     folder = radar.SETTINGS["index.library_dir"]
     cap = radar.SETTINGS["signals.library_cap"]
     if folder and cap:
-        for page in sorted(Path(folder).glob("*.md")):
+        candidates = set()
+        for page in Path(folder).glob("*.md"):
             if page.name == "index.md" or page.is_symlink():
                 continue
             name = library_repo(page)
@@ -125,10 +131,10 @@ def select_targets(radar, rows, previous, top):
                 continue
             if not previous.get(name, {}).get("vitality_stale", True):
                 continue
+            candidates.add(name)
+        ordered = sorted(candidates, key=lambda name: library_priority(previous, name))
+        for name in ordered[:cap]:
             selected[name] = {}
-            cap -= 1
-            if cap == 0:
-                break
     return selected, snapshot
 
 
@@ -153,8 +159,10 @@ class SafeRedirect(HTTPRedirectHandler):
         same_host = target.netloc.lower() == "api.github.com"
         if req.data is not None and not same_host:
             return None
-        outgoing = Request(newurl, data=req.data, method=req.get_method(), headers=dict(req.header_items()))
+        # Copy only the request's redirectable fields. urllib regenerates Host for the target.
+        outgoing = Request(newurl, data=req.data, method=req.get_method(), headers=dict(vars(req)["headers"]))
         if not same_host:
+            outgoing.remove_header("Host")
             outgoing.remove_header("Authorization")
         return outgoing
 
@@ -189,8 +197,11 @@ class GitHub:
     def __init__(self, token, agent):
         self.request_fields = {"Authorization": "Bearer " + token, "User-Agent": agent}
         self.resume_at = 0
+        self.rate_limited = None
 
     def fetch(self, path, *, query=None, raw=False):
+        if self.rate_limited is not None:
+            raise FetchError("rate limit wait exceeds cap", self.rate_limited)
         data = json.dumps({"query": query}).encode() if query else None
         headers = dict(self.request_fields)
         headers["Accept"] = "application/vnd.github.raw+json" if raw else "application/vnd.github+json"
@@ -204,7 +215,12 @@ class GitHub:
             try:
                 with urllib.request.urlopen(req, timeout=30) as response:
                     fields = replay_fields(response)
-                    self.resume_at = time.monotonic() + retry_delay(fields)
+                    delay = retry_delay(fields)
+                    if delay > MAX_RETRY_WAIT:
+                        # Keep the final good response but stop making calls for this run.
+                        self.rate_limited = 429
+                    else:
+                        self.resume_at = time.monotonic() + delay
                     if response.status == 204:
                         return 204, fields, None
                     body = response.read()
@@ -213,6 +229,9 @@ class GitHub:
             except HTTPError as exc:
                 delay = retry_delay(replay_fields(exc))
                 exc.close()
+                if delay > MAX_RETRY_WAIT:
+                    self.rate_limited = exc.code
+                    raise FetchError("rate limit wait exceeds cap", exc.code) from None
                 self.resume_at = time.monotonic() + delay
                 if delay and not attempt and exc.code in (403, 429, 503):
                     continue
@@ -326,7 +345,7 @@ def history_fields(history, row, since, today):
         raise history
     nodes, more = history
     # A fully paged rolling window may still omit the first years of a repo.
-    total = row.get("commit_count") if not row.get("tree_error") else None
+    total = row.get("commit_count")
     older = total > len(nodes) if total is not None else signals.utc_time(row["repo_created_at"]) < since
     return signals.vitality(nodes, row["repo_created_at"], today, more or older)
 
@@ -349,71 +368,80 @@ def metadata_for_scores(data, source):
     }
 
 
+def refresh_pitch(api, name, old, overview, metadata, timestamp):
+    pushed_at = overview["pushed_at"]
+    try:
+        pitch = signals.readme_pitch(api.readme(name, overview["head_sha"]))
+    except FetchError as exc:
+        fields = {"pitch_error": str(exc)}
+        # Record a known push now because the overview advances even if the README fails.
+        if old.get("baseline_set_at") and pushed_at and old.get("pushed_at") != pushed_at:
+            fields["activity_kind"] = "minor_or_code_push"
+        return fields, None
+
+    fields = signals.compare_pitch(old, metadata["description"], pitch,
+                                   pushed_at, timestamp, topics=metadata["topics"])
+    return fields, pitch
+
+
+def reuse_tree(old, overview, pitch_fields):
+    if not signals.tree_cached(old, overview["pushed_at"]) or old.get("tree_head_sha") != overview["head_sha"]:
+        return False
+    if pitch_fields["pitch_error"]:
+        return True
+    if old.get("pitch_error") or old.get("rubric_version") != "1":
+        return False
+    if old.get("platform_fit") not in ("windows-ok", "linux-or-wsl", "macos-only", "unknown"):
+        return False
+    if old.get("buy_in") not in ("hardware", "paid-api", "external-service", "self-contained", "unknown"):
+        return False
+    keys = ("description_sha256", "readme_pitch_sha256", "normalization_version")
+    return all(pitch_fields[key] == old.get(key) for key in keys)
+
+
 def enrich_repo(api, name, source, old, data, overview, history, stack, since, now):
-    timestamp = now.isoformat()
     changes = {"overview": overview}
     if overview["overview_error"]:
-        changes["scores"] = {"caution_flags_json": None, "star_farm_penalty": 0.0,
-                             "readiness_score": None}
         return changes
 
-    row = {**old, **overview}
-    paths = []
-    cached = signals.tree_cached(old, row["pushed_at"]) and old.get("tree_head_sha") == row["head_sha"]
+    timestamp = now.isoformat()
+    metadata = metadata_for_scores(data, source)
+    metadata["description"] = signals.normalize_text(metadata["description"])
+    changes["pitch"], pitch = refresh_pitch(api, name, old, overview, metadata, timestamp)
+    scores = {"relevance_score": signals.relevance_score(metadata, stack)}
 
     def collect_tree():
-        files, stats = api.tree(name, row)
-        paths.extend(files)
+        paths, stats = api.tree(name, overview)
+        platform, cost = signals.practicality(paths, metadata["topics"], metadata["description"], pitch)
+        scores.update(platform_fit=platform, buy_in=cost, rubric_version="1")
         return stats
 
-    if not cached:
+    # Cached verdicts stay untouched. A changed input needs the real path evidence.
+    if reuse_tree(old, overview, changes["pitch"]):
+        counts = {}
+        for column, endpoint in (("commit_count", "commits"), ("contributor_count", "contributors")):
+            if old.get(column) is None:
+                counts[column] = api.count(name, endpoint)
+        if counts:
+            changes["tree"] = counts
+    else:
         changes["tree"] = measure("tree", timestamp, collect_tree)
-        row.update(changes["tree"])
-    elif old.get("commit_count") is None:
-        # Retry missing evidence without downloading a healthy cached tree again.
-        changes["tree"] = {"commit_count": api.count(name, "commits")}
-        row.update(changes["tree"])
+
+    row = {**old, **overview, **changes["pitch"], **changes.get("tree", {})}
     changes["vitality"] = measure("vitality", timestamp,
                                   lambda: history_fields(history, row, since, now.date()))
     changes["owner"] = measure("owner", timestamp, lambda: api.owner(name))
-    metadata = metadata_for_scores(data, source)
-    description = metadata["description"]
-    try:
-        pitch = signals.readme_pitch(api.readme(name, row["head_sha"]))
-        changes["pitch"] = signals.compare_pitch(
-            old, signals.normalize_text(description), pitch, row["pushed_at"], timestamp)
-    except FetchError as exc:
-        changes["pitch"] = {"pitch_error": str(exc)}
-        pitch = row.get("baseline_readme_pitch_text")
-    for fields in changes.values():
-        row.update(fields)
-
-    platform, cost = signals.practicality(paths, metadata["topics"], description, pitch)
-    # The schema retains path-derived verdicts, not the entire recursive tree.
-    if cached:
-        old_platform, old_cost = signals.practicality(
-            [], [], old.get("baseline_description_text"), old.get("baseline_readme_pitch_text"))
-        if platform == "unknown" and old_platform == "unknown":
-            platform = old.get("platform_fit") or "unknown"
-        if cost == "unknown" and old_cost == "unknown":
-            cost = old.get("buy_in") or "unknown"
-
-    if row.get("tree_error"):
-        row["test_count"] = None
-    if row.get("vitality_error"):
-        row["vitality_tier"] = "unknown"
+    row.update(changes["vitality"])
+    row.update(changes["owner"])
     flags, penalty = signals.credibility(row, now.date())
     row["star_farm_penalty"] = penalty
-    changes["scores"] = {
-        "caution_flags_json": flags, "star_farm_penalty": penalty,
-        "readiness_score": signals.readiness_score(row),
-        "relevance_score": signals.relevance_score(metadata, stack),
-        "platform_fit": platform, "buy_in": cost, "rubric_version": "1",
-    }
+    scores.update(caution_flags_json=flags, star_farm_penalty=penalty,
+                  readiness_score=signals.readiness_score(row))
+    changes["scores"] = scores
     return changes
 
 
-def enrich(db, api, targets, previous, settings, stack, now):
+def enrich(db, api, targets, previous, settings, stack, now, generation, snapshot):
     graph = signals.GraphQL(api.graphql)
     since = now - timedelta(days=settings["signals.vitality_window_days"])
     names = list(targets)
@@ -437,17 +465,28 @@ def enrich(db, api, targets, previous, settings, stack, now):
                 db.execute("BEGIN IMMEDIATE")
                 for family, values in changes.items():
                     signals.upsert_family(db, name, family, values)
+                if name in snapshot:
+                    signals.record_weekly(db, generation, [name], now.isoformat())
     return failed
 
 
 def run(args):
     radar = load_radar(args.settings, args.mode)
+    settings = radar.SETTINGS
+    scorer = radar._load_score_module()
+    if scorer is None:
+        raise SettingsError("signals requires the stack scorer")
+    path = settings["scoring.stack_path"]
+    try:
+        stack = scorer.load_stack(path, strict=bool(path))
+    except (ValueError, OSError, radar.SettingsError) as exc:
+        raise SettingsError(f"scoring.stack_path: {exc}") from exc
+
     verified = committed(radar, args.from_latest)
     if verified is None:
         print(f"No verified committed {args.mode} generation available, skipping signals.")
         return 0
     rows, generation = verified
-    settings = radar.SETTINGS
     top = args.top if args.top is not None else settings["signals.daily_top"]
     now = datetime.now(timezone.utc)
     # Even opening a WAL database in read-only mode can create -shm files.
@@ -456,30 +495,20 @@ def run(args):
         print(f"Dry run for {generation}, up to {len(targets)} targets before freshness checks.")
         return 0
 
-    db_path = signals.local_db_path(radar.SIGNALS_DB_FILE)
-    previous = signals.read_repo_signals_map(
-        db_path, stale_after_days=settings["signals.stale_after_days"], as_of=now)
-    targets, snapshot = select_targets(radar, rows, previous, top)
-    if not targets:
-        print("No eligible repositories.")
-        return 0
-    scorer = radar._load_score_module()
-    if scorer is None:
-        raise ValueError("signals requires the stack scorer")
-    stack = scorer.load_stack(settings["scoring.stack_path"])
-    api = GitHub(github_token(), radar.USER_AGENT)
-    with closing(signals.open_writer(db_path)) as db:
+    with closing(signals.open_writer(radar.SIGNALS_DB_FILE)) as db:
+        previous = signals.load_previous(db, stale_after_days=settings["signals.stale_after_days"], as_of=now)
+        targets, snapshot = select_targets(radar, rows, previous, top)
+        if not targets:
+            print("No eligible repositories.")
+            return 0
+        api = GitHub(github_token(), radar.USER_AGENT)
         # Keep requests visible to the replay harness while scoping redirect policy to this run.
         previous_opener = urllib.request._opener
         try:
             urllib.request.install_opener(build_opener(SafeRedirect()))
-            failed = enrich(db, api, targets, previous, settings, stack, now)
+            failed = enrich(db, api, targets, previous, settings, stack, now, generation, snapshot)
         finally:
             urllib.request.install_opener(previous_opener)
-        if snapshot:
-            with db:
-                db.execute("BEGIN IMMEDIATE")
-                signals.record_weekly(db, generation, snapshot, now.isoformat())
     print(f"Processed {len(targets)} repositories for {generation}, {failed} with errors.")
     return 0
 
@@ -497,6 +526,9 @@ def main(argv=None):
         parser.error("--top must be between 0 and 500")
     try:
         return run(args)
+    except SettingsError as exc:
+        print(f"signals: {exc}", file=sys.stderr)
+        return 2
     except (ValueError, OSError, sqlite3.Error) as exc:
         print(f"signals: {exc}", file=sys.stderr)
         return 1
