@@ -2466,7 +2466,7 @@ def parse_mark_args(args):
     mark = None if note_only else MARK_ALIASES.get(words[1], words[1])
     if mark is not None and mark not in MARK_TO_STATE:
         raise IndexToolError(f"unknown mark {mark!r}; expected one of {MARK_WORDS}")
-    if clear and note:
+    if clear and note is not None:
         raise IndexToolError("--clear takes a mark back and --note adds to one; give one or the other")
     return {"name": name, "mark": mark, "note": note, "clear": clear}
 
@@ -2688,7 +2688,6 @@ def run_mark(radar, name, mark, note, clear):
             message = f"marked {event['finding']} {mark} (x{event['count']})"
         else:
             message = f"{'kept the' if note.strip() else 'cleared the'} note on {radar.finding_identity(name)}"
-        if note is not None and (clear or not mark):
             radar.set_outcome_note(name, note)
     except radar.OutcomesUnreadable as error:
         print(f"{SCRIPT_NAME}: {error}", file=sys.stderr)

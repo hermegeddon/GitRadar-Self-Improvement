@@ -11,6 +11,7 @@ import os
 import threading
 import unittest
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest import mock
 
 from test_idea_marks import MarkCase
@@ -124,6 +125,51 @@ class ToggleTests(StoreCase):
 
 
 class NoteTests(StoreCase):
+    def test_flipping_a_legacy_verdict_keeps_its_note_in_the_same_write(self):
+        for flip in (self.radar.set_verdict, self.radar.record_mark):
+            with self.subTest(flip=flip.__name__):
+                self.put(event(REPO, "useful", at(0), note="keep me"))
+                with mock.patch.object(self.radar, "atomic_write_json", wraps=self.radar.atomic_write_json) as write:
+                    flip(REPO, "irrelevant", now=at(1))
+                self.assertEqual(write.call_count, 1)
+                self.assertEqual(self.stored()["notes"][REPO], {"text": "keep me", "updated_at": at(1)})
+                self.assertEqual(self.resolved()["note"], "keep me")
+
+    def test_clearing_a_toggle_keeps_the_latest_legacy_note(self):
+        for older in ("", "stale"):
+            with self.subTest(older=older):
+                self.put(event(REPO, "already-known", at(0), note=older),
+                         event(REPO, "tried", at(1), note="latest"))
+                self.radar.set_outcome_state(REPO, "tried", False, now=at(2))
+                self.assertEqual(self.stored()["notes"][REPO], {"text": "latest", "updated_at": at(2)})
+                self.assertEqual(self.resolved()["note"], "latest")
+
+    def test_withdrawing_the_final_count_keeps_the_legacy_note(self):
+        self.put(event(REPO, "useful", at(0), count=2, note="remember"))
+        self.radar.withdraw_outcome(REPO, "useful")
+        self.assertNotIn("notes", self.stored())
+        self.radar.withdraw_outcome(REPO, "useful")
+        self.assertEqual(self.states(), set())
+        self.assertEqual(self.resolved()["note"], "remember")
+
+    def test_removing_a_legacy_event_respects_a_cleared_note(self):
+        notes = {REPO: {"text": "", "updated_at": at(1)}}
+        self.put(event(REPO, "tried", at(0), note="old"), notes=notes)
+        self.radar.set_outcome_state(REPO, "tried", False, now=at(2))
+        self.assertEqual(self.stored()["notes"], notes)
+        self.assertEqual(self.resolved()["note"], "")
+
+    def test_legacy_notes_follow_recorded_instants_including_first_at_only(self):
+        earlier = event(REPO, "tried", "2026-01-01T10:00:00+02:00", note="earlier")
+        later = event(REPO, "useful", "2026-01-01T09:00:00Z", note="later")
+        self.put(later, earlier)
+        self.assertEqual(self.resolved()["note"], "later")
+        latest = event(REPO, "investigate", "2026-01-01T09:30:00Z", note="latest")
+        del latest["last_at"]
+        self.put(latest, later, earlier)
+        self.assertEqual(self.resolved()["note"], "latest")
+        self.assertEqual([e["note"] for e in self.radar.read_outcomes()], ["earlier", "later", "latest"])
+
     def test_a_note_survives_flips_and_clears_and_touches_no_event(self):
         self.put(event(REPO, "useful", at(0), count=2), event(REPO, "tried", at(1)))
         events = self.stored()["events"]
@@ -160,6 +206,37 @@ class NoteTests(StoreCase):
 
 
 class StrictWriteTests(StoreCase):
+    def test_malformed_entries_block_even_an_unrelated_toggle(self):
+        key = "other/repo|useful"
+        bad_events = [{"count": value} for value in ("bad", True, False, 0, -1, 1.5)]
+        bad_events.extend([{"finding": "a/b"}, {"state": "tried"}])
+        bad_events.extend({field: 1} for field in ("finding", "state", "first_at", "last_at", "source", "note"))
+        damaged = [{"events": {key: entry}} for entry in bad_events]
+        damaged.extend({"events": {bad_key: {}}} for bad_key in
+                       ("", "|useful", "other/repo", "other/repo|unknown", "Other/Repo|useful", " a/b|tried"))
+        damaged.extend({"events": {}, "notes": {"other/repo": entry}} for entry in
+                       ({}, {"text": 42}, {"text": "", "updated_at": None}))
+        damaged.extend({"events": {}, "notes": {name: {"text": "x"}}} for name in ("", " ", "Other/Repo"))
+        path = Path(self.path())
+        for data in damaged:
+            with self.subTest(data=data):
+                original = json.dumps(data).encode()
+                path.write_bytes(original)
+                with self.assertRaises(self.radar.OutcomesUnreadable):
+                    self.radar.set_outcome_state(REPO, "tried", True)
+                self.assertEqual(path.read_bytes(), original)
+
+    def test_key_only_events_are_read_and_counted_without_rewriting_them(self):
+        path = Path(self.path())
+        original = json.dumps({"events": {f"{REPO}|useful": {"count": 2, "last_at": at(1)},
+                                          f"{REPO}|tried": {}, "other/repo|useful": {}}}).encode()
+        path.write_bytes(original)
+        self.assertEqual(self.radar.outcome_summary()["useful"], 3)
+        self.assertEqual(self.radar.read_outcomes(ident=REPO.upper(), state="useful"),
+                         [{"finding": REPO, "state": "useful", "count": 2, "last_at": at(1)}])
+        self.assertEqual(self.resolved()["verdict"], "useful")
+        self.assertEqual(path.read_bytes(), original)
+
     def writes(self):
         radar = self.radar
         return {"verdict": lambda: radar.set_verdict(REPO, "useful"),
@@ -439,9 +516,35 @@ class CommandLineTests(MarkCase):
         self.assertIn("second", listed)
         self.assertNotIn("first", listed)
         self.assertIn("no mark here", listed)
-        self.assertNotIn("note:", self.mark("acme/tool", "tried", "--clear", "--note", ""))
+        self.assertIn("note: second", self.mark("acme/tool", "tried", "--clear"))
+        self.assertNotIn("note:", self.mark("acme/tool", "--note", ""))
         self.assertEqual(self.outcomes()["notes"]["acme/tool"]["text"], "")
         self.assertNotIn("second", self.run_index("marks").stdout)
+
+    def test_clear_with_an_empty_note_is_refused_before_either_write(self):
+        self.mark(REPO, "useful", "--note", "keep")
+        path = Path(self.data, "outcomes.json")
+        before = path.read_bytes()
+        error = self.mark(REPO, "useful", "--clear", "--note", "", code=2)
+        self.assertIn("one or the other", error)
+        self.assertNotIn("Traceback", error)
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_marks_lists_key_only_events_as_text_and_json(self):
+        os.makedirs(self.data)
+        path = Path(self.data, "outcomes.json")
+        original = json.dumps({"events": {f"{REPO}|useful": {"count": 2, "last_at": at(1)}}}).encode()
+        path.write_bytes(original)
+        text = self.run_index("marks")
+        self.assertEqual(text.returncode, 0, text.stderr)
+        self.assertRegex(text.stdout, r"owner/repo1\s+useful\s+x2")
+        result = self.run_index("marks", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        answer = json.loads(result.stdout)
+        self.assertEqual(answer["events"], [{"finding": REPO, "state": "useful", "count": 2, "last_at": at(1)}])
+        self.assertEqual(answer["summary"]["useful"], 2)
+        self.assertEqual(path.read_bytes(), original)
+        self.assertIn(f"marked {REPO} useful (x3)", self.mark(REPO, "useful"))
 
     def test_a_mistyped_or_contradictory_line_is_refused_and_writes_nothing(self):
         lines = {("acme/tool", "useful", "--claer"): "--claer",

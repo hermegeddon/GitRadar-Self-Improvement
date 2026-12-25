@@ -298,6 +298,24 @@ const five = {[latest]: ['a/1', 'b/2', 'c/3', 'd/4', 'e/5'].map((name, i) => row
   assert.equal(a.marks('a/1').want, false);
 }
 
+// The first and third Want edits have the same value but different Undo actions.
+{
+  const a = app(five);
+  a.open('view=all');
+  a.key('3');
+  const undoFirst = a.toasts.at(-1).undo;
+  a.key('3');
+  a.key('3');
+  const undoThird = a.toasts.at(-1).undo;
+  undoFirst();
+  assert.equal(a.marks('a/1').want, true);
+  undoThird();
+  assert.equal(a.marks('a/1').want, false);
+  const count = a.toasts.length;
+  undoThird();
+  assert.equal(a.toasts.length, count);
+}
+
 // A save that fails puts back the mark and the row it was made on, and nothing else.
 (async () => {
   const settle = () => new Promise(resolve => setImmediate(resolve));
@@ -328,5 +346,21 @@ const five = {[latest]: ['a/1', 'b/2', 'c/3', 'd/4', 'e/5'].map((name, i) => row
   await settle();
   assert.equal(a.marks('c/3').note, '');
   assert.ok(a.html.includes('>worth a look</textarea>'));
+
+  // The first POST fails after Want went on, off, then on again. Send the third edit.
+  const b = app(five, {api});
+  b.open('view=all');
+  b.key('3');
+  b.key('3');
+  b.key('3');
+  assert.equal(sent.length, 4);
+  sent[3].reject(new Error('offline'));
+  await settle();
+  assert.equal(b.marks('a/1').want, true);
+  assert.equal(sent.length, 5);
+  assert.deepEqual({...sent[4].body}, {name: 'a/1', toggle: 'want', value: true});
+  sent[4].resolve({record: record('a/1', {want: true}), summary: {}});
+  await settle();
+  assert.equal(b.marks('a/1').want, true);
   console.log('Discovery views passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });

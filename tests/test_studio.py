@@ -117,6 +117,16 @@ class StudioCase(unittest.TestCase):
 
 
 class DataTests(StudioCase):
+    def test_template_slots_in_a_note_and_studio_state_stay_literal(self):
+        note = "keep /*JS*/ /*CSS*/ /*DATA*/ /*FONTS*/"
+        self.radar.set_outcome_note("owner/repo1", note)
+        page = self.module.build_page(self.studio.data(), {"studio": {"title": note}}, "tok")
+        data = page.split("window.GR_DATA=", 1)[1].split(";window.GR_ICONS=", 1)[0]
+        state = page.split("window.GR_STATE=", 1)[1].split(";window.GR_API=", 1)[0]
+        self.assertEqual(json.loads(data)["marks"]["owner/repo1"]["note"], note)
+        self.assertEqual(json.loads(state)["studio"]["title"], note)
+        self.assertEqual(page.count("// ---- 01-store.js"), 1)
+
     def test_custom_daily_lists_and_legacy_history_are_complete(self):
         self.radar.SETTINGS["output.file_prefix"] = "custom.1"
         day = os.path.join(self.runs, "2026-12-10")

@@ -2019,6 +2019,26 @@ class OutcomesUnreadable(Exception):
     """The marks file is there but cannot be trusted, so a write must leave it alone."""
 
 
+def _valid_outcome_event(key, event):
+    ident, _, state = key.rpartition("|")
+    if not ident or finding_identity(ident) != ident or state not in OUTCOME_STATES:
+        return False
+    if not isinstance(event, dict):
+        return False
+    finding = event.get("finding", ident)
+    if not isinstance(finding, str) or finding_identity(finding) != ident or event.get("state", state) != state:
+        return False
+    count = event.get("count", 1)
+    if type(count) is not int or count < 1:
+        return False
+    return all(isinstance(event.get(field, ""), str) for field in ("first_at", "last_at", "source", "note"))
+
+
+def _valid_outcome_note(ident, entry):
+    return (bool(ident) and finding_identity(ident) == ident and isinstance(entry, dict)
+            and isinstance(entry.get("text"), str) and isinstance(entry.get("updated_at", ""), str))
+
+
 def load_outcomes_strict():
     """The marks file for a write: a missing file is empty, a damaged one is refused.
 
@@ -2032,10 +2052,12 @@ def load_outcomes_strict():
         return {"schema": 1, "events": {}}
     except (OSError, ValueError) as error:
         raise OutcomesUnreadable(f"{OUTCOMES_FILE} cannot be read, so nothing was changed: {error}") from error
-    sections = (data.get("events"), data.get("notes", {})) if isinstance(data, dict) else (None,)
-    if not all(isinstance(section, dict) and all(isinstance(entry, dict) for entry in section.values())
-               for section in sections):
+    if not isinstance(data, dict) or not isinstance(data.get("events"), dict) or not isinstance(data.get("notes", {}), dict):
         raise OutcomesUnreadable(f"{OUTCOMES_FILE} does not hold marks, so nothing was changed")
+    if not all(_valid_outcome_event(key, event) for key, event in data["events"].items()):
+        raise OutcomesUnreadable(f"{OUTCOMES_FILE} contains an invalid event, so nothing was changed")
+    if not all(_valid_outcome_note(ident, entry) for ident, entry in data.get("notes", {}).items()):
+        raise OutcomesUnreadable(f"{OUTCOMES_FILE} contains an invalid note, so nothing was changed")
     return data
 
 
@@ -2111,7 +2133,20 @@ def record_outcome(finding, state, note=None, source="local"):
     ident = _outcome_identity(finding)
     with _outcomes_edit() as data:
         _count_outcome(data, ident, state, note, source, _outcome_stamp())
-    return dict(data["events"][f"{ident}|{state}"])
+    key = f"{ident}|{state}"
+    return _normalize_event_row(key, data["events"][key])
+
+
+def _remove_outcome(data, ident, state, stamp):
+    key = f"{ident}|{state}"
+    if key not in data["events"]:
+        return
+    # Freeze the effective note before deleting its only copy or exposing an older one.
+    if ident not in data.get("notes", {}):
+        legacy_note = resolve_repo_marks(data, ident)["note"]
+        if legacy_note:
+            data.setdefault("notes", {})[ident] = {"text": legacy_note, "updated_at": stamp}
+    del data["events"][key]
 
 
 def withdraw_outcome(finding, state):
@@ -2121,16 +2156,18 @@ def withdraw_outcome(finding, state):
     now stands, or None when nothing was left (or nothing was there to take back).
     """
     _check_outcome_state(state)
-    key = f"{_outcome_identity(finding)}|{state}"
+    ident = _outcome_identity(finding)
+    key = f"{ident}|{state}"
     with _outcomes_edit() as data:
         event = data["events"].get(key)
         if event is None:
             return None
-        event["count"] = int(event.get("count", 1)) - 1
-        if event["count"] <= 0:
-            del data["events"][key]
+        count = event.get("count", 1)
+        if count == 1:
+            _remove_outcome(data, ident, state, _outcome_stamp())
             return None
-        return dict(event)
+        event["count"] = count - 1
+        return _normalize_event_row(key, event)
 
 
 def record_mark(finding, state, note=None, source="local", now=None):
@@ -2146,17 +2183,18 @@ def record_mark(finding, state, note=None, source="local", now=None):
         note = normalize_outcome_note(note)
     with _outcomes_edit() as data:
         if state in VERDICT_STATES:
-            _drop_verdicts(data, ident, keep=state)
+            _drop_verdicts(data, ident, stamp, keep=state)
         _count_outcome(data, ident, state, note, source, stamp)
         if note is not None:
             _put_outcome_note(data, ident, note, stamp)
-    return dict(data["events"][f"{ident}|{state}"])
+    key = f"{ident}|{state}"
+    return _normalize_event_row(key, data["events"][key])
 
 
-def _drop_verdicts(data, ident, keep=None):
+def _drop_verdicts(data, ident, stamp, keep=None):
     for state in VERDICT_STATES:
         if state != keep:
-            data["events"].pop(f"{ident}|{state}", None)
+            _remove_outcome(data, ident, state, stamp)
 
 
 def set_outcome_state(finding, state, present, source="studio", now=None):
@@ -2169,7 +2207,7 @@ def set_outcome_state(finding, state, present, source="studio", now=None):
     key = f"{ident}|{state}"
     with _outcomes_edit() as data:
         if not present:
-            data["events"].pop(key, None)
+            _remove_outcome(data, ident, state, _outcome_stamp(now))
         elif key not in data["events"]:
             data["events"][key] = _new_outcome(ident, state, source, _outcome_stamp(now))
     return resolve_repo_marks(data, ident)
@@ -2187,7 +2225,7 @@ def set_verdict(finding, verdict, source="studio", now=None):
     stamp = _outcome_stamp(now)
     with _outcomes_edit() as data:
         previous = resolve_repo_marks(data, ident)["verdict"]
-        _drop_verdicts(data, ident, keep=verdict)
+        _drop_verdicts(data, ident, stamp, keep=verdict)
         if verdict is not None and previous != verdict:
             event = data["events"].setdefault(f"{ident}|{verdict}", _new_outcome(ident, verdict, source, stamp))
             # An older repo can hold both verdicts. Choosing the one that had lost is a new decision.
@@ -2244,23 +2282,37 @@ def _resolve_marks(ident, events, note_entry):
             "known": "already-known" in toggles, "note": note, "at": at}
 
 
-def _events_by_repo(data):
-    """{repo: its events, in the order gitradar-learn.py reads them}."""
-    rows = []
+def _normalize_event_row(key, event):
+    """Older records can carry the finding and state only in their key."""
+    repo, _, state = key.rpartition("|")
+    finding = event.get("finding") or repo
+    ident = finding_identity(finding) if isinstance(finding, str) else ""
+    return {"count": 1, **event, "finding": ident, "state": event.get("state") or state}
+
+
+def _outcome_rows(data):
     events = data.get("events")
     if not isinstance(events, dict):
-        return {}
+        return
     for key, event in events.items():
         if not isinstance(event, dict):
             continue
-        key_repo, _, key_state = key.rpartition("|")
-        ident = finding_identity(event.get("finding") or key_repo)
-        state = event.get("state") or key_state
-        if ident and state in OUTCOME_STATES:
-            rows.append((ident, {**event, "state": state}))
+        row = _normalize_event_row(key, event)
+        if row["finding"] and row["state"] in OUTCOME_STATES:
+            yield row
+
+
+def _event_order(event):
+    # Keep file order for identical stamps, as the learner takes the later verdict on a tie.
+    stamp = str(event.get("last_at") or event.get("first_at") or "")
+    return _outcome_time(stamp), stamp
+
+
+def _events_by_repo(data):
+    """{repo: its events, in the order gitradar-learn.py reads them}."""
     grouped = defaultdict(list)
-    for ident, event in sorted(rows, key=lambda row: str(row[1].get("last_at") or "")):
-        grouped[ident].append(event)
+    for event in sorted(_outcome_rows(data), key=_event_order):
+        grouped[event["finding"]].append(event)
     return grouped
 
 
@@ -2291,23 +2343,20 @@ def resolve_all_marks(data):
 
 
 def read_outcomes(ident=None, state=None):
-    data = load_outcomes()
-    rows = list(data.get("events", {}).values())
+    rows = _outcome_rows(load_outcomes())
     if ident is not None:
         key = finding_identity(ident)
-        rows = [r for r in rows if r.get("finding") == key]
+        rows = (r for r in rows if r["finding"] == key)
     if state is not None:
-        rows = [r for r in rows if r.get("state") == state]
-    return sorted(rows, key=lambda r: r.get("last_at", ""))
+        rows = (r for r in rows if r["state"] == state)
+    return sorted(rows, key=_event_order)
 
 
 def outcome_summary():
     data = load_outcomes()
     counts = {state: 0 for state in OUTCOME_STATES}
-    for event in data.get("events", {}).values():
-        state = event.get("state")
-        if state in counts:
-            counts[state] += int(event.get("count", 0))
+    for event in _outcome_rows(data):
+        counts[event["state"]] += int(event["count"])
     counts["no_outcome_recorded"] = None
     return counts
 

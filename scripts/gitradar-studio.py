@@ -1387,8 +1387,8 @@ def build_page(data, state, token):
     boot = (f"window.GR_DATA={inline(data)};window.GR_ICONS={icons};"
             f"window.GR_STATE={inline(state)};window.GR_API={inline({'token': token})};")
     template = read_text(os.path.join(WEB_DIR, "template.html"))
-    return (template.replace("/*FONTS*/", "\n".join(font_face(*f) for f in FONTS))
-            .replace("/*CSS*/", css).replace("/*DATA*/", boot).replace("/*JS*/", js))
+    slots = {"FONTS": "\n".join(font_face(*f) for f in FONTS), "CSS": css, "DATA": boot, "JS": js}
+    return re.sub(r"/\*(FONTS|CSS|DATA|JS)\*/", lambda match: slots[match[1]], template)
 
 
 # ── The server ────────────────────────────────────────────────────────────

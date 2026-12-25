@@ -1,7 +1,6 @@
 /* Discoveries: list + reading pane; one click or one key per mark; a note per repo; bulk mark; filters; add to idea. */
 const TODAY_UI = {sel: null, checked: new Set(), filter: 'all', withTried: false, kind: '', lang: '', day: null, page: [], query: '', route: null};
-/* Set one axis of some repos. Undo and a failed save put back that axis only, and only where it still
-   holds what was set here, so neither can overwrite a later change. */
+/* Undo and a failed save can only take back the latest edit of each repo's axis. */
 function changeMarks(names, axis, value, label) {
   const changes = names.map(name => ({name, key: repoKey(name), before: axisOf(S.marks, repoKey(name), axis)}))
     .filter(c => c.before !== value);
@@ -13,18 +12,19 @@ function changeMarks(names, axis, value, label) {
   const backToRow = c => { if (c.name === selected && TODAY_UI.sel === successor) TODAY_UI.sel = selected; };
   doAction(label, () => {
     const stamp = axis === 'note' ? {} : {at: new Date().toISOString()};
-    changes.forEach(c => setAxis(S.marks, c.key, axis, value, {name: c.name, ...stamp}));
+    changes.forEach(c => {
+      c.revision = setLocalAxis(c.key, axis, value, {name: c.name, ...stamp}, unsaved => {
+        if (axis === 'note' && !NOTE_DRAFTS.has(c.key)) NOTE_DRAFTS.set(c.key, unsaved);
+        backToRow(c);
+      });
+    });
     keepPlace(listBefore);
     successor = TODAY_UI.sel;
-    changes.forEach(c => MARK_FAILED.set(c.key + '|' + axis, unsaved => {
-      if (axis === 'note' && !NOTE_DRAFTS.has(c.key)) NOTE_DRAFTS.set(c.key, unsaved);
-      backToRow(c);
-    }));
   }, () => {
-    const current = changes.filter(c => axisOf(S.marks, c.key, axis) === value);
+    const current = changes.filter(c => AXIS_REV.get(c.key + '|' + axis) === c.revision
+      && axisOf(S.marks, c.key, axis) === value);
     current.forEach(c => {
-      MARK_FAILED.delete(c.key + '|' + axis);
-      setAxis(S.marks, c.key, axis, c.before, {name: c.name});
+      setLocalAxis(c.key, axis, c.before, {name: c.name});
       backToRow(c);
     });
     return current.length > 0;

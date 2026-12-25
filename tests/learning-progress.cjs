@@ -32,7 +32,7 @@ const settle = () => new Promise(resolve => setImmediate(resolve));
 const key = 'org/tool';
 function change(axis, value) {
   Object.assign(ctx, {axis, value});
-  vm.runInNewContext("setAxis(S.marks, 'org/tool', axis, value, {name: 'org/tool'}); syncMarks()", ctx);
+  vm.runInNewContext("setLocalAxis('org/tool', axis, value, {name: 'org/tool'}); syncMarks()", ctx);
 }
 const held = axis => { ctx.axis = axis; return vm.runInNewContext("axisOf(S.marks, 'org/tool', axis)", ctx); };
 const answer = marks => ({summary: {count: 1}, record: {name: key, verdict: null, want: false, tried: false, known: false, note: '', at: 't', ...marks}});

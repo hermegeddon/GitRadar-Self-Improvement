@@ -58,6 +58,7 @@ let SAVE_FAILED = false;
 // answer can only settle the axis it was sent for. After each answer the wanted state is compared again.
 let marking = false;
 const NOTE_DRAFTS = new Map(); // notes typed but not saved, by repo
+const AXIS_REV = new Map(); // a later edit can choose the same value as an earlier one
 const MARK_FAILED = new Map(); // what the page does if a change cannot be saved, by repo and axis
 window.addEventListener?.('beforeunload', e => {
   if (marking || NOTE_DRAFTS.size) { e.preventDefault(); e.returnValue = true; }
@@ -66,6 +67,14 @@ function axisOf(store, key, axis) { return (store[key] || BLANK_MARKS)[axis]; }
 function setAxis(store, key, axis, value, extra = {}) {
   const record = {...BLANK_MARKS, name: key, at: '', ...store[key], [axis]: value, ...extra};
   if (AXES.some(a => record[a] !== BLANK_MARKS[a])) store[key] = record; else delete store[key];
+}
+function setLocalAxis(key, axis, value, extra, onFail) {
+  const id = key + '|' + axis;
+  const revision = (AXIS_REV.get(id) || 0) + 1;
+  AXIS_REV.set(id, revision);
+  if (onFail) MARK_FAILED.set(id, {revision, onFail}); else MARK_FAILED.delete(id);
+  setAxis(S.marks, key, axis, value, extra);
+  return revision;
 }
 function markRequest(name, axis, value) {
   if (axis === 'verdict') return {name, verdict: value === 'irrelevant' ? 'notforme' : value};
@@ -93,8 +102,10 @@ async function syncMarks() {
   const {key, axis} = change;
   const name = (S.marks[key] || SYNCED_MARKS[key]).name || key;
   const sent = axisOf(S.marks, key, axis);
-  const onFail = MARK_FAILED.get(key + '|' + axis);
-  MARK_FAILED.delete(key + '|' + axis);
+  const id = key + '|' + axis;
+  const revision = AXIS_REV.get(id);
+  const failure = MARK_FAILED.get(id);
+  MARK_FAILED.delete(id);
   marking = true;
   try {
     const res = await api('POST', '/api/mark', markRequest(name, axis, sent));
@@ -102,9 +113,9 @@ async function syncMarks() {
     D.realMarks = res.summary;
   } catch (e) {
     // A newer change on this axis stays wanted and is sent next; otherwise go back to what is saved.
-    if (axisOf(S.marks, key, axis) === sent) {
-      setAxis(S.marks, key, axis, axisOf(SYNCED_MARKS, key, axis), {at: SYNCED_MARKS[key]?.at || ''});
-      if (onFail) onFail(sent);
+    if (AXIS_REV.get(id) === revision) {
+      setLocalAxis(key, axis, axisOf(SYNCED_MARKS, key, axis), {at: SYNCED_MARKS[key]?.at || ''});
+      if (failure && failure.revision === revision) failure.onFail(sent);
       render();
     }
     toast(`Could not save the ${axis === 'note' ? 'note' : 'mark'} on ${name}: ${e.message}`, null);
@@ -170,7 +181,9 @@ function doAction(label, apply, revert, opts = {}) {
 }
 /* A revert returns false when what it would take back has changed since, and then nothing is written. */
 function runUndo(entry) {
-  if (UNDO.includes(entry)) UNDO.splice(UNDO.indexOf(entry), 1);
+  const index = UNDO.indexOf(entry);
+  if (index < 0) return;
+  UNDO.splice(index, 1);
   const undone = entry.revert() !== false;
   if (undone) save();
   render();
