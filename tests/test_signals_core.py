@@ -1,0 +1,262 @@
+"""Offline signal contracts including native Windows SQLite and URI handling."""
+
+import json
+import sqlite3
+import sys
+import tempfile
+import unittest
+from datetime import date, timedelta
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+try:
+    import gitradar_signals_core as core
+finally:
+    sys.path.pop(0)
+
+
+TODAY = date(2026, 5, 10)
+
+
+class StoreTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = Path(folder.name) / "signals #50% & café.sqlite"
+
+    def writer(self):
+        db = core.open_writer(self.path)
+        self.addCleanup(db.close)
+        return db
+
+    def test_missing_corrupt_and_old_schema_are_empty(self):
+        for reader in (core.read_repo_signals_map, core.read_latest_weekly_activity):
+            self.assertEqual(reader(self.path), {})
+            self.assertFalse(self.path.exists())
+            self.path.write_bytes(b"corrupt" * 80)
+            self.assertEqual(reader(self.path), {})
+            self.path.unlink()
+            db = sqlite3.connect(self.path)
+            self.assertEqual(reader(self.path), {})
+            db.executescript("CREATE TABLE repo_signals(repo_norm); CREATE TABLE weekly_activity(repo_norm);")
+            db.close()
+            self.assertEqual(reader(self.path), {})
+            self.path.unlink()
+
+    def test_exclusive_lock_fails_closed(self):
+        db = sqlite3.connect(self.path)
+        self.addCleanup(db.close)
+        db.executescript(core.SCHEMA)
+        db.execute("BEGIN EXCLUSIVE")
+        self.assertEqual(core.read_repo_signals_map(self.path), {})
+        self.assertEqual(core.read_latest_weekly_activity(self.path), {})
+
+    def test_mount_rejected_before_mkdir(self):
+        if sys.platform == "linux":
+            with patch.object(Path, "mkdir") as mkdir, self.assertRaisesRegex(ValueError, "native local"):
+                core.open_writer("/mnt/D/data/test.db")
+            mkdir.assert_not_called()
+        with patch.object(core.sys, "platform", "linux"), patch.object(core, "_windows_mount", return_value=True):
+            with self.assertRaises(ValueError):
+                core.open_writer(self.path)
+            core.open_writer(self.path, allow_9p_for_tests=True).close()
+
+    def test_wal_reader_sees_commit_and_computes_age_without_mutating_tier(self):
+        db = self.writer()
+        for pragma, expected in (("journal_mode", "wal"), ("user_version", 1), ("busy_timeout", 5000)):
+            self.assertEqual(db.execute("PRAGMA " + pragma).fetchone()[0], expected)
+        with db:
+            core.upsert_family(db, "a/b", "vitality", {
+                "last_commit_date": "2026-04-17", "vitality_tier": "active",
+                "vitality_checked_at": "2026-04-19T00:00:00Z"})
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("UPDATE repo_signals SET vitality_tier='new'")
+        row = core.read_repo_signals_map(self.path, as_of=TODAY)["a/b"]
+        self.assertEqual(row["days_since_last_commit"], 23)
+        self.assertEqual(row["vitality_tier"], "active")
+        self.assertFalse(row["vitality_stale"])
+        self.assertTrue(core.read_repo_signals_map(self.path, as_of=TODAY, stale_after_days=20)["a/b"]["vitality_stale"])
+
+    def test_partial_failure_and_reserved_columns(self):
+        db = self.writer()
+        db.execute("""INSERT INTO repo_signals
+            (repo_norm, saturated, execution_doubt, hook, doubt, curated_at,
+             curated_description_sha256, curated_readme_pitch_sha256, baseline_description_text)
+            VALUES ('a/b', 1, 0, 'hook', 'doubt', 'then', 'one', 'two', 'text')""")
+        core.upsert_family(db, "a/b", "tree", {"test_count": 9})
+        core.upsert_family(db, "a/b", "pitch", {"pitch_error": "failure"})
+        for key in ("saturated", "curated_at", "stars"):
+            with self.assertRaises(ValueError):
+                core.upsert_family(db, "a/b", "pitch", {key: None})
+        row = db.execute("""SELECT saturated, execution_doubt, hook, doubt, curated_at,
+                         curated_description_sha256, curated_readme_pitch_sha256,
+                         baseline_description_text, test_count, pitch_error FROM repo_signals""").fetchone()
+        self.assertEqual(tuple(row), (1, 0, "hook", "doubt", "then", "one", "two", "text", 9, "failure"))
+
+    def test_snapshot_selects_one_generation_and_replay_is_idempotent(self):
+        db = self.writer()
+        with db:
+            for name in ("a/b", "a/c"):
+                core.upsert_family(db, name, "pitch", {"activity_kind": "new"})
+            core.record_weekly(db, "first", ["a/b", "a/c"], "2026-04-01")
+            core.record_weekly(db, "second", ["a/b"], "2026-04-08")
+            core.upsert_family(db, "a/b", "pitch", {"activity_kind": "minor_or_code_push"})
+            core.record_weekly(db, "second", ["a/b"], "2026-04-09")
+        rows = core.read_latest_weekly_activity(self.path)
+        self.assertEqual(list(rows), ["a/b"])
+        self.assertEqual(rows["a/b"]["generation"], "second")
+        self.assertEqual(rows["a/b"]["activity_kind"], "new")
+
+
+class VitalityTests(unittest.TestCase):
+    def tier(self, age, days, truncated=False):
+        commits = [{"committedDate": (TODAY - timedelta(days=d)).isoformat()} for d in days]
+        return core.vitality(commits, TODAY - timedelta(days=age), TODAY, truncated)["vitality_tier"]
+
+    def test_tier_boundaries(self):
+        self.assertEqual(self.tier(9, [0, 2, 4]), "active")
+        self.assertEqual(self.tier(9, [0]), "new")
+        self.assertEqual(self.tier(10, [10, 4]), "one-burst")
+        self.assertEqual(self.tier(37, [30, 29]), "maintained")
+        self.assertEqual(self.tier(38, [31, 30]), "gone-quiet")
+        self.assertEqual(self.tier(500, [14, 1, 0]), "maintained")
+        self.assertEqual(self.tier(500, [13, 1, 0], True), "active")
+        self.assertEqual(self.tier(500, [1], True), "unknown")
+        self.assertEqual(self.tier(500, []), "unknown")
+
+    def test_utc_days_deduplicated_future_excluded(self):
+        commits = [{"committedDate": stamp, "author": {"user": {"login": author}}}
+                   for stamp, author in [("2026-05-11T01:00:00+02:00", "one"),
+                                         ("2026-05-10T23:00:00Z", "one"),
+                                         ("2026-05-11T01:00:00Z", "two")]]
+        result = core.vitality(commits, "2025-01-01", TODAY)
+        self.assertEqual(result["last_commit_date"], "2026-05-10")
+        self.assertEqual(result["commit_days_total"], 1)
+        self.assertEqual(result["author_count"], 1)
+
+    def test_graphql_split_partial_alias_and_circuit_breaker(self):
+        for status in (502, "timeout"):
+            request = Mock(side_effect=[core.FetchError("retry", status),
+                                        {"data": {"r0": {"ok": True}}},
+                                        {"data": {"r0": {}, "r1": {"ok": True}},
+                                         "errors": [{"path": ["r0", "licenseInfo"]}]}])
+            graph = core.GraphQL(request)
+            rows = graph.batch(dict.fromkeys(["a/b", "a/c", "a/d"], "createdAt"))
+            self.assertEqual(request.call_count, 3)
+            self.assertEqual(rows["a/b"], rows["a/d"])
+            self.assertIsInstance(rows["a/c"], core.FetchError)
+            self.assertEqual(graph.failures, 0)
+        request = Mock(side_effect=core.FetchError("failed", 500))
+        graph = core.GraphQL(request)
+        for _ in range(5):
+            graph.batch({"a/b": "createdAt"})
+        self.assertEqual(request.call_count, 3)
+
+    def test_history_cap_repeated_cursor_and_head_change(self):
+        def page(oid):
+            history = {"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": "again"}}
+            return {"data": {"r0": {"defaultBranchRef": {"target": {"oid": oid, "history": history}}}}}
+
+        for other, reason in (("a", "cursor"), ("b", "head")):
+            request = Mock(side_effect=[page("a"), page(other)])
+            result = core.GraphQL(request).histories({"a/b": "a"}, "2026-01-01", 5)
+            self.assertIn(reason, str(result["a/b"]))
+            self.assertIn('after: "again"', request.call_args.args[0])
+        request = Mock(return_value=page("a"))
+        self.assertEqual(core.GraphQL(request).histories({"a/b": "a"}, "2026-01-01", 1)["a/b"], ([], True))
+
+
+class SignalRulesTests(unittest.TestCase):
+    def test_tree_blob_patterns(self):
+        tests = ["tests/a", "test/a", "eval/a", "evals/a", "__tests__/a", "spec/a",
+                 "e2e/a", "pkg/test_x.py", "x_test.go", "x.test.js", "a.spec.ts", "evals.json"]
+        others = ["other/skill.md", ".plugin/plugin.json", "plugin.yaml", "latest/a", "foo.test.js/data"]
+        tree = [{"type": "blob", "path": path} for path in tests + others]
+        tree.append({"type": "tree", "path": "tests/nested"})
+        paths, counts = core.tree_stats({"tree": tree, "truncated": True})
+        self.assertEqual(len(paths), len(tests + others))
+        self.assertEqual(counts, {"tree_truncated": 1, "test_count": len(tests), "skill_count": 1,
+                                  "script_count": 4, "plugin_manifest_count": 2})
+
+    def test_cache_requires_successful_nonempty_push(self):
+        for pushed in (None, "", "date"):
+            row = {"tree_pushed_at": pushed}
+            self.assertEqual(core.tree_cached(row, pushed), bool(pushed))
+            row["tree_error"] = "failed"
+            self.assertFalse(core.tree_cached(row, pushed))
+
+    def test_link_counts(self):
+        link = '<https://api.github.com/example?page=2>; rel="next", <https://api.github.com/example?page=42&per_page=1>; rel="last"'
+        self.assertEqual(core.link_count("commits", 200, link, []), 42)
+        for endpoint in ("commits", "contributors"):
+            for body in ([], [{}]):
+                self.assertEqual(core.link_count(endpoint, 200, None, body), len(body))
+            for status in (403, 500):
+                self.assertIsNone(core.link_count(endpoint, status, None, []))
+            self.assertIsNone(core.link_count(endpoint, 200, "bad", []))
+        self.assertEqual(core.link_count("commits", 409, None, None), 0)
+        self.assertEqual(core.link_count("contributors", 204, None, None), 0)
+
+    def test_cautions_and_extreme_penalty(self):
+        row = dict(stars=1001, commit_count=5, test_count=0, tree_truncated=0, is_fork=1,
+                   is_archived=1, has_license=0, vitality_tier="maintained", owner_created_at="2026-05-01")
+        flags, penalty = core.credibility(row, TODAY)
+        self.assertEqual(penalty, 25)
+        self.assertEqual(json.loads(flags), ["no_license", "no_tests_detected", "is_fork",
+                                             "archived", "new_owner_account", "high_star_commit_ratio"])
+        for change in (dict(stars=1000), dict(commit_count=6), dict(test_count=1), dict(vitality_tier="new")):
+            self.assertEqual(core.credibility({**row, **change}, TODAY)[1], 0)
+        for change in (dict(tree_truncated=1), dict(commit_count=None), dict(overview_error="failure")):
+            self.assertEqual(core.credibility({**row, **change}, TODAY), (None, 0.0))
+        row.update(stars=30, test_count=1, is_archived=0, is_fork=0, has_license=1, owner_created_at="2025-01-01")
+        self.assertEqual(core.credibility(row, TODAY), ("[]", 0.0))
+
+    def test_normalization_and_sticky_baseline(self):
+        readme = "<!-- hidden\ncomment -->[![badge](img)](link)\n# [Tool](link)\nDisclosure: boilerplate\nA  pitch"
+        self.assertEqual(core.readme_pitch(readme), "Tool A pitch")
+        first = core.pitch_diff({}, "a" * 200, "x" * 2500, "p", "first")
+        self.assertEqual(len(first["baseline_readme_pitch_text"]), 2000)
+        self.assertEqual(first["activity_kind"], "new")
+        first["pushed_at"] = "p"
+        minor = core.pitch_diff(first, "a" * 191 + "b" * 9, "x" * 2000, "p", "second")
+        self.assertEqual(minor["description_ratio"], 0.955)
+        self.assertNotIn("baseline_set_at", minor)
+        changed = core.pitch_diff({**first, **minor}, "a" * 190 + "b" * 10, "x" * 2000, "p", "third")
+        self.assertEqual(changed["activity_kind"], "substantive_update")
+        self.assertEqual(changed["pitch_similarity"], 0.95)
+        old = {**first, **changed}
+        sticky = core.pitch_diff(old, old["baseline_description_text"], "x" * 2000, "p", "fourth")
+        self.assertEqual(sticky["activity_kind"], "substantive_update")
+        self.assertNotIn("baseline_set_at", sticky)
+        push = core.pitch_diff(old, old["baseline_description_text"], "x" * 2000, "q", "fifth")
+        self.assertEqual(push["activity_kind"], "minor_or_code_push")
+        self.assertEqual({**old, **push}["activity_changed_at"], "third")
+        rewrite = core.pitch_diff(old, old["baseline_description_text"], "", "p", "sixth")
+        self.assertEqual(rewrite["readme_ratio"], 0)
+        self.assertEqual(rewrite["activity_kind"], "substantive_update")
+
+    def test_interest_only_and_readiness(self):
+        stack = dict(languages={"python": 3}, frameworks={"web": 5}, topic_bonus=2, ecosystem_keywords=["cli"])
+        repo = dict(language="Python", topics=["web"], description="a CLI")
+        self.assertEqual(core.relevance_score(repo, stack), 100)
+        self.assertEqual(core.relevance_score(dict(repo, topics=[], stars=500, license="MIT"), stack), 50)
+        self.assertIsNone(core.relevance_score({"stars": 55}, stack))
+        self.assertIsNone(core.readiness_score({"vitality_tier": "unknown"}))
+        for tier, points in (("active", 35), ("new", 20), ("maintained", 30), ("gone-quiet", 10), ("one-burst", 8)):
+            row = dict(vitality_tier=tier)
+            self.assertEqual(core.readiness_score(row), points)
+            row.update(test_count=1, has_license=1, is_archived=0, baseline_readme_pitch_text="yes", star_farm_penalty=25)
+            self.assertEqual(core.readiness_score(row), points + 40)
+
+    def test_practicality_requires_positive_evidence(self):
+        for path, text, platform, cost in [
+            ("tool.py", "", "unknown", "unknown"),
+            ("tool.py", "no Windows support", "unknown", "unknown"),
+            ("Package.swift", "systemd requires CUDA", "macos-only", "hardware"),
+            ("install.ps1", "systemd offline", "windows-ok", "self-contained"),
+            ("app.xcodeproj/file", "requires a paid API key", "macos-only", "paid-api"),
+            ("tool", "wayland requires a hosted account", "linux-or-wsl", "external-service"),
+            ("tool", "cross-platform CLI requires a paid API key with local fallback", "windows-ok", "self-contained"),
+        ]:
+            self.assertEqual(core.practicality([path], [], text, ""), (platform, cost))
