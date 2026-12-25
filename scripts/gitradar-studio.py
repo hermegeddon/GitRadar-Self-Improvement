@@ -40,6 +40,15 @@ _RADAR_SCRIPT = os.path.join(_SCRIPT_DIR, "gitradar-discover.py")
 WEB_DIR = os.path.normpath(os.path.join(_SCRIPT_DIR, "..", "studio", "web"))
 ASSET_DIR = os.path.normpath(os.path.join(_SCRIPT_DIR, "..", "studio", "assets"))
 
+# Studio and Index can also be loaded by filename outside the scripts directory.
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from gitradar_display import DisplayData, cache_path, install_summary
+from gitradar_local_installs import scan_local_installs, write_installs_cache
+from gitradar_signals_core import resolve_library_repo
+
+
 RUN_HISTORY_DAYS = 40
 LIBRARY_LOADED = 600
 STATE_MAX_BYTES = 4_000_000
@@ -404,7 +413,8 @@ def parse_page(library_dir, filename):
     except ValueError:
         stars = None
     merged = fields.get("merged_from")
-    return {"file": filename, "slug": filename[:-3], "title": tidy(fields.get("title") or filename[:-3]),
+    return {"repo": resolve_library_repo(fields), "file": filename, "slug": filename[:-3],
+            "title": tidy(fields.get("title") or filename[:-3]),
             "created": fields.get("created"), "updated": fields.get("updated"),
             "tags": fields["tags"] if isinstance(fields.get("tags"), list) else [],
             "stars": stars, "language": fields.get("language") or None,
@@ -715,6 +725,10 @@ class Studio:
                 finds[today] = preview or [extra.get(row["full_name"].lower(), row) for row in finds[today]]
             else:
                 finds[today] = details
+        display = DisplayData(radar_settings, self.data_dir)
+        for rows in finds.values():
+            for row in rows:
+                row.update(display.fields(row["full_name"]))
         finds_today = finds.setdefault(today, [])
         finds = dict(sorted(finds.items(), reverse=True))
         start = date.fromisoformat(today) - timedelta(days=RUN_HISTORY_DAYS - 1)
@@ -781,7 +795,8 @@ class Studio:
                 idea["checked"] = any(r.get("origin") == "check" for r in rows if isinstance(r, dict))
         return {"today": today, "now": date.today().isoformat(), "finds": finds, "runs": runs,
                 "refreshes": library_refreshes(self.library_dir, start.isoformat()) if self.library_dir else [],
-                "library": library["pages"], "libraryTotal": library["total"],
+                "localInstalls": install_summary(display.installs),
+                "library": display.pages(library["pages"]), "libraryTotal": library["total"],
                 "duplicates": library["duplicates"], "ideas": ideas, "check": check,
                 "interests": interests, "settings": config, "score": score, "todayListed": len(listed_texts),
                 "realMarks": self.mark_summary(), "marks": self.marks(),
@@ -927,7 +942,22 @@ class Studio:
                 continue
             scored.append((-(name_hits * 10 + sum(head.count(w) for w in words)), f))
         scored.sort()
-        return [parse_page(self.library_dir, f) for _, f in scored[:limit]]
+        pages = [parse_page(self.library_dir, f) for _, f in scored[:limit]]
+        return DisplayData(self.radar_settings() or self.settings, self.data_dir).pages(pages)
+
+    def refresh_installs(self):
+        settings = self.radar_settings() or self.settings
+        try:
+            snapshot = scan_local_installs(
+                settings.get("local_installs.roots", []),
+                max_depth=settings.get("local_installs.max_depth", 3),
+                external_manifest_path=settings.get("local_installs.external_manifest_path"),
+            )
+            write_installs_cache(cache_path(settings, self.data_dir), snapshot)
+        except (OSError, ValueError, RuntimeError):
+            raise StudioError(500, "Could not refresh local installs.") from None
+        return {"localInstalls": install_summary(dict(snapshot, stale=False, missing=False)),
+                "repos": snapshot["repos"], "overlaps": snapshot["overlaps"]}
 
     def _library_tool(self, *args):
         import subprocess
@@ -1141,11 +1171,16 @@ def is_loopback_url(url):
 
 
 def without_notes(value):
-    """What may leave for the agent: the same data without any repo's private note."""
+    """Strip private notes and filesystem locations from nested agent context."""
     if isinstance(value, dict):
-        return {key: without_notes(item) for key, item in value.items() if key != "note"}
+        private = {"note", "notes", "roots", "local_installs", "path", "paths"}
+        return {key: without_notes(item) for key, item in value.items()
+                if str(key).lower().split(".")[-1] not in private
+                and not str(key).lower().endswith(("_path", "_dir"))}
     if isinstance(value, list):
         return [without_notes(item) for item in value]
+    if isinstance(value, str) and re.search(r"(?<![\w:/])(?:[A-Za-z]:[\\/]|\\\\|~/|/[^/\s])", value):
+        return "[private path]"
     return value
 
 
@@ -1481,6 +1516,10 @@ class Handler(BaseHTTPRequestHandler):
             if method in ("PUT", "POST") and path.startswith("/api/"):
                 self._guard_write()
                 body = self._body()
+                if method == "POST" and path == "/api/local-installs/refresh":
+                    if not isinstance(body, dict):
+                        raise StudioError(400, "send an object")
+                    return self._json(200, self.studio.refresh_installs())
                 if method == "PUT" and path == "/api/state":
                     return self._json(200, self.studio.save_state(body))
                 if method == "POST" and path == "/api/check":

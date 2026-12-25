@@ -28,7 +28,8 @@ The file is checked before the run does anything. An unknown key (the message su
 | `local_installs.roots` | `[]` (see `config/settings.example.json`) | Folders to scan. Each entry has exactly a non-empty `path` and a `kind` of `"installed"` or `"cloned"`. Paths expand `~` and resolve from the settings folder. |
 | `local_installs.cache_path` | not set: local-installs.json in paths.data_dir | Snapshot file for local installations and clones. |
 | `local_installs.external_manifest_path` | not set | Optional JSON inventory from another machine. Leave empty to disable it. |
-| `local_installs.ttl_seconds` | `900` | Minimum seconds between inventory refreshes, from 60 to 86400. |
+| `local_installs.max_depth` | `3` | Maximum scan depth under each configured root, from 0 to 3. |
+| `local_installs.ttl_seconds` | `900` | Seconds before Studio labels the inventory stale, from 60 to 86400. Use Refresh local installs to scan again. |
 | `scoring.relevance_words.high` | a short generic list: see `config/settings.example.json` | Words that raise a repo's relevance a lot. Distinct, lowercase words. |
 | `scoring.relevance_words.generic` | a short generic list: see `config/settings.example.json` | Words that raise a repo's relevance a little. Distinct, lowercase words. |
 | `scoring.weights.high` | `20` | Relevance points for each high-signal word a repo has (relevance is capped at 100). |

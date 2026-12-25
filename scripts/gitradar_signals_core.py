@@ -197,6 +197,8 @@ def _read_map(db_path, query):
         with closing(sqlite3.connect(uri, uri=True)) as db:
             db.execute("PRAGMA query_only=ON")
             db.execute("PRAGMA busy_timeout=100")
+            if db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1):
+                return {}
             db.row_factory = sqlite3.Row
             return _query_map(db, query)
     except (OSError, sqlite3.Error):

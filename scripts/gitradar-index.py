@@ -64,6 +64,13 @@ _REGISTRIES_SCRIPT = os.path.join(_SCRIPT_DIR, "gitradar-registries.py")
 _JUDGE_SCRIPT = os.path.join(_SCRIPT_DIR, "gitradar-judge.py")
 
 
+# Studio and Index can also be loaded by filename outside the scripts directory.
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from gitradar_display import DisplayData
+
+
 def _load_meaning():
     spec = importlib.util.spec_from_file_location("gitradar_meaning", _MEANING_SCRIPT)
     if spec is None or spec.loader is None:
@@ -1480,12 +1487,42 @@ def run_search(db_path, query, limit):
         conn.close()
 
 
-def print_search_results(rows):
+def display_badges(display, name):
+    fields = display.fields(name)
+    badges = {key: fields[key] for key in ("vitality_tier", "platform_fit", "buy_in", "install_status")
+              if fields[key]}
+    if fields["vitality_stale"] and "vitality_tier" in badges:
+        badges["vitality_stale"] = True
+    if fields["weekly_activity"]:
+        badges["weekly_activity"] = fields["weekly_activity"]["activity_kind"] or "unknown"
+    return badges
+
+
+def badge_text(badges):
+    return "".join(f" [{key}: {value}]" for key, value in badges.items())
+
+
+def display_answer(answer, display):
+    # Keep the rows seen by the learner separate from the presentation.
+    def decorate(row):
+        badges = display_badges(display, row["full_name"])
+        return dict(row, badges=badges) if badges else row
+
+    parts = answer["parts"].copy()
+    for section in ("exists", "dead", "unchecked"):
+        parts[section] = [decorate(row) for row in parts[section]]
+    ours = parts["already_ours"]
+    parts["already_ours"] = dict(ours, repos=[decorate(row) for row in ours["repos"]])
+    return dict(answer, parts=parts)
+
+
+def print_search_results(rows, display=None):
     if not rows:
         print("no matches")
         return
     for number, (kind, key, _name, snippet, _rank) in enumerate(rows, start=1):
-        print(f"{number}. [{kind}] {key}: {snippet}")
+        badges = display_badges(display, key) if display and kind == "repo" else {}
+        print(f"{number}. [{kind}] {key}: {snippet}{badge_text(badges)}")
 
 
 # ── Idea check ────────────────────────────────────────────────────────────
@@ -2365,7 +2402,7 @@ def _row_line(row):
     text = f"- [{row['full_name']}]({row['link']}) - {row['state']}"
     if row.get("description"):
         text += f" - {row['description']}"
-    return text
+    return text + badge_text(row.get("badges", {}))
 
 
 def render_markdown(answer):
@@ -2382,7 +2419,8 @@ def render_markdown(answer):
     section("Not checked", parts["unchecked"], "every repo was looked at")
     ours = parts["already_ours"]
     lines.append("## Already ours")
-    lines.extend([f"- [{row['full_name']}]({row['link']}) - library page" for row in ours["repos"]]
+    lines.extend([f"- [{row['full_name']}]({row['link']}) - library page" + badge_text(row.get("badges", {}))
+                  for row in ours["repos"]]
                  or ["- no library page covers this"])
     lines.extend([f"- note: {note['name'] or note['key']}" for note in ours["notes"]]
                  or ["- no idea note covers this"])
@@ -2937,6 +2975,7 @@ def main(argv):
             answer["whos_asking"] = asking
         answer["budget"]["phases"].update(phases)
         answer["budget"]["phases"]["total"] = since(clock_started)
+        answer = display_answer(answer, DisplayData(settings, radar.DATA_DIR))
         extra_lines = [*learned_lines, *asking_lines]
         print(render_json(answer) if options["json"] else "\n".join([render_markdown(answer), *extra_lines]).rstrip("\n")
               if extra_lines else render_markdown(answer))
@@ -2946,7 +2985,7 @@ def main(argv):
     except IndexToolError as exc:
         print(f"{SCRIPT_NAME}: {exc}", file=sys.stderr)
         return 2
-    print_search_results(rows)
+    print_search_results(rows, DisplayData(settings, radar.DATA_DIR))
     return 0
 
 

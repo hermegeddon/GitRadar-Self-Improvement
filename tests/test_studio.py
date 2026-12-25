@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -95,6 +96,8 @@ class StudioCase(unittest.TestCase):
         self.settings_path = os.path.join(self.root, "settings.json")
         with open(ROOT / "config" / "settings.example.json", encoding="utf-8") as handle:
             settings = json.load(handle)
+        settings["signals"] = {}
+        settings["local_installs"] = {}
         settings["paths"] = {"data_dir": self.data, "output_dir": self.runs}
         settings.setdefault("index", {})["library_dir"] = self.library
         settings["studio"] = {"ideas_dir": self.ideas, "state_path": os.path.join(self.root, "studio.json")}
@@ -419,6 +422,37 @@ class ServerTests(StudioCase):
             with error:
                 return error.code, error.read().decode()
 
+    def test_inventory_refresh_is_guarded_and_gets_only_read_the_snapshot(self):
+        path = "/api/local-installs/refresh"
+        headers = {"Content-Type": "application/json", "X-GitRadar-Studio": "tok"}
+        root = os.path.join(self.root, "private-root")
+        write(os.path.join(root, "repo1", ".git", "config"),
+              '[remote "origin"]\nurl = https://github.com/owner/repo1.git\n')
+        self.radar.SETTINGS["local_installs.roots"] = [{"path": root, "kind": "installed"}]
+        self.radar.SETTINGS["local_installs.max_depth"] = 2
+        with patch.object(self.module, "scan_local_installs", wraps=self.module.scan_local_installs) as scan:
+            self.assertEqual(self.call("POST", path, {})[0], 403)
+            self.assertEqual(self.call("POST", path, {}, headers, "other.example")[0], 421)
+            self.assertEqual(self.call("POST", path, {}, {"X-GitRadar-Studio": "tok"})[0], 415)
+            self.assertEqual(self.call("POST", path, [], headers)[0], 400)
+            scan.assert_not_called()
+            status, text = self.call("POST", path, {}, headers)
+            self.assertEqual(status, 200, text)
+            self.assertNotIn("private-root", text)
+            self.assertEqual(json.loads(text)["repos"]["owner/repo1"]["status"], "installed")
+            for url in ("/", "/api/data", "/api/library?q=repo1"):
+                status, text = self.call("GET", url, headers=headers)
+                self.assertEqual(status, 200)
+                self.assertNotIn("private-root", text)
+                self.assertIn("install_status", text)
+            self.assertEqual(json.loads(text)["pages"][0]["install_status"], "installed")
+            scan.assert_called_once_with(self.radar.SETTINGS["local_installs.roots"], max_depth=2,
+                                         external_manifest_path=None)
+        with patch.object(self.module, "write_installs_cache", side_effect=OSError(root)):
+            status, text = self.call("POST", path, {}, headers)
+            self.assertEqual(status, 500)
+            self.assertNotIn("private-root", text)
+
     def test_the_page_is_served_with_the_live_data_inline(self):
         status, page = self.call("GET", "/")
         self.assertEqual(status, 200)
@@ -709,6 +743,17 @@ class AgentTests(unittest.TestCase):
         self.assertEqual((url, auth, body["model"]), ("http://127.0.0.1:8642/v1/chat/completions", "Bearer secret", "m"))
         self.assertIn("Hermes Prism", body["messages"][1]["content"])
         self.assertEqual(answer["html"], "<p>Use <strong>it</strong>, now.</p>")
+
+    def test_nested_notes_and_filesystem_locations_stay_private(self):
+        def opener(request, timeout=None):
+            self.assertNotIn(b"private-fixture", request.data)
+            self.assertIn(b"owner/repo1", request.data)
+            return FakeAnswer(b'{"choices":[{"message":{"content":"ok"}}]}')
+
+        context = {"name": "owner/repo1", "nested": [{"note": "private-fixture", "notes": "private-fixture",
+                   "local_installs.roots": ["private-fixture"], "cache_path": "private-fixture",
+                   "extra": os.path.join(tempfile.gettempdir(), "private-fixture")}]}
+        self.agent().ask("why?", "repo", context, opener=opener)
 
     def test_a_remote_address_is_never_used(self):
         for url in ("https://api.example.com/v1/chat", "http://10.0.0.5/v1", "http://127.0.0.1@evil.example/v1"):

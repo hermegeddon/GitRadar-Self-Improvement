@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import subprocess
 import sys
 import socket
@@ -19,12 +20,35 @@ ROOT = Path(__file__).resolve().parents[1]
 NAME = r'[A-Za-z0-9][A-Za-z0-9-]{0,38}/(?!\.{1,2}$)[A-Za-z0-9_.-]{1,100}'
 
 
+def read_marks(path):
+    try:
+        outcomes = json.loads(path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return {}
+    radar = runpy.run_path(str(Path(__file__).with_name('gitradar-discover.py')))
+    return radar['resolve_all_marks'](outcomes)
+
+
+def ranking_mark(record):
+    if not isinstance(record, dict):
+        return record
+    if record.get('verdict'):
+        return record['verdict']
+    if record.get('known'):
+        return 'already-known'
+    if record.get('tried'):
+        return 'tried'
+    if record.get('want'):
+        return 'investigate'
+    return None
+
+
 def rank(rows, marks, known, interests):
     choices = {}
     for r in rows:
         name = r['full_name']
         key = name.lower()
-        mark = marks.get(key)
+        mark = ranking_mark(marks.get(key))
         if (not re.fullmatch(NAME, name) or key in known or key in choices or
                 mark in ('irrelevant', 'already-known') or r.get('private') or r.get('archived')):
             continue
@@ -569,8 +593,7 @@ def main():
             and hashlib.sha256(listed).hexdigest()==m['repos_text_sha256']==commit['text_sha256']):
         raise ValueError('inconsistent daily artifacts')
     names = set(re.findall(r'^\[REPO\] (\S+) \|', listed.decode(), re.M))
-    events = json.loads((data/'outcomes.json').read_text())['events'].values()
-    marks = {e['finding'].lower():e['state'] for e in sorted(events, key=lambda e:e['last_at'])}
+    marks = read_marks(data/'outcomes.json')
     settings = json.loads((data/'radar-settings.json').read_text())
     rows = (r for r in json.loads(discoveries)['repos'] if r['full_name'] in names)
     ranked = rank(rows, marks, set(), settings['scoring']['relevance_words']['high'])

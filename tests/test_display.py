@@ -1,0 +1,152 @@
+"""Integration checks for transient Studio and Index readings."""
+
+import json
+import sqlite3
+import subprocess
+import sys
+from contextlib import closing
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+from learn_harness import LearnCase
+from test_gitradar import ROOT
+from test_studio import StudioCase
+
+sys.path.insert(0, str(ROOT / "scripts"))
+from gitradar_local_installs import scan_local_installs, write_installs_cache
+from gitradar_signals_core import open_writer, record_weekly
+
+
+def seed_display(folder):
+    now = datetime.now(timezone.utc).isoformat()
+    with closing(open_writer(folder / "repo-signals.sqlite")) as db:
+        db.executemany("""
+            INSERT INTO repo_signals
+            (repo_norm, vitality_tier, vitality_checked_at, readiness_score, relevance_score,
+             platform_fit, buy_in, caution_flags_json, activity_kind, star_farm_penalty)
+            VALUES (?, ?, ?, ?, 70, ?, ?, ?, ?, 2)""", [
+            ("owner/repo1", "active", now, 50, "windows-ok", "paid-api", "[]", "new"),
+            ("owner/repo2", "maintained", now, 80, "linux-or-wsl", "hardware",
+             '["sparse-tree"]', "substantive_update"),
+            ("owner/repo3", "active", "2000-01-01", 99, None, None, None, "minor_or_code_push"),
+        ])
+        record_weekly(db, "sample", ["owner/repo1", "owner/repo2", "owner/repo3"], now)
+        db.commit()
+    cache = scan_local_installs([])
+    cache["repos"] = {
+        "owner/repo1": {"status": "installed", "source_kind": "git_remote", "count": 1},
+        "owner/repo2": {"status": "cloned", "source_kind": "git_remote", "count": 1},
+    }
+    cache["overlaps"] = {"repo3": {"source_kind": "directory_name", "count": 1}}
+    cache["stats"].update(installed=1, cloned=1, overlaps=1)
+    write_installs_cache(folder / "local-installs.json", cache)
+
+
+class StudioDisplayTests(StudioCase):
+    def test_cached_pages_are_immutable_and_readings_follow_external_updates(self):
+        library = Path(self.library)
+        (library / "owner-repo2.md").write_text("---\ntitle: A slug only\n---\n")
+        (library / "friendly.md").write_text("---\ntitle: Friendly\nupstream_url: https://github.com/Owner/Repo2\n---\n")
+        first = self.studio.data()
+        cached = self.studio.library.value
+        self.assertTrue(first["localInstalls"]["missing"])
+        seed_display(Path(self.data))
+        data = self.studio.data()
+        self.assertIs(cached, self.studio.library.value)
+        self.assertTrue(all("install_status" not in page for page in cached["pages"]))
+        self.assertTrue(all(page["install_status"] is None for page in first["library"]))
+        pages = {p["slug"]: p for p in data["library"]}
+        self.assertIsNone(pages["owner-repo2"]["repo"])
+        self.assertIsNone(pages["owner-repo2"]["install_status"])
+        self.assertEqual(pages["friendly"]["install_status"], "cloned")
+        self.assertEqual(pages["friendly"]["caution_flags"], ["sparse-tree"])
+        self.assertEqual(pages["owner-repo1"]["caution_flags"], [])
+        find = next(r for r in data["finds"][data["today"]] if r["full_name"] == "owner/repo1")
+        self.assertEqual(find["weekly_activity"]["activity_kind"], "new")
+        self.assertEqual(find["install_source"], "git_remote")
+        self.assertEqual(find["readiness_score"], 50)
+        self.assertEqual(self.studio.library_search("friendly")[0]["repo"], "owner/repo2")
+
+    def test_separate_radar_paths_and_malformed_flags(self):
+        folder = Path(self.root) / "daily"
+        seed_display(folder)
+        with closing(sqlite3.connect(folder / "repo-signals.sqlite")) as db:
+            db.execute("UPDATE repo_signals SET caution_flags_json='[1]'")
+            db.commit()
+        daily = dict(self.radar.SETTINGS, **{"paths.data_dir": str(folder)})
+        with patch.object(self.studio, "radar_settings", return_value=daily):
+            row = self.studio.library_search("repo1")[0]
+            self.assertIsNone(row["caution_flags"])
+            self.assertEqual(row["install_status"], "installed")
+            self.assertEqual(row["vitality_tier"], "active")
+
+    def test_unserializable_values_and_future_schema_degrade_cleanly(self):
+        folder = Path(self.data)
+        seed_display(folder)
+        with closing(sqlite3.connect(folder / "repo-signals.sqlite")) as db:
+            db.execute("UPDATE repo_signals SET platform_fit=x'ff', readiness_score=1e999")
+            db.execute("UPDATE weekly_activity SET activity_kind=x'ff'")
+            db.commit()
+            row = self.studio.library_search("repo1")[0]
+            self.assertIsNone(row["platform_fit"])
+            self.assertIsNone(row["readiness_score"])
+            self.assertIsNone(row["weekly_activity"]["activity_kind"])
+            json.dumps(row, allow_nan=False)
+            db.execute("PRAGMA user_version=2")
+            row = self.studio.library_search("repo1")[0]
+            self.assertIsNone(row["weekly_activity"])
+            self.assertIsNone(row["vitality_tier"])
+            self.assertEqual(row["install_status"], "installed")
+
+    def test_unavailable_sidecars_are_optional_and_no_database_is_created(self):
+        db = Path(self.data) / "repo-signals.sqlite"
+        cache = Path(self.data) / "local-installs.json"
+        self.studio.data()
+        self.assertFalse(db.exists())
+        self.assertFalse(cache.exists())
+        for content in (b"", b"broken", b'{"schema":2}'):
+            db.write_bytes(content)
+            cache.write_bytes(content)
+            data = self.studio.data()
+            self.assertTrue(data["localInstalls"]["missing"])
+            for row in data["library"] + data["finds"][data["today"]]:
+                for key in ("weekly_activity", "install_status", "vitality_tier", "caution_flags"):
+                    self.assertIsNone(row[key])
+            self.assertEqual(db.read_bytes(), content)
+
+
+class IndexDisplayTests(LearnCase):
+    def search(self):
+        return subprocess.check_output([sys.executable, ROOT / "scripts/gitradar-index.py", "search",
+                                        "memory", "--settings", self.settings])
+
+    def test_search_and_idea_check_decorate_only_matching_hits_after_learning(self):
+        self.repos(["owner/repo1"])
+        settings = json.loads(Path(self.settings).read_text())
+        settings.update(signals={}, local_installs={})
+        Path(self.settings).write_text(json.dumps(settings))
+        before = Path(self.folder, "index.sqlite").read_bytes()
+        bare = b"1. [repo] owner/repo1: >>>memory<<< store\n"
+        self.assertEqual(self.search(), bare)
+        seed_display(Path(self.data_dir))
+        shown = self.search().decode()
+        for value in ("active", "windows-ok", "paid-api", "installed", "weekly_activity: new"):
+            self.assertIn(value, shown)
+        with patch.object(self.module, "learning_hook", wraps=self.module.learning_hook) as learning:
+            answer, _ = self.answer("memory")
+            self.assertNotIn('"badges"', json.dumps(learning.call_args.args[2]))
+        self.assertEqual(answer["parts"]["already_ours"]["repos"][0]["badges"]["install_status"], "installed")
+        self.assertIn("[weekly_activity: new]", self.run_main("memory", as_json=False)[1])
+        self.assertEqual(Path(self.folder, "index.sqlite").read_bytes(), before)
+
+    def test_unmatched_sidecars_leave_output_unchanged(self):
+        self.repos(["other/unmatched"])
+        settings = json.loads(Path(self.settings).read_text())
+        settings.update(signals={}, local_installs={})
+        Path(self.settings).write_text(json.dumps(settings))
+        bare = self.search()
+        markdown = self.run_main("memory", as_json=False)[1]
+        seed_display(Path(self.data_dir))
+        self.assertEqual(self.search(), bare)
+        self.assertEqual(self.run_main("memory", as_json=False)[1], markdown)

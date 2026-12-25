@@ -195,13 +195,21 @@ function logEvent(text, ideaId) { S.log.unshift({at: new Date().toISOString(), t
 /* ---- repos: one record per GitHub repo, joined from finds and library pages ---- */
 const REPOS = new Map();
 function repoKey(name) { return String(name || '').toLowerCase(); }
+function copySignals(target, row) {
+  for (const key of ['vitality_tier', 'vitality_stale', 'days_since_last_commit', 'last_commit_date',
+    'commit_days_14d', 'relevance_score', 'readiness_score', 'star_farm_penalty', 'platform_fit', 'buy_in',
+    'caution_flags', 'activity_kind', 'activity_changed_at', 'pitch_similarity', 'weekly_activity',
+    'install_status', 'install_source']) target[key] = row[key];
+}
 function addLibraryPage(p) {
   /* A library page: registered once, from the loaded set at start or from a full-library search later. */
-  if (PAGES && PAGES.has(p.slug)) return;
-  if (PAGES) { PAGES.set(p.slug, p); D.library.push(p); }
-  const name = p.title.includes('/') ? p.title : p.slug;
+  if (PAGES?.has(p.slug)) Object.assign(PAGES.get(p.slug), p);
+  else if (PAGES) { PAGES.set(p.slug, p); D.library.push(p); }
+  if (!p.repo) return;
+  const name = p.repo;
   const k = repoKey(name);
   const r = REPOS.get(k) || {full_name: name, libSlugs: [], findDays: []};
+  copySignals(r, p);
   if (!r.libSlugs.includes(p.slug)) r.libSlugs.push(p.slug);
   if (!r.description && p.desc) r.description = p.desc;
   if (r.stars == null && p.stars != null) r.stars = p.stars;
@@ -215,6 +223,7 @@ var PAGES = null;
     list.forEach((f, i) => {
       const k = repoKey(f.full_name);
       const r = REPOS.get(k) || {full_name: f.full_name, libSlugs: [], findDays: []};
+      copySignals(r, f);
       if (!r.findDays.includes(day)) r.findDays.push(day);
       for (const key of ['description', 'stars', 'forks', 'language', 'topics', 'created', 'pushed', 'issues', 'license', 'classification', 'score', 'why']) {
         if (r[key] == null && f[key] != null) r[key] = f[key];

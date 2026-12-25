@@ -235,6 +235,7 @@ SETTING_SPECS = {
     "local_installs.external_manifest_path": Setting(
         _is_optional_path, None, "a file path, null or empty string", True
     ),
+    "local_installs.max_depth": _bounded_count(3, 0, 3),
     "local_installs.ttl_seconds": _bounded_count(900, 60, 86400),
     "scoring.weights.high": Setting(_is_score, 20, "a whole number from 0 to 100"),
     "scoring.weights.generic": Setting(_is_score, 5, "a whole number from 0 to 100"),

@@ -12,7 +12,7 @@ function searchAll(q) {
   for (const r of REPOS.values()) {
     const slug = mainSlug(r); if (r.libSlugs.length && !slug && !r.findDays.length) continue;
     const tags = slug ? pageTags(PAGES.get(slug)) : [];
-    if (!hit([r.full_name, r.description, r.why, (r.topics || []).join(' '), tags.join(' ')].join(' '))) continue;
+    if (!hit([r.full_name, slug && PAGES.get(slug).title, r.description, r.why, (r.topics || []).join(' '), tags.join(' ')].join(' '))) continue;
     if (SEARCH_UI.kind && r.classification !== SEARCH_UI.kind) continue;
     if (SEARCH_UI.lang && (r.language || 'unknown') !== SEARCH_UI.lang) continue;
     if (SEARCH_UI.where === 'library' && !slug) continue;
@@ -63,7 +63,7 @@ VIEWS.search = {
             <span class="muted small">Repo filters apply to repos only. ${SEARCH_UI.full === q ? `Searched all ${n(D.libraryTotal)} library pages.` : `Searching all ${n(D.libraryTotal)} library pages${ELL}`}</span></div>
           ${total ? '' : `<div class="state-box"><p>Nothing yet for "${esc(q)}". Try fewer words, or <button class="btn sm" data-act="check-from-search">run an idea check on it</button></p></div>`}
           ${show('ideas') && res.ideas.length ? `<section class="section"><h2 style="margin-bottom:6px">${labelCount('Ideas', res.ideas.length)}</h2>${res.ideas.map(i => `<div class="row" data-href="#/ideas/${i.id}"><span class="rk">${ideaRank(i.id)}</span><div class="main"><div class="t">${hl(i.title, q)}</div><div class="d">${hl(i.pitch, q)}</div></div><span class="meta">${STATUSES.find(s => s.id === ideaStatus(i)).label}</span></div>`).join('')}</section>` : ''}
-          ${show('repos') && res.repos.length ? `<section class="section"><h2 style="margin-bottom:6px">${labelCount('Repos', res.repos.length)}</h2>${res.repos.slice(0, type === 'repos' ? 200 : 25).map(x => `<div class="row" data-href="${repoHref(x.full_name)}"><div class="main"><div class="t" data-peek="${attr(x.full_name)}">${hl(x.full_name, q)}</div><div class="d">${hl(x.description, q)}</div></div><span class="meta">${mainSlug(x) ? 'In your library' : 'Finds ' + fday(x.findDays[0])}</span><span class="mark-words">${markBadges(x.full_name)}</span></div>`).join('')}
+          ${show('repos') && res.repos.length ? `<section class="section"><h2 style="margin-bottom:6px">${labelCount('Repos', res.repos.length)}</h2>${res.repos.slice(0, type === 'repos' ? 200 : 25).map(x => `<div class="row" data-href="${repoHref(x.full_name)}"><div class="main"><div class="t" data-peek="${attr(x.full_name)}">${hl(x.full_name, q)}</div><div class="d">${hl(x.description, q)}</div>${signalBadges(x)}</div><span class="meta">${mainSlug(x) ? 'In your library' : 'Finds ' + fday(x.findDays[0])}</span><span class="mark-words">${markBadges(x.full_name)}</span></div>`).join('')}
             ${type === 'all' && res.repos.length > 25 ? `<p><a href="${qs('repos')}">See all ${res.repos.length} repos</a></p>` : ''}</section>` : ''}
           ${show('notes') && res.notes.length ? `<section class="section"><h2 style="margin-bottom:6px">${labelCount('Notes', res.notes.length)}</h2>${res.notes.map(x => `<div class="row" data-href="${x.href}"><div class="main"><div class="t">${hl(x.title, q)}</div><div class="d">${hl(x.text, q)}</div></div><span class="meta">${esc(x.where)}</span></div>`).join('')}</section>` : ''}`
         : `<div class="state-box"><h1 style="margin-bottom:6px">Search everything</h1><p class="ink2">Repos from your library and daily finds, your ideas and their briefs, and notes (evidence notes, your own notes and plan steps).</p></div>`}

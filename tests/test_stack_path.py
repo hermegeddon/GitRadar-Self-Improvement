@@ -164,6 +164,7 @@ class RadarStackTests(StackCase):
             ("signals.daily_top", 0, 500, 60), ("signals.library_cap", 0, 500, 40),
             ("signals.vitality_window_days", 30, 3650, 400), ("signals.vitality_max_pages", 1, 50, 5),
             ("signals.stale_after_days", 1, 365, 21), ("local_installs.ttl_seconds", 60, 86400, 900),
+            ("local_installs.max_depth", 0, 3, 3),
         ):
             self.assertEqual(radar.SETTINGS[key], default)
             for value in (minimum, maximum):

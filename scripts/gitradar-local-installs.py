@@ -75,6 +75,7 @@ def main(argv=None):
 
     payload = scan_local_installs(
         radar.SETTINGS["local_installs.roots"],
+        max_depth=radar.SETTINGS["local_installs.max_depth"],
         external_manifest_path=radar.SETTINGS["local_installs.external_manifest_path"],
     )
     if not dry_run:

@@ -20,7 +20,7 @@ function app(finds = history, {api, marks = {}, library = []} = {}) {
   window.GR_DATA.marks = Object.fromEntries(Object.entries(marks).map(([name, m]) => [name, record(name, m)]));
   const toasts = [];
   const ctx = vm.createContext({window, URLSearchParams, stubApi: api, toasts, document: {addEventListener() {}, querySelector() {return null;}}});
-  for (const file of ['00-util', '01-store', '02-shell', '04-agent', '10-home', '11-today', '13-library', '15-interests-activity-settings']) {
+  for (const file of ['00-util', '01-store', '02-shell', '04-agent', '09-signals', '10-home', '11-today', '13-library', '15-interests-activity-settings']) {
     vm.runInContext(fs.readFileSync(path.join(__dirname, '../studio/web/js', file + '.js'), 'utf8'), ctx);
   }
   return vm.runInContext(`
@@ -41,6 +41,20 @@ function app(finds = history, {api, marks = {}, library = []} = {}) {
       ACT, CHG, INP, S, placeCount, VIEWS})`, ctx);
 }
 const names = a => Array.from(a.html.matchAll(/data-act="today-sel" data-name="([^"]+)/g), m => m[1]);
+{
+  const fresh = (name, overrides = {}) => ({...row('org/' + name), vitality_tier: 'new',
+    readiness_score: 50, commit_days_14d: 5, last_commit_date: '2026-04-02', ...overrides});
+  const a = app({[latest]: [
+    fresh('quiet', {vitality_tier: 'gone-quiet', readiness_score: 99}),
+    fresh('z'), fresh('a'), fresh('score', {score: 10}),
+    fresh('date', {last_commit_date: '2026-04-03'}), fresh('days', {commit_days_14d: 8}),
+    fresh('ready', {readiness_score: 60, vitality_tier: 'maintained'}),
+    fresh('stale', {vitality_stale: true, readiness_score: 95}),
+  ]});
+  a.open();
+  a.CHG.signals({dataset: {view: 'today', k: 'order'}, value: 'alive'});
+  assert.deepEqual(names(a), ['ready', 'days', 'date', 'score', 'a', 'z', 'quiet', 'stale'].map(x => 'org/' + x));
+}
 {
   const a = app();
   a.open();
@@ -218,7 +232,7 @@ const five = {[latest]: ['a/1', 'b/2', 'c/3', 'd/4', 'e/5'].map((name, i) => row
 }{
   // Want to try: trying or no longer wanting a repo removes it, and the next row down takes over.
   const wanted = Object.fromEntries(['a/1', 'b/2', 'c/3', 'd/4'].map(name => [name, {want: true}]));
-  const library = [{slug: 'lib-only', title: 'lib/only', desc: 'kept', tags: []}];
+  const library = [{slug: 'lib-only', repo: 'lib/only', title: 'lib/only', desc: 'kept', tags: []}];
   const a = app(five, {library, marks: {...wanted, 'e/5': {want: true, tried: true}, 'lib/only': {want: true}}});
   a.open('view=want');
   assert.deepEqual(names(a), ['a/1', 'b/2', 'c/3', 'd/4', 'lib/only']);

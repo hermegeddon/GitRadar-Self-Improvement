@@ -97,6 +97,7 @@
     "roots": [],
     "cache_path": "../data/local-installs.json",
     "external_manifest_path": "",
+    "max_depth": 3,
     "ttl_seconds": 900
   },
   "lanes": {

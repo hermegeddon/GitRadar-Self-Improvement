@@ -21,6 +21,9 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from pathlib import Path
+
+from test_display import seed_display
 from test_studio import StudioCase
 
 BROKEN = "This page could not be shown"
@@ -161,6 +164,76 @@ class PageTests(StudioCase):
         text = self.browser.text_of(f"http://127.0.0.1:{self.port}/#/{route}")
         self.assertTrue(text.strip(), f"#/{route}: the Studio drew nothing")
         return text
+
+    def test_signal_controls_on_discoveries_and_library(self):
+        seed_display(Path(self.data))
+        listing = Path(self.runs, "2026-12-10", "github-radar-repos-daily.txt")
+        listing.write_text("".join(f"[REPO] owner/repo{i} | score:90\n" for i in range(1, 5)))
+        for i in range(2, 5):
+            Path(self.library, f"owner-repo{i}.md").write_text(f"---\ntitle: owner/repo{i}\n---\n")
+        for route, selector in (("today?view=all&day=2026-12-10", ".list-body .t"), ("library", "tbody .t")):
+            tab = self.browser.open(f"http://127.0.0.1:{self.port}/#/{route}")
+            text = self.browser.drawn(tab)
+            self.assertNotIn(BROKEN, text)
+            for label in ("Vitality unknown (stale)", "Star farm penalty", "Relevance 70", "Readiness 80",
+                          "possible_overlap", "No cautions", "Cautions unknown", "Weekly new"):
+                self.assertIn(label, text)
+
+            def choose(label, value):
+                self.browser.evaluate(tab, f"""(() => {{
+                    const el = document.querySelector('select[aria-label="{label}"]');
+                    el.value = '{value}';
+                    el.dispatchEvent(new Event('change', {{bubbles:true}}));
+                }})()""")
+
+            def names():
+                return self.browser.evaluate(tab, f"""[...document.querySelectorAll('{selector}')]
+                    .map(e => e.textContent).filter(name => name.startsWith('owner/repo'))""")
+
+            for label, value, expected in [
+                ("Vitality", "active", [1]), ("Vitality", "unknown", [3, 4]),
+                ("Platform fit", "linux-or-wsl", [2]), ("Buy-in", "paid-api", [1]),
+                ("Cautions", "none", [1]), ("Cautions", "any", [2]), ("Cautions", "sparse-tree", [2]),
+                ("Weekly activity", "any", [1, 2, 3]), ("Weekly activity", "substantive_update", [2]),
+                ("Weekly activity", "minor_or_code_push", [3]), ("Weekly activity", "new", [1]),
+            ]:
+                with self.subTest(route=route, label=label, value=value):
+                    choose(label, value)
+                    self.assertEqual(sorted(names()), [f"owner/repo{i}" for i in expected])
+                    choose(label, "")
+            choose("Order", "alive")
+            self.assertEqual(names(), ["owner/repo2", "owner/repo1", "owner/repo3", "owner/repo4"])
+            self.browser.evaluate(tab, """document.querySelector('[data-k="hide"]').click()""")
+            self.assertEqual(names(), ["owner/repo2", "owner/repo3", "owner/repo4"])
+        self.browser.evaluate(tab, """document.querySelector('[data-act="refresh-installs"]').click()""")
+        self.assertEqual(self.wait_for(lambda: len(names()), 4), 4)
+        self.assertIn("0 installed", self.browser.drawn(tab))
+
+    def test_missing_and_corrupt_readings_still_draw(self):
+        for route in ("today", "library"):
+            text = self.page(route)
+            self.assertNotIn(BROKEN, text)
+            self.assertIn("Vitality unknown", text)
+        Path(self.data, "repo-signals.sqlite").write_bytes(b"broken")
+        Path(self.data, "local-installs.json").write_bytes(b"broken")
+        for route in ("today", "library"):
+            self.assertIn("Cautions unknown", self.page(route))
+
+    def test_full_library_search_joins_an_unloaded_page_by_url_only(self):
+        seed_display(Path(self.data))
+        self.module.LIBRARY_LOADED = 0
+        Path(self.library, "friendly.md").write_text(
+            "---\ntitle: Friendly\nupstream_url: https://github.com/owner/repo2\n---\nFriendly utility\n")
+        Path(self.library, "owner-repo3.md").write_text("---\ntitle: Friendly copy\n---\n")
+        tab = self.browser.open(f"http://127.0.0.1:{self.port}/#/search?q=friendly")
+        self.assertNotIn(BROKEN, self.browser.drawn(tab))
+        self.assertEqual(self.wait_for(lambda: self.browser.evaluate(tab, "SEARCH_UI.full"), "friendly"), "friendly")
+        self.assertTrue(self.browser.evaluate(tab, "PAGES.has('owner-repo3') && !repo('owner-repo3')"))
+        self.assertEqual(self.browser.evaluate(tab, "repo('owner/repo2').install_status"), "cloned")
+        self.browser.evaluate(tab, "location.hash = '#/library/page/friendly'")
+        text = self.browser.drawn(tab)
+        for label in ("cloned", "Weekly substantive_update", "sparse-tree"):
+            self.assertIn(label, text)
 
     def test_home_draws_with_a_library_refresh(self):
         text = self.page("home")

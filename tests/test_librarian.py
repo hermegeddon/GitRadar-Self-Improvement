@@ -11,6 +11,31 @@ def repo(n):
 
 
 class Librarian(unittest.TestCase):
+    def test_mark_precedence_in_both_timestamp_orders(self):
+        cases = [
+            ('irrelevant', 'tried', None), ('irrelevant', 'investigate', None),
+            ('useful', 'already-known', 'useful'), ('useful', 'tried', 'useful'),
+            ('already-known', 'investigate', None), ('already-known', 'tried', None),
+            ('tried', 'investigate', 'tried'),
+        ]
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'outcomes.json'
+            self.assertEqual(lib.read_marks(path), {})
+            for first, second, expected in cases:
+                for states in [(first, second), (second, first)]:
+                    with self.subTest(states=states):
+                        events = {f'org/r0|{state}': {'last_at': f'2026-01-0{i}T00:00:00Z'}
+                                  for i, state in enumerate(states, 1)}
+                        path.write_text(json.dumps({'events': events}))
+                        ranked = lib.rank([repo(0)], lib.read_marks(path), set(), ['agent'])
+                        self.assertEqual([row['mark'] for row in ranked], [expected] if expected else [])
+
+    def test_boosts_outrank_unmarked_and_support_legacy_strings(self):
+        for tried, want in [('tried', 'investigate'), ({'tried': True}, {'want': True})]:
+            marks = {'org/r1': want, 'org/r2': tried, 'org/r3': {'known': True, 'verdict': 'useful'}}
+            ranked = lib.rank([repo(i) for i in range(4)], marks, set(), ['agent'])
+            self.assertEqual([row['mark'] for row in ranked], ['useful', 'tried', 'investigate', None])
+
     def test_selection(self):
         marks = {'org/r0': 'irrelevant', 'org/r8': 'useful', 'org/r2': 'already-known'}
         rows = [repo(i) for i in range(10)] + [repo(8), dict(repo(1), full_name='../bad')]

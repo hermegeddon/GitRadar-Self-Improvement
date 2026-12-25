@@ -5,7 +5,7 @@ const AGENT = {open: false, pinned: null, scope: null};
 function routeScope() {
   const r = ROUTE;
   if (r.place === 'today') { const sel = TODAY_UI.sel; if (sel) return {kind: 'repo', id: sel}; }
-  if (r.place === 'library' && r.parts[0] === 'page') { const p = PAGES.get(r.parts[1]); if (p) return {kind: 'repo', id: repo(p.title.includes('/') ? p.title : p.slug).full_name}; }
+  if (r.place === 'library' && r.parts[0] === 'page') { const p = PAGES.get(r.parts[1]); if (p?.repo) return {kind: 'repo', id: p.repo}; }
   if (r.place === 'library' && r.parts[0] === 'repo') return {kind: 'repo', id: r.parts.slice(1).join('/')};
   if (r.place === 'ideas' && r.parts[0]) return {kind: 'idea', id: r.parts[0]};
   if (r.place === 'collections' && r.parts[0] && collection(r.parts[0])) return {kind: 'collection', id: r.parts[0]};

@@ -1,5 +1,5 @@
 /* Discoveries: list + reading pane; one click or one key per mark; a note per repo; bulk mark; filters; add to idea. */
-const TODAY_UI = {sel: null, checked: new Set(), filter: 'all', withTried: false, kind: '', lang: '', day: null, page: [], query: '', route: null};
+const TODAY_UI = {signals: {}, sel: null, checked: new Set(), filter: 'all', withTried: false, kind: '', lang: '', day: null, page: [], query: '', route: null};
 /* Undo and a failed save can only take back the latest edit of each repo's axis. */
 function changeMarks(names, axis, value, label) {
   const changes = names.map(name => ({name, key: repoKey(name), before: axisOf(S.marks, repoKey(name), axis)}))
@@ -118,7 +118,8 @@ function discoveries(view, day) {
 }
 function todayList(all = discoveries(TODAY_UI.view, TODAY_UI.day)) {
   const terms = TODAY_UI.query.toLowerCase().split(/\s+/).filter(Boolean);
-  return all.filter(f => {
+  const list = all.filter(f => {
+    if (!matchesSignals(f, TODAY_UI.signals)) return false;
     const m = markOf(f.full_name);
     if (TODAY_UI.filter === 'unmarked' && m) return false;
     if (TODAY_UI.filter === 'marked' && !m) return false;
@@ -128,6 +129,7 @@ function todayList(all = discoveries(TODAY_UI.view, TODAY_UI.day)) {
     const text = (repoText(f) + ' ' + (f.language || '') + ' ' + (f.why || '')).toLowerCase();
     return terms.every(term => text.includes(term));
   });
+  return TODAY_UI.signals.order === 'alive' ? list.sort(mostAlive) : list;
 }
 /* The selected row stays selected unless the change took it out of the list. Then the next row below it
    that is still listed takes over, or the first row when none is left below. */
@@ -158,7 +160,7 @@ VIEWS.today = {
     const day = byDay && scanDays.includes(r.q.get('day')) ? r.q.get('day') : view === 'new' ? latestScan : null;
     const route = r.q.toString();
     if (route !== TODAY_UI.route) {
-      Object.assign(TODAY_UI, {day, view, route, query: r.q.get('q') || '', sel: qsel, filter: 'all', withTried: false, lang: '', kind: ''});
+      Object.assign(TODAY_UI, {day, view, route, signals: {}, query: r.q.get('q') || '', sel: qsel, filter: 'all', withTried: false, lang: '', kind: ''});
       TODAY_UI.checked.clear();
     }
     const all = discoveries(view, day); const list = todayList(all);
@@ -190,6 +192,7 @@ VIEWS.today = {
             </div><div class="actions" style="margin-top:8px"><select class="input" data-change="today-kind" aria-label="Filter by kind" style="flex:1"><option value="">Any kind</option>${kinds.map(k => `<option value="${attr(k)}" ${TODAY_UI.kind === k ? 'selected' : ''}>${esc(classWord(k))}</option>`).join('')}</select>
             <select class="input" data-change="today-lang" aria-label="Filter by language" style="flex:1"><option value="">Any language</option>${langs.map(k => `<option ${TODAY_UI.lang === k ? 'selected' : ''}>${esc(k)}</option>`).join('')}</select>
           </div>
+          ${signalControls('today', all, TODAY_UI.signals)}
         </div>
         <div class="list-more">
           <button class="btn sm" data-act="today-prev" ${start ? '' : 'disabled'}>Previous</button>
@@ -206,7 +209,7 @@ VIEWS.today = {
           ${shown.length ? shown.map(f => `<div class="row tall" role="option" aria-selected="${f.full_name === TODAY_UI.sel}" data-act="today-sel" data-name="${attr(f.full_name)}" id="find-${f.pos}">
             <label class="check" title="Tick"><input type="checkbox" data-change="today-check" data-name="${attr(f.full_name)}" ${TODAY_UI.checked.has(f.full_name) ? 'checked' : ''} aria-label="Select ${attr(f.full_name)}"></label>
             <span class="rk">${f.pos}</span>
-            <div class="main"><div class="t" data-peek="${attr(f.full_name)}">${esc(f.full_name)}</div><div class="d" data-clamp>${esc(f.description || '')}</div></div>
+            <div class="main"><div class="t" data-peek="${attr(f.full_name)}">${esc(f.full_name)}</div><div class="d" data-clamp>${esc(f.description || '')}</div>${signalBadges(f)}</div>
             <div style="display:flex;flex-direction:column;align-items:flex-end;gap:2px"><span class="meta">${stackPoints(f)}</span><span class="meta">${f.stars != null ? n(f.stars) + ' stars' : ''}</span>${markBadges(f.full_name)}</div></div>`).join('')
             : `<p class="muted" style="padding:12px">${!all.length ? emptyView[view] || 'No discoveries in this view.' : 'No discoveries match these filters.'}
               ${all.length || (!byDay && (TODAY_UI.lang || TODAY_UI.kind)) ? '<button class="btn sm" data-act="today-reset">Clear filters</button>' : ''}</p>`}
@@ -228,7 +231,7 @@ function findPane(row, total) {
   return `<div class="pane-head"><div class="muted small">Find ${row.pos} of ${total} · First seen ${fdate(row.first)}${stackPoints(row) ? ' · ' + stackPoints(row) : ''}</div>
     ${Number.isFinite(row.original_score) ? `<div class="small ink2">Rescored with the current stack at scan time · saved score ${row.original_score.toFixed(2)}</div>` : ''}
     <h1 style="margin:2px 0 6px">${esc(f.full_name)}</h1>
-    <p class="prose" style="margin:0">${esc(f.description || 'No description.')}</p></div>
+    <p class="prose" style="margin:0">${esc(f.description || 'No description.')}</p>${signalBadges(f)}</div>
   <div style="max-width:780px">
     ${markBar(name, true)}
     <p class="muted small" style="margin:0 0 16px">Keys 1 to 5 mark the selected find. ${esc(markWords(name))}.</p>
@@ -262,7 +265,7 @@ function changePage(direction) {
 ACT['today-next'] = () => changePage(1);
 ACT['today-prev'] = () => changePage(-1);
 INP['today-search'] = el => { TODAY_UI.query = el.value; render(); };
-ACT['today-reset'] = () => { Object.assign(TODAY_UI, {sel: null, filter: 'all', kind: '', lang: '', query: ''}); render(); };
+ACT['today-reset'] = () => { Object.assign(TODAY_UI, {signals: {}, sel: null, filter: 'all', kind: '', lang: '', query: ''}); render(); };
 CHG['today-kind'] = el => { TODAY_UI.kind = el.value; render(); };
 CHG['today-tried'] = el => { TODAY_UI.withTried = el.checked; render(); };
 CHG['today-lang'] = el => { TODAY_UI.lang = el.value; render(); };

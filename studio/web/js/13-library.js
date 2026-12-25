@@ -1,13 +1,13 @@
 /* Library: browse, filter, sort; repo page with status and tags; merge duplicates; add to collection. */
-const LIB_UI = {q: '', kind: '', status: '', lang: '', tag: '', sort: 'updated', checked: new Set(), shown: 60};
+const LIB_UI = {signals: {}, q: '', kind: '', status: '', lang: '', tag: '', sort: 'updated', checked: new Set(), shown: 60};
 function libList(dupsOnly) {
   let list = livePages();
   if (dupsOnly) { const s = new Set(dupPairs().flat()); list = list.filter(p => s.has(p.slug)); }
   const q = LIB_UI.q.toLowerCase();
-  list = list.filter(p => (!q || (p.title + ' ' + p.desc + ' ' + p.why + ' ' + pageTags(p).join(' ')).toLowerCase().includes(q))
+  list = list.filter(p => matchesSignals(p, LIB_UI.signals) && (!q || (p.title + ' ' + p.desc + ' ' + p.why + ' ' + pageTags(p).join(' ')).toLowerCase().includes(q))
     && (!LIB_UI.kind || p.classification === LIB_UI.kind) && (!LIB_UI.status || pageStatus(p) === LIB_UI.status)
     && (!LIB_UI.lang || (p.language || 'unknown') === LIB_UI.lang) && (!LIB_UI.tag || pageTags(p).includes(LIB_UI.tag)));
-  const by = {updated: (a, b) => (b.updated || '').localeCompare(a.updated || ''), stars: (a, b) => (b.stars || -1) - (a.stars || -1), name: (a, b) => a.title.localeCompare(b.title)}[LIB_UI.sort];
+  const by = {alive: mostAlive, updated: (a, b) => (b.updated || '').localeCompare(a.updated || ''), stars: (a, b) => (b.stars || -1) - (a.stars || -1), name: (a, b) => a.title.localeCompare(b.title)}[LIB_UI.sort];
   return list.sort(by);
 }
 VIEWS.library = {
@@ -39,11 +39,12 @@ function libBrowse(dups) {
       <select class="input" data-change="lib-f" data-k="status" aria-label="Status"><option value="">Any status</option>${LIB_STATUSES.map(k => `<option value="${k}" ${LIB_UI.status === k ? 'selected' : ''}>${LIB_STATUS_WORD[k]}</option>`).join('')}</select>
       <select class="input" data-change="lib-f" data-k="lang" aria-label="Language"><option value="">Any language</option>${langs.map(k => `<option ${LIB_UI.lang === k ? 'selected' : ''}>${esc(k)}</option>`).join('')}</select>
       <select class="input" data-change="lib-f" data-k="tag" aria-label="Tag"><option value="">Any tag</option>${tags.map(k => `<option ${LIB_UI.tag === k ? 'selected' : ''}>${esc(k)}</option>`).join('')}</select>
-      <span class="grow"></span><label class="actions muted">Sort <select class="input" data-change="lib-f" data-k="sort" aria-label="Sort by"><option value="updated" ${LIB_UI.sort === 'updated' ? 'selected' : ''}>Recently updated</option><option value="stars" ${LIB_UI.sort === 'stars' ? 'selected' : ''}>Most stars</option><option value="name" ${LIB_UI.sort === 'name' ? 'selected' : ''}>Name</option></select></label></div>
+      <span class="grow"></span><label class="actions muted">Order <select class="input" data-change="lib-f" data-k="sort" aria-label="Order"><option value="alive" ${LIB_UI.sort === 'alive' ? 'selected' : ''}>Most alive</option><option value="updated" ${LIB_UI.sort === 'updated' ? 'selected' : ''}>Recently updated</option><option value="stars" ${LIB_UI.sort === 'stars' ? 'selected' : ''}>Most stars</option><option value="name" ${LIB_UI.sort === 'name' ? 'selected' : ''}>Name</option></select></label></div>
+    ${signalControls('library', live, LIB_UI.signals)}
     <p class="muted small" style="margin:0 0 8px">${plural(list.length, 'repo')} match${list.length === 1 ? 'es' : ''}${list.length > shown.length ? `. Showing ${shown.length} of ${n(list.length)}` : ''}.</p>
     ${list.length ? `<table class="table"><thead><tr><th style="width:36px"><span class="sr-only">Select</span></th><th>Repo</th><th>Kind ${tip('kind')}</th><th>Status ${tip('library status')}</th><th class="num">Stars</th><th class="num">Updated</th></tr></thead><tbody>
       ${shown.map(p => `<tr class="clickable" data-href="#/library/page/${encodeURIComponent(p.slug)}"><td><label class="check"><input type="checkbox" data-change="lib-check" data-slug="${attr(p.slug)}" ${LIB_UI.checked.has(p.slug) ? 'checked' : ''} aria-label="Select ${attr(p.title)}"></label></td>
-        <td><a class="t" href="#/library/page/${encodeURIComponent(p.slug)}" data-peek="${attr(p.title)}" style="color:var(--ink)">${esc(p.title)}</a><div class="d" data-clamp>${esc(p.desc)}</div></td><td class="ink2">${esc(classWord(p.classification))}</td><td class="ink2">${esc(LIB_STATUS_WORD[pageStatus(p)] || pageStatus(p))}</td><td class="num">${n(p.stars)}</td><td class="num ink2">${fdate(p.updated)}</td></tr>`).join('')}</tbody></table>
+        <td><a class="t" href="#/library/page/${encodeURIComponent(p.slug)}" data-peek="${attr(p.title)}" style="color:var(--ink)">${esc(p.title)}</a><div class="d" data-clamp>${esc(p.desc)}</div>${signalBadges(p)}</td><td class="ink2">${esc(classWord(p.classification))}</td><td class="ink2">${esc(LIB_STATUS_WORD[pageStatus(p)] || pageStatus(p))}</td><td class="num">${n(p.stars)}</td><td class="num ink2">${fdate(p.updated)}</td></tr>`).join('')}</tbody></table>
       ${list.length > shown.length ? `<p><button class="btn" data-act="lib-more">Show ${Math.min(60, list.length - shown.length)} more</button></p>` : ''}`
       : `<div class="state-box"><p>${EMPTY} No repos match these filters.</p><button class="btn" data-act="lib-reset">Clear filters</button></div>`}
     ${checked.length ? `<div class="bulkbar" style="position:sticky;bottom:0;border-radius:var(--r2);border:1px solid var(--line-2);margin-top:12px" role="toolbar" aria-label="Selected pages"><span class="n">${checked.length} selected</span>
@@ -61,7 +62,7 @@ INP['lib-q'] = el => { LIB_UI.q = el.value; LIB_UI.shown = 60; render(); };
 CHG['lib-f'] = el => { LIB_UI[el.dataset.k] = el.value; LIB_UI.shown = 60; render(); };
 CHG['lib-check'] = el => { if (el.checked) LIB_UI.checked.add(el.dataset.slug); else LIB_UI.checked.delete(el.dataset.slug); render(); };
 ACT['lib-more'] = () => { LIB_UI.shown += 60; render(); };
-ACT['lib-reset'] = () => { Object.assign(LIB_UI, {q: '', kind: '', status: '', lang: '', tag: ''}); render(); };
+ACT['lib-reset'] = () => { Object.assign(LIB_UI, {signals: {}, q: '', kind: '', status: '', lang: '', tag: ''}); render(); };
 ACT['lib-dups'] = () => go(ROUTE.q.get('dups') ? '#/library' : '#/library?dups=1');
 ACT['lib-clear'] = () => { LIB_UI.checked.clear(); render(); };
 ACT['lib-compare'] = () => openCompare([...LIB_UI.checked].map(s => PAGES.get(s).title));
@@ -97,7 +98,7 @@ function libPage(p) {
   if (!p) return `<div class="page"><div class="note">${icon('info')}<div class="grow">This library page could not be found.</div><a class="btn sm" href="#/library">Back to the library</a></div></div>`;
   const merged = pageMerged(p);
   if (merged) return `<div class="page"><div class="note">${icon('merge')}<div class="grow">This page was merged into <a href="#/library/page/${encodeURIComponent(merged)}">${esc(PAGES.get(merged).file)}</a>.</div></div></div>`;
-  const r = repo(p.title.includes('/') ? p.title : p.slug) || {full_name: p.title};
+  const r = repo(p.repo) || {full_name: p.title, ...p};
   const twin = dupPairs().find(pair => pair.includes(p.slug));
   return repoDetail(r, p, twin ? PAGES.get(twin.find(s => s !== p.slug)) : null);
 }
@@ -113,12 +114,13 @@ function repoDetail(r, p, twin) {
   const merged = p ? ((S.lib[p.slug] || {}).mergedFrom || []).concat(p.merged_from || []) : [];
   return `<div class="page"><div class="page-head"><div class="titles"><h1>${esc(name)}</h1><p class="sub">${esc(r.description || (p && p.desc) || 'No description.')}</p></div>
       <div class="actions"><button class="btn" data-act="ask-repo" data-name="${attr(name)}">${icon('agent')}Ask agent</button><a class="btn ghost" href="${attr(r.url || 'https://github.com/' + name)}" target="_blank" rel="noopener">${icon('external')}Open on GitHub</a></div></div>
+    ${signalBadges(p || r)}
     ${twin ? `<div class="note warn" style="margin-bottom:16px">${icon('warn')}<div class="grow"><strong>Possible duplicate.</strong> <a href="#/library/page/${encodeURIComponent(twin.slug)}">${esc(twin.file)}</a> points at the same GitHub address.</div><button class="btn sm" data-act="lib-merge" data-a="${attr(p.slug)}" data-b="${attr(twin.slug)}">${icon('merge')}Merge pages</button></div>` : ''}
     ${!p ? `<div class="note" style="margin-bottom:16px">${icon('info')}<div class="grow">This repo is not in your library yet. Each morning's finds get a library page from the librarian; this one came from ${r.findDays.length ? 'the daily finds of ' + r.findDays.map(fday).join(', ') : 'an idea check'}.</div></div>` : ''}
     <div style="display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:32px">
       <div>
         <section class="section"><h2 style="margin-bottom:6px">Why it matters</h2><p class="prose" style="margin:0">${esc((p && p.why) || pickedBecause(r))}</p></section>
-        <section class="section">${markBar(name)}${noteEditor(name)}</section>
+        ${!p || p.repo ? `<section class="section">${markBar(name)}${noteEditor(name)}</section>` : ''}
         <section class="section"><h2 style="margin-bottom:8px">Use it</h2><div class="actions">
           <button class="btn" data-act="add-idea" data-name="${attr(name)}">${icon('ideas')}Add to idea</button><button class="btn" data-act="collect-repo" data-name="${attr(name)}">${icon('folderplus')}Add to collection</button>
           <button class="btn" data-act="compare-with" data-name="${attr(name)}">${icon('compare')}Compare with...</button></div>
