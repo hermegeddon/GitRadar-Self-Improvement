@@ -45,11 +45,13 @@ LIBRARY_LOADED = 600
 STATE_MAX_BYTES = 4_000_000
 BODY_MAX_BYTES = 4_000_000
 
-# The page's four marks and the recorder's states they are written as.
-MARK_TO_STATE = {"useful": "useful", "tried": "tried", "notforme": "irrelevant", "known": "already-known"}
-STATE_TO_MARK = {state: mark for mark, state in MARK_TO_STATE.items()}
+# A repo has at most one verdict, and three toggles that say nothing about it. These are the names the
+# page sends, and the recorder's states they are written as.
+VERDICT_TO_STATE = {"useful": "useful", "notforme": "irrelevant"}
+TOGGLE_TO_STATE = {"want": "investigate", "tried": "tried", "known": "already-known"}
 
 REPO_NAME = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+DOT_NAMES = (".", "..")
 DAY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
@@ -667,27 +669,24 @@ class Studio:
 
     # -- reading
     def marks(self):
-        """The current mark per repo: the newest recorded state wins."""
-        current = {}
-        for event in self.radar.read_outcomes():
-            mark = STATE_TO_MARK.get(event.get("state"))
-            if not mark:
-                continue
-            name = event.get("finding")
-            if name and (name not in current or event.get("last_at", "") >= current[name]["at"]):
-                current[name] = {"m": mark, "at": event.get("last_at", ""), "name": name}
-        return current
+        """{repo: {name, verdict, want, tried, known, note, at}} for every repo with a mark or a note."""
+        return self.radar.resolve_all_marks(self.radar.load_outcomes())
 
     def mark_summary(self):
-        summary = self.radar.outcome_summary()
+        recorded = self.radar.outcome_summary()
+        event_count = sum(v for v in recorded.values() if isinstance(v, int))
+        records = self.marks().values()
         try:
             status = self.learner.learning_summary(self.radar)
             learning = {key: status[key] for key in (
-                "usable", "useful", "not_useful", "min_marks", "min_each_class", "ready", "reasons")}
+                "real", "usable", "useful", "not_useful", "min_marks", "min_each_class", "ready", "reasons")}
         except (OSError, ValueError, TypeError, KeyError):
             # An unreadable list must not turn a successfully saved mark into a failed POST.
             learning = None
-        return {"learning": learning, "count": sum(v for k, v in summary.items() if isinstance(v, int)),
+        return {"learning": learning, "event_count": event_count, "repo_count": len(records),
+                "verdict_counts": {verdict: sum(record["verdict"] == verdict for record in records)
+                                   for verdict in self.radar.VERDICT_STATES},
+                "count": event_count,  # the older name of event_count
                 "note": "Counted from GitRadar's marks file just now."}
 
     def data(self):
@@ -971,19 +970,73 @@ class Studio:
         return {"undone": plan_id, "said": said.strip()}
 
     # -- marks
+    def change_mark(self, body):
+        """One change to one repo: its verdict, one toggle, its note, or an older page's {mark, undo}."""
+        name = body.get("name")
+        kinds = [kind for kind in ("verdict", "toggle", "note") if kind in body]
+        if "mark" in body or "undo" in body:
+            kinds.append("mark")
+        if len(kinds) != 1:
+            raise StudioError(400, "send exactly one of verdict, toggle, note or mark")
+        kind = kinds[0]
+        if kind == "mark":
+            return self.mark(name, body.get("mark"), body.get("undo"))
+
+        self._check_repo_name(name)
+        if kind == "verdict":
+            verdict = body["verdict"]
+            if verdict is not None and not _is_one_of(verdict, VERDICT_TO_STATE):
+                raise StudioError(400, f"unknown verdict {verdict!r}")
+            return self._write_marks(self.radar.set_verdict, name, VERDICT_TO_STATE.get(verdict))
+        if kind == "toggle":
+            toggle, value = body["toggle"], body.get("value")
+            if not _is_one_of(toggle, TOGGLE_TO_STATE):
+                raise StudioError(400, f"unknown toggle {toggle!r}")
+            if not isinstance(value, bool):
+                raise StudioError(400, "a toggle needs a value of true or false")
+            return self._write_marks(self.radar.set_outcome_state, name, TOGGLE_TO_STATE[toggle], value)
+        if not isinstance(body["note"], str):
+            raise StudioError(400, "a note must be text")
+        return self._write_marks(self.radar.set_outcome_note, name, body["note"])
+
     def mark(self, name, mark, undo_of=None):
-        if not isinstance(name, str) or not REPO_NAME.match(name):
+        """The older one-mark-per-repo request.
+
+        A mark changes its own axis only: "tried" with undo "useful" sets tried and leaves the verdict.
+        With no mark, only the state named by undo is cleared.
+        """
+        self._check_repo_name(name)
+        states = {**VERDICT_TO_STATE, **TOGGLE_TO_STATE}
+        for value in (mark, undo_of):
+            if value is not None and not _is_one_of(value, states):
+                raise StudioError(400, f"unknown mark {value!r}")
+        if mark in VERDICT_TO_STATE:
+            answer = self._write_marks(self.radar.set_verdict, name, VERDICT_TO_STATE[mark])
+        elif mark is not None:
+            answer = self._write_marks(self.radar.set_outcome_state, name, TOGGLE_TO_STATE[mark], True)
+        elif undo_of is not None:
+            answer = self._write_marks(self.radar.set_outcome_state, name, states[undo_of], False)
+        else:
+            raise StudioError(400, "name the mark to set, or the one to undo")
+        return {**answer, "mark": mark}
+
+    def _check_repo_name(self, name):
+        if (not isinstance(name, str) or not REPO_NAME.fullmatch(name)
+                or any(part in DOT_NAMES for part in name.split("/"))):
             raise StudioError(400, "a mark needs a repo name like owner/name")
-        if undo_of is not None:
-            if undo_of not in MARK_TO_STATE:
-                raise StudioError(400, f"unknown mark {undo_of!r}")
-            self.radar.withdraw_outcome(name, MARK_TO_STATE[undo_of])
-        if mark is not None:
-            if mark not in MARK_TO_STATE:
-                raise StudioError(400, f"unknown mark {mark!r}")
-            self.radar.record_outcome(name, MARK_TO_STATE[mark], source="studio")
-        current = self.marks().get(self.radar.finding_identity(name))
-        return {"name": name, "mark": current["m"] if current else None, "marks": self.mark_summary()}
+
+    def _write_marks(self, write, name, *change):
+        try:
+            record = write(name, *change)
+        except self.radar.OutcomesUnreadable:
+            raise StudioError(500, "GitRadar's marks file can't be read, so nothing was changed") from None
+        summary = self.mark_summary()
+        return {"name": name, "record": record, "summary": summary, "marks": summary}
+
+
+def _is_one_of(value, names):
+    """Whether a value from a request is one of the names (a list or object there is not hashable)."""
+    return isinstance(value, str) and value in names
 
 
 # ── Settings the page may change ──────────────────────────────────────────
@@ -1087,6 +1140,15 @@ def is_loopback_url(url):
             and not parts.username and not parts.password)
 
 
+def without_notes(value):
+    """What may leave for the agent: the same data without any repo's private note."""
+    if isinstance(value, dict):
+        return {key: without_notes(item) for key, item in value.items() if key != "note"}
+    if isinstance(value, list):
+        return [without_notes(item) for item in value]
+    return value
+
+
 class Agent:
     """The owner's own Hermes agent, through its local OpenAI-style API. Never a remote address."""
 
@@ -1110,7 +1172,7 @@ class Agent:
             raise StudioError(503, state["why"])
         if not isinstance(question, str) or not question.strip() or len(question) > 4000:
             raise StudioError(400, "ask a question (4,000 characters at most)")
-        context_text = json.dumps(context, ensure_ascii=False)[:60_000] if context is not None else "{}"
+        context_text = json.dumps(without_notes(context), ensure_ascii=False)[:60_000] if context is not None else "{}"
         body = {"model": self.model, "messages": [
             {"role": "system", "content": AGENT_SYSTEM},
             {"role": "user", "content": f"Asking about: {scope}\n\nContext (JSON):\n{context_text}\n\nQuestion: {question.strip()}"}]}
@@ -1319,7 +1381,8 @@ def build_page(data, state, token):
     icons = read_text(os.path.join(ASSET_DIR, "icons", "icons.json"))
 
     def inline(value):
-        return json.dumps(value, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
+        # Text from repos and private notes sits inside a <script> here, so no tag may survive in it.
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
 
     boot = (f"window.GR_DATA={inline(data)};window.GR_ICONS={icons};"
             f"window.GR_STATE={inline(state)};window.GR_API={inline({'token': token})};")
@@ -1461,7 +1524,7 @@ class Handler(BaseHTTPRequestHandler):
                 if method == "POST" and path == "/api/mark":
                     if not isinstance(body, dict):
                         raise StudioError(400, "send an object")
-                    return self._json(200, self.studio.mark(body.get("name"), body.get("mark"), body.get("undo")))
+                    return self._json(200, self.studio.change_mark(body))
             return self._json(404, {"error": "not found"})
         except StudioError as error:
             return self._json(error.status, {"error": str(error)})

@@ -1,0 +1,477 @@
+"""One verdict per repo, independent toggles beside it, and one private note.
+
+The marks file keeps its old layout, so these prove two things about it: that each change touches its
+own axis and nothing else, and that the learner, which reads the same file, sees no difference at all
+when a toggle or a note changes.
+"""
+
+import copy
+import json
+import os
+import threading
+import unittest
+from datetime import datetime, timedelta, timezone
+from unittest import mock
+
+from test_idea_marks import MarkCase
+import test_studio
+from test_studio import StudioCase
+
+REPO = "owner/repo1"
+T0 = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+TOGGLES = ("investigate", "tried", "already-known")
+
+
+def at(minutes):
+    return (T0 + timedelta(minutes=minutes)).isoformat().replace("+00:00", "Z")
+
+
+def event(repo, state, when, *, count=1, source="studio", note=""):
+    return {"finding": repo, "state": state, "count": count, "first_at": when, "last_at": when,
+            "source": source, "note": note}
+
+
+class StoreCase(StudioCase):
+    def path(self):
+        return self.radar.OUTCOMES_FILE
+
+    def put(self, *events, notes=None):
+        data = {"schema": 1, "events": {f"{e['finding']}|{e['state']}": e for e in events}}
+        if notes is not None:
+            data["notes"] = notes
+        with open(self.path(), "w", encoding="utf-8") as handle:
+            json.dump(data, handle)
+
+    def stored(self):
+        with open(self.path(), encoding="utf-8") as handle:
+            return json.load(handle)
+
+    def states(self, repo=REPO):
+        return {key.split("|")[1] for key in self.stored()["events"] if key.startswith(repo + "|")}
+
+    def resolved(self, repo=REPO):
+        return self.radar.resolve_repo_marks(self.radar.load_outcomes(), repo)
+
+
+class VerdictTests(StoreCase):
+    def test_a_verdict_displaces_every_record_of_the_other(self):
+        for chosen, displaced in (("useful", "irrelevant"), ("irrelevant", "useful")):
+            with self.subTest(chosen=chosen):
+                self.put(event(REPO, displaced, at(0), count=3), event(REPO, "tried", at(1)))
+                record = self.radar.set_verdict(REPO, chosen, now=at(5))
+                self.assertEqual(self.states(), {chosen, "tried"})
+                self.assertEqual((record["verdict"], record["tried"]), (chosen, True))
+
+    def test_clearing_the_verdict_clears_every_count_and_leaves_the_toggles(self):
+        self.put(event(REPO, "useful", at(0), count=4), event(REPO, "investigate", at(1)))
+        self.assertIsNone(self.radar.set_verdict(REPO, None)["verdict"])
+        self.assertEqual(self.states(), {"investigate"})
+
+    def test_a_flip_is_published_once(self):
+        # A reader takes no lock, so two writes would let it see a repo with no verdict in between.
+        self.put(event(REPO, "useful", at(0), count=2))
+        with mock.patch.object(self.radar, "atomic_write_json", wraps=self.radar.atomic_write_json) as write:
+            self.radar.set_verdict(REPO, "irrelevant")
+        self.assertEqual(write.call_count, 1)
+
+    def test_the_same_verdict_again_changes_nothing(self):
+        self.radar.set_verdict(REPO, "useful", now=at(0))
+        before = self.stored()
+        self.radar.set_verdict("Owner/Repo1", "useful", now=at(9))
+        self.assertEqual(self.stored(), before)
+
+    def test_choosing_the_verdict_that_had_lost_dates_it_now(self):
+        self.put(event(REPO, "useful", at(0)), event(REPO, "irrelevant", at(1)))
+        self.assertEqual(self.radar.set_verdict(REPO, "useful", now=at(9))["verdict"], "useful")
+        self.assertEqual(self.states(), {"useful"})
+        kept = self.stored()["events"][f"{REPO}|useful"]
+        self.assertEqual((kept["first_at"], kept["last_at"]), (at(0), at(9)))
+
+    def test_an_unknown_verdict_or_state_is_refused(self):
+        for call in (lambda: self.radar.set_verdict(REPO, "tried"),
+                     lambda: self.radar.set_outcome_state(REPO, "wonderful", True),
+                     lambda: self.radar.set_verdict(" ", "useful")):
+            with self.assertRaises(ValueError):
+                call()
+        self.assertFalse(os.path.exists(self.path()))
+
+
+class ToggleTests(StoreCase):
+    def test_every_combination_of_toggles_stands_beside_the_verdict(self):
+        self.radar.set_verdict(REPO, "useful", now=at(0))
+        verdict = self.stored()["events"][f"{REPO}|useful"]
+        for bits in range(8):
+            wanted = {state for index, state in enumerate(TOGGLES) if bits >> index & 1}
+            for state in TOGGLES:
+                record = self.radar.set_outcome_state(REPO, state, state in wanted)
+            with self.subTest(wanted=wanted):
+                self.assertEqual(self.states(), {"useful"} | wanted)
+                self.assertEqual({"investigate": record["want"], "tried": record["tried"],
+                                  "already-known": record["known"]}, {s: s in wanted for s in TOGGLES})
+                self.assertEqual(self.stored()["events"][f"{REPO}|useful"], verdict)
+
+    def test_setting_twice_neither_counts_nor_moves_the_time(self):
+        self.radar.set_outcome_state(REPO, "tried", True, now=at(0))
+        before = self.stored()
+        self.radar.set_outcome_state(REPO, "tried", True, now=at(9))
+        self.assertEqual(self.stored(), before)
+
+    def test_turning_off_removes_every_count(self):
+        self.put(event(REPO, "tried", at(0), count=5))
+        self.radar.set_outcome_state(REPO, "tried", False)
+        self.radar.set_outcome_state(REPO, "tried", False)
+        self.assertEqual(self.stored()["events"], {})
+
+
+class NoteTests(StoreCase):
+    def test_a_note_survives_flips_and_clears_and_touches_no_event(self):
+        self.put(event(REPO, "useful", at(0), count=2), event(REPO, "tried", at(1)))
+        events = self.stored()["events"]
+        self.radar.set_outcome_note(REPO, "try the proxy", now=at(5))
+        self.assertEqual(self.stored()["events"], events)
+        for verdict in ("irrelevant", "useful", None):
+            self.assertEqual(self.radar.set_verdict(REPO, verdict)["note"], "try the proxy")
+        self.radar.set_outcome_state(REPO, "tried", False)
+        self.assertEqual(self.stored()["notes"], {REPO: {"text": "try the proxy", "updated_at": at(5)}})
+
+    def test_a_repo_can_have_a_note_and_no_mark(self):
+        record = self.radar.set_outcome_note("Owner/Quiet", "only a note", now=at(3))
+        self.assertEqual(record, {"name": "owner/quiet", "verdict": None, "want": False, "tried": False,
+                                  "known": False, "note": "only a note", "at": at(3)})
+        self.assertEqual(self.studio.marks(), {"owner/quiet": record})
+        self.radar.set_outcome_note("owner/quiet", "")
+        self.assertEqual(self.studio.marks(), {})
+
+    def test_a_cleared_note_does_not_come_back_from_an_older_event(self):
+        self.put(event(REPO, "useful", at(0), note="older"), event(REPO, "tried", at(1), note="newest"),
+                 event(REPO, "investigate", at(2)))
+        self.assertEqual(self.resolved()["note"], "newest")
+        self.assertEqual(self.radar.set_outcome_note(REPO, "")["note"], "")
+        self.assertEqual(self.stored()["notes"][REPO]["text"], "")
+        self.assertEqual(self.stored()["events"][f"{REPO}|tried"]["note"], "newest")
+        self.assertEqual(self.radar.set_verdict(REPO, "irrelevant")["note"], "")
+
+    def test_a_note_is_tidied_and_capped(self):
+        self.assertEqual(self.radar.set_outcome_note(REPO, "  one\r\ntwo\x00\x1b[31m\ud800 ")["note"], "one\ntwo[31m")
+        long = self.radar.set_outcome_note(REPO, "x" * 5000)["note"]
+        self.assertEqual(len(long), self.radar.OUTCOME_NOTE_MAX_CHARS)
+        with self.assertRaises(ValueError):
+            self.radar.set_outcome_note(REPO, None)
+
+
+class StrictWriteTests(StoreCase):
+    def writes(self):
+        radar = self.radar
+        return {"verdict": lambda: radar.set_verdict(REPO, "useful"),
+                "toggle": lambda: radar.set_outcome_state(REPO, "tried", True),
+                "clear": lambda: radar.set_outcome_state(REPO, "tried", False),
+                "note": lambda: radar.set_outcome_note(REPO, "x"),
+                "typed mark": lambda: radar.record_mark(REPO, "useful"),
+                "record": lambda: radar.record_outcome(REPO, "useful"),
+                "withdraw": lambda: radar.withdraw_outcome(REPO, "useful")}
+
+    def test_a_damaged_file_is_refused_and_left_as_it_was(self):
+        damaged = (b"", b"{not json", b"\xff\xfe", b"[]", b"{}", b'{"events": []}', b'{"events": {"a/b|useful": 1}}',
+                   b'{"events": {}, "notes": []}', b'{"events": {}, "notes": {"a/b": "text"}}')
+        for content in damaged:
+            for name, write in self.writes().items():
+                with self.subTest(content=content, write=name):
+                    with open(self.path(), "wb") as handle:
+                        handle.write(content)
+                    with self.assertRaises(self.radar.OutcomesUnreadable):
+                        write()
+                    with open(self.path(), "rb") as handle:
+                        self.assertEqual(handle.read(), content)
+
+    def test_a_file_that_cannot_be_opened_is_refused(self):
+        os.mkdir(self.path())
+        with self.assertRaises(self.radar.OutcomesUnreadable):
+            self.radar.set_verdict(REPO, "useful")
+
+    def test_the_studio_says_so_and_changes_nothing(self):
+        with open(self.path(), "w", encoding="utf-8") as handle:
+            handle.write("{not json")
+        with self.assertRaises(self.module.StudioError) as caught:
+            self.studio.change_mark({"name": REPO, "verdict": "useful"})
+        self.assertEqual(caught.exception.status, 500)
+        self.assertIn("nothing was changed", str(caught.exception))
+
+    def test_changes_made_at_the_same_time_are_all_kept(self):
+        changes = [threading.Thread(target=self.radar.set_outcome_state, args=(f"a/r{n}", state, True))
+                   for n in range(6) for state in TOGGLES]
+        for thread in changes:
+            thread.start()
+        for thread in changes:
+            thread.join()
+        self.assertEqual(len(self.stored()["events"]), len(changes))
+
+
+class LearnerParityTests(StoreCase):
+    def learner_label(self):
+        labels = {mark["repo"]: mark["label"] for mark in self.studio.learner.real_marks(self.radar)}
+        return {1: "useful", 0: "irrelevant", None: None}[labels.get(REPO)]
+
+    def test_a_repo_with_both_verdicts_reads_as_the_learner_reads_it(self):
+        useful, irrelevant = event(REPO, "useful", at(0)), event(REPO, "irrelevant", at(0))
+        offset = T0.astimezone(timezone(timedelta(hours=5))).isoformat()
+        pairs = {
+            "newer useful": (irrelevant, dict(useful, last_at=at(1))),
+            "newer not useful": (useful, dict(irrelevant, last_at=at(1))),
+            "tie, useful written last": (irrelevant, useful),
+            "tie, not useful written last": (useful, irrelevant),
+            "one instant in two zones": (dict(useful, last_at=offset), irrelevant),
+            "one instant in two zones, swapped": (dict(irrelevant, last_at=offset), useful),
+            "later text, earlier instant": (dict(useful, last_at=offset), dict(irrelevant, last_at=at(-60))),
+            "only a first time": (dict(useful, last_at="", first_at=at(3)), dict(irrelevant, last_at=at(1))),
+            "newer one the learner does not read": (useful, dict(irrelevant, last_at=at(9), source="local")),
+        }
+        for name, pair in pairs.items():
+            for events in (pair, pair[::-1]):
+                with self.subTest(name, first=events[0]["state"]):
+                    self.put(*events)
+                    before = self.stored()
+                    self.assertIsNotNone(self.learner_label())
+                    self.assertEqual(self.resolved()["verdict"], self.learner_label())
+                    self.assertEqual(self.radar.resolve_all_marks(before)[REPO], self.resolved())
+                    self.assertEqual(self.stored(), before)
+
+    def test_reading_never_changes_the_loaded_data(self):
+        self.put(event(REPO, "useful", at(0), note="n"), event(REPO, "irrelevant", at(1)), notes={})
+        data = self.radar.load_outcomes()
+        before = copy.deepcopy(data)
+        self.radar.resolve_all_marks(data)
+        self.assertEqual(data, before)
+
+
+class LearnerIsolationTests(StoreCase):
+    def learner_view(self):
+        learner = self.studio.learner
+        real = learner.real_marks(self.radar)
+        joined, lost = learner.join_marks(self.radar, self.radar.SETTINGS, real)
+        return {"marks": list(real), "event_times": sorted(real.event_times), "joined": joined, "lost": lost,
+                "bulk": learner.looks_bulk_written(real), "summary": learner.learning_summary(self.radar)}
+
+    def change_everything_but_verdicts(self, repos):
+        for repo in repos:
+            for state in TOGGLES:
+                self.radar.set_outcome_state(repo, state, True)
+            self.radar.set_outcome_note(repo, "a note")
+            self.radar.set_outcome_state(repo, "tried", False)
+            self.radar.set_outcome_note(repo, "")
+
+    def test_toggles_and_notes_change_nothing_the_learner_reads(self):
+        # The ninth verdict is one short of a bulk write, so one stray verdict time would show.
+        repos = [f"owner/repo{n}" for n in range(1, 10)]
+        self.put(*(event(repo, "useful" if n % 2 else "irrelevant", (T0 + timedelta(seconds=n)).isoformat())
+                   for n, repo in enumerate(repos)))
+        rows = [{"full_name": repo, "stars": 5, "sources": "library"} for repo in repos[:6]]
+        self.radar.SETTINGS["learning.record_impressions"] = True
+        self.studio.learner.record_impression(self.radar, "an idea", rows, T0 - timedelta(days=3))
+
+        before = self.learner_view()
+        self.assertEqual((len(before["marks"]), len(before["joined"]), before["bulk"]), (9, 6, False))
+        self.change_everything_but_verdicts(repos + [f"new/repo{n}" for n in range(12)])
+        self.assertEqual(self.learner_view(), before)
+
+    def test_a_bulk_write_stays_one(self):
+        self.put(*(event(f"a/r{n}", "useful", at(0)) for n in range(10)))
+        self.assertTrue(self.learner_view()["bulk"])
+        self.change_everything_but_verdicts([f"a/r{n}" for n in range(10)])
+        self.assertTrue(self.learner_view()["bulk"])
+
+
+class ApiTests(StoreCase):
+    call = test_studio.ServerTests.call
+    WRITE = {"Content-Type": "application/json", "X-GitRadar-Studio": "tok"}
+
+    def setUp(self):
+        super().setUp()
+        self.server = self.module.make_server(self.studio, 0, token="tok")
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def post(self, **body):
+        status, text = self.call("POST", "/api/mark", body, self.WRITE)
+        return status, json.loads(text)
+
+    def axes(self, answer):
+        return tuple(answer["record"][axis] for axis in ("verdict", "want", "tried", "known", "note"))
+
+    def test_each_kind_of_change_touches_its_own_axis(self):
+        steps = [({"verdict": "useful"}, ("useful", False, False, False, "")),
+                 ({"toggle": "want", "value": True}, ("useful", True, False, False, "")),
+                 ({"note": " mine "}, ("useful", True, False, False, "mine")),
+                 ({"verdict": "notforme"}, ("irrelevant", True, False, False, "mine")),
+                 ({"toggle": "known", "value": True}, ("irrelevant", True, False, True, "mine")),
+                 ({"toggle": "tried", "value": True}, ("irrelevant", True, True, True, "mine")),
+                 ({"toggle": "want", "value": False}, ("irrelevant", False, True, True, "mine")),
+                 ({"verdict": None}, (None, False, True, True, "mine")),
+                 ({"note": ""}, (None, False, True, True, ""))]
+        for change, expected in steps:
+            with self.subTest(change=change):
+                status, answer = self.post(name="Owner/Repo1", **change)
+                self.assertEqual((status, self.axes(answer)), (200, expected))
+                self.assertEqual(answer["marks"], answer["summary"])
+
+    def test_a_bad_request_is_refused_and_writes_nothing(self):
+        bad = [{}, {"verdict": "irrelevant"}, {"verdict": ["useful"]}, {"verdict": False}, {"toggle": "useful", "value": True},
+               {"toggle": "want"}, {"toggle": "want", "value": 1}, {"toggle": "want", "value": "true"},
+               {"toggle": "want", "value": None}, {"toggle": {}, "value": True}, {"note": None}, {"note": 3},
+               {"verdict": "useful", "note": "x"}, {"verdict": None, "mark": "useful"}, {"value": True},
+               {"mark": None, "undo": None}, {"mark": "useful", "undo": "love-it"}, {"mark": "love-it", "undo": "useful"},
+               {"mark": ["useful"]}]
+        for change in bad:
+            with self.subTest(change=change):
+                status, answer = self.post(name=REPO, **change)
+                self.assertEqual(status, 400, answer)
+        for name in ("owner", "owner/repo1\n", "../repo", "owner/..", "./repo", "owner/.", "a/b/c", "", None, 7, ["a/b"]):
+            with self.subTest(name=name):
+                self.assertEqual(self.post(name=name, verdict="useful")[0], 400)
+        self.assertFalse(os.path.exists(self.path()))
+        self.assertEqual(self.post(name="owner/.github", verdict="useful")[0], 200)
+
+    def test_an_older_page_changes_only_the_axis_it_names(self):
+        self.post(name=REPO, mark="useful")
+        _, answer = self.post(name=REPO, mark="tried", undo="useful")
+        self.assertEqual(self.axes(answer)[:3], ("useful", False, True))
+        _, answer = self.post(name=REPO, mark="notforme", undo="tried")
+        self.assertEqual(self.axes(answer)[:3], ("irrelevant", False, True))
+        _, answer = self.post(name=REPO, mark=None, undo="tried")
+        self.assertEqual((self.axes(answer)[:3], answer["mark"]), (("irrelevant", False, False), None))
+
+    def test_a_refused_undo_leaves_the_mark_unwritten(self):
+        self.radar.record_outcome(REPO, "useful")
+        before = self.stored()
+        self.assertEqual(self.post(name=REPO, mark="love-it", undo="useful")[0], 400)
+        self.assertEqual(self.stored(), before)
+
+    def test_the_summary_counts_events_repos_and_verdicts_apart(self):
+        self.put(event("a/one", "useful", at(0), count=3), event("a/one", "tried", at(1)),
+                 event("a/two", "irrelevant", at(2)), event("a/both", "useful", at(3)),
+                 event("a/both", "irrelevant", at(4)), event("a/local", "useful", at(5), source="local"),
+                 notes={"a/note": {"text": "only", "updated_at": at(6)}, "a/gone": {"text": "", "updated_at": at(6)}})
+        status, text = self.call("GET", "/api/marks", headers={"X-GitRadar-Studio": "tok"})
+        self.assertEqual(status, 200)
+        answer = json.loads(text)
+        summary = answer["summary"]
+        self.assertEqual((summary["event_count"], summary["count"], summary["repo_count"]), (8, 8, 5))
+        self.assertEqual(summary["verdict_counts"], {"useful": 2, "irrelevant": 2})
+        self.assertEqual(summary["learning"]["real"], 3)
+        self.assertEqual(set(answer["marks"]), {"a/one", "a/two", "a/both", "a/local", "a/note"})
+        self.assertEqual(set(answer["marks"]["a/one"]), {"name", "verdict", "want", "tried", "known", "note", "at"})
+        data = self.studio.data()
+        self.assertEqual((data["marks"], data["realMarks"]), (answer["marks"], summary))
+
+    def test_a_note_cannot_end_the_script_it_is_embedded_in(self):
+        self.radar.set_outcome_note(REPO, "</script><!--<script>")
+        page = self.call("GET", "/")[1]
+        embedded = page.split("window.GR_DATA=", 1)[1].split(";window.GR_ICONS=", 1)[0]
+        self.assertNotIn("<", embedded)
+        self.assertEqual(json.loads(embedded)["marks"][REPO]["note"], "</script><!--<script>")
+
+    def test_the_agent_is_never_sent_a_note(self):
+        sent = []
+
+        def opener(request, timeout):
+            sent.append(request.data.decode())
+            raise OSError("stop here")
+
+        agent = self.module.Agent({"studio.agent_url": "http://127.0.0.1:9/v1"})
+        context = {"repo": {"name": REPO, "why": "kept", "marks": {"verdict": "useful", "note": "private words"}},
+                   "repos": [{"note": "private words"}]}
+        with self.assertRaises(self.module.StudioError):
+            agent.ask("why?", REPO, context, opener=opener)
+        self.assertIn("kept", sent[0])
+        self.assertNotIn("private words", sent[0])
+
+
+class CommandLineTests(MarkCase):
+    def mark(self, *args, code=0):
+        done = self.run_index("mark", *args)
+        self.assertEqual(done.returncode, code, done.stdout + done.stderr)
+        return done.stdout if code == 0 else done.stderr
+
+    def states(self, repo="acme/tool"):
+        return {key.split("|")[1] for key in self.outcomes()["events"] if key.startswith(repo + "|")}
+
+    def test_the_words_and_their_aliases_reach_their_states(self):
+        words = {"useful": "useful", "not-useful": "irrelevant", "tried": "tried", "want-to-try": "investigate",
+                 "investigate": "investigate", "known": "already-known", "already-known": "already-known"}
+        for word, state in words.items():
+            with self.subTest(word=word):
+                self.mark(f"acme/{word}", word)
+                self.assertEqual(self.states(f"acme/{word}"), {state})
+
+    def test_a_verdict_replaces_the_other_and_a_toggle_leaves_it_alone(self):
+        self.mark("acme/tool", "useful")
+        self.mark("acme/tool", "useful")
+        verdict = self.event("acme/tool", "useful")
+        self.mark("acme/tool", "want-to-try")
+        self.assertEqual(self.event("acme/tool", "useful"), verdict)
+        self.mark("acme/tool", "not-useful")
+        self.assertEqual(self.states(), {"irrelevant", "investigate"})
+
+    def test_clear_takes_back_one_mark_however_often_it_was_made(self):
+        for word in ("useful", "useful", "tried"):
+            self.mark("acme/tool", word)
+        self.assertIn("nothing to clear", self.mark("acme/tool", "not-useful", "--clear"))
+        self.assertEqual(self.states(), {"useful", "tried"})
+        self.mark("acme/tool", "useful", "--clear")
+        self.assertEqual(self.states(), {"tried"})
+
+    def test_clearing_the_verdict_that_counts_does_not_bring_back_an_older_one(self):
+        os.makedirs(self.data)
+        with open(os.path.join(self.data, "outcomes.json"), "w", encoding="utf-8") as handle:
+            json.dump({"schema": 1, "events": {
+                "acme/tool|irrelevant": event("acme/tool", "irrelevant", at(0), count=2),
+                "acme/tool|useful": event("acme/tool", "useful", at(1))}}, handle)
+        self.mark("acme/tool", "useful", "--clear")
+        self.assertEqual(self.states(), set())
+
+    def test_one_note_per_repo_is_kept_shown_and_cleared(self):
+        self.assertIn("note: first", self.mark("acme/tool", "useful", "--note", "first"))
+        self.assertIn("note: first", self.mark("acme/tool", "tried"))
+        self.assertIn("note: second", self.mark("acme/tool", "--note", "second"))
+        self.mark("acme/quiet", "--note", "no mark here")
+        listed = self.run_index("marks").stdout
+        self.assertIn("second", listed)
+        self.assertNotIn("first", listed)
+        self.assertIn("no mark here", listed)
+        self.assertNotIn("note:", self.mark("acme/tool", "tried", "--clear", "--note", ""))
+        self.assertEqual(self.outcomes()["notes"]["acme/tool"]["text"], "")
+        self.assertNotIn("second", self.run_index("marks").stdout)
+
+    def test_a_mistyped_or_contradictory_line_is_refused_and_writes_nothing(self):
+        lines = {("acme/tool", "useful", "--claer"): "--claer",
+                 ("acme/tool", "useful", "-x"): "-x",
+                 ("acme/tool", "useful", "--json"): "--json",
+                 ("acme/tool", "useful", "--clear", "--note", "why"): "one or the other",
+                 ("acme/tool", "useful", "--note"): "--note needs a value",
+                 ("acme/tool", "useful", "--note", "a", "--note", "b"): "once",
+                 ("acme/tool", "--clear"): "owner/name",
+                 ("acme/tool",): "owner/name",
+                 ("acme/tool", "useful", "tried"): "owner/name",
+                 ("../tool", "useful"): "owner/name"}
+        for line, words in lines.items():
+            with self.subTest(line=line):
+                self.assertIn(words, self.mark(*line, code=2))
+        self.assertEqual(self.outcomes()["events"], {})
+
+    def test_a_damaged_marks_file_is_refused_without_a_traceback(self):
+        os.makedirs(self.data)
+        path = os.path.join(self.data, "outcomes.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("{not json")
+        for line in (("acme/tool", "useful"), ("acme/tool", "useful", "--clear"), ("acme/tool", "--note", "x")):
+            with self.subTest(line=line):
+                said = self.mark(*line, code=2)
+                self.assertIn("nothing was changed", said)
+                self.assertNotIn("Traceback", said)
+        with open(path, encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "{not json")
+
+
+if __name__ == "__main__":
+    unittest.main()

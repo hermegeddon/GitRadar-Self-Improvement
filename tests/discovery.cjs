@@ -10,22 +10,33 @@ const history = {
   [first]: [row('a/old'), row('c/gone')],
   [latest]: [row('A/OLD', 100), row('d/new'), row('D/New')],
 };
-function app(finds = history) {
+const record = (name, marks) => ({name, verdict: null, want: false, tried: false, known: false, note: '', at: '', ...marks});
+// With an api, changes are really sent to it; without one, saving does nothing.
+function app(finds = history, {api, marks = {}, library = []} = {}) {
   const window = {GR_ICONS: {}, addEventListener() {}, GR_DATA: {finds, today: latest, runs: [{}],
     refreshes: [], score: {}, interests: [], ideas: [], library: [], libraryTotal: 0,
     settings: {sources: [], demandSources: [], learning: {}}}};
-  const ctx = vm.createContext({window, URLSearchParams, document: {addEventListener() {}, querySelector() {return null;}}});
-  for (const file of ['00-util', '01-store', '02-shell', '04-agent', '10-home', '11-today']) {
+  window.GR_DATA.library = library;
+  window.GR_DATA.marks = Object.fromEntries(Object.entries(marks).map(([name, m]) => [name, record(name, m)]));
+  const toasts = [];
+  const ctx = vm.createContext({window, URLSearchParams, stubApi: api, toasts, document: {addEventListener() {}, querySelector() {return null;}}});
+  for (const file of ['00-util', '01-store', '02-shell', '04-agent', '10-home', '11-today', '13-library', '15-interests-activity-settings']) {
     vm.runInContext(fs.readFileSync(path.join(__dirname, '../studio/web/js', file + '.js'), 'utf8'), ctx);
   }
   return vm.runInContext(`
-    save = toast = () => {};
+    toast = (text, undo) => toasts.push({text, undo});
+    save = stubApi ? syncMarks : () => {};
+    if (stubApi) api = stubApi;
     let html, href;
     go = hash => href = hash;
     render = () => html = VIEWS.today.render(ROUTE);
     ({open(query='') { ROUTE = {place:'today', q:new URLSearchParams(query)}; render(); },
       act(id, dataset={}) { ACT['today-' + id]({dataset}); },
       key(key) { PLACE_KEYDOWN.today({key, preventDefault() {}}); },
+      input(id, dataset, value) { INP[id]({dataset, value}); },
+      submit(id, dataset, value) { SUB[id]({dataset, querySelector: () => ({value})}); },
+      go(place, ...parts) { ROUTE = {place, parts, q: new URLSearchParams()}; html = VIEWS[place].render(ROUTE); },
+      marks(name) { return marksOf(name); }, toasts, undoLast, agentContext,
       get href() { return href; }, get html() { return html; }, get sel() { return TODAY_UI.sel; },
       ACT, CHG, INP, S, placeCount, VIEWS})`, ctx);
 }
@@ -38,10 +49,10 @@ const names = a => Array.from(a.html.matchAll(/data-act="today-sel" data-name="(
   assert.deepEqual(names(a), ['a/old', 'c/gone']);
 }{
   const a = app();
-  a.S.marks['b/middle'] = {m:'known'};
+  a.S.marks['b/middle'] = record('b/middle', {known: true});
   a.open('view=queue');
   assert.deepEqual(names(a), ['d/new', 'A/OLD', 'c/gone']);
-  for (const title of ['New discoveries', 'Review queue', 'All discoveries']) assert.ok(a.html.includes(title));
+  for (const title of ['New discoveries', 'Review queue', 'Want to try', 'All discoveries']) assert.ok(a.html.includes(title));
   a.open('view=all');
   assert.deepEqual(names(a), ['d/new', 'b/middle', 'A/OLD', 'c/gone']);
   a.open('view=all&day=' + latest);
@@ -125,13 +136,13 @@ const names = a => Array.from(a.html.matchAll(/data-act="today-sel" data-name="(
   a.key('1');
   assert.equal(a.sel, 'org/r150');
   assert.equal(names(a).at(-1), a.sel);
-  a.ACT.mark({dataset:{name:a.sel, m:'tried'}});
+  a.ACT.mark({dataset:{name:a.sel, m:'known'}});
   assert.equal(a.sel, 'org/r151');
   a.key('j');
   assert.deepEqual(names(a), ['org/r152', 'org/r153']);
   a.key('2');
   assert.equal(a.sel, 'org/r153');
-  a.key('3');
+  a.key('5');
   assert.equal(a.sel, 'org/r0');
   assert.equal(names(a).length, 150);
   assert.equal(names(a).at(-1), 'org/r151');
@@ -142,8 +153,8 @@ const names = a => Array.from(a.html.matchAll(/data-act="today-sel" data-name="(
   assert.ok(a.html.includes('Review queue is empty'));
 }{
   const a = app();
-  a.S.marks['d/new'] = {m:'known'};
-  a.S.marks['a/old'] = {m:'tried'};
+  a.S.marks['d/new'] = record('d/new', {known: true});
+  a.S.marks['a/old'] = record('a/old', {verdict: 'irrelevant', tried: true});
   assert.equal(a.placeCount('today'), 2);
   const home = a.VIEWS.home.render();
   assert.ok(home.includes('Review queue'));
@@ -168,4 +179,154 @@ const names = a => Array.from(a.html.matchAll(/data-act="today-sel" data-name="(
   assert.match(a.html, /Rescored.*100\.00/);
   assert.match(a.html, /Score 94\.09/);
 }
-console.log('Discovery views passed');
+
+// The review queue holds what has no Verdict and is not already known; wanting or trying a repo settles nothing.
+const five = {[latest]: ['a/1', 'b/2', 'c/3', 'd/4', 'e/5'].map((name, i) => row(name, 9 - i))};
+{
+  const a = app(five);
+  a.open('view=queue');
+  a.key('3');
+  a.key('4');
+  assert.equal(a.sel, 'a/1');
+  assert.deepEqual(names(a).length, 5);
+  assert.deepEqual({...a.marks('a/1'), at: ''}, record('a/1', {want: true, tried: true}));
+  a.key('5');
+  assert.equal(a.sel, 'b/2');
+  a.key('1');
+  assert.equal(a.sel, 'c/3');
+  a.key('2');
+  assert.equal(a.sel, 'd/4');
+  assert.deepEqual(names(a), ['d/4', 'e/5']);
+  assert.deepEqual(['a/1', 'b/2', 'c/3'].map(name => a.marks(name).verdict), [null, 'useful', 'irrelevant']);
+  assert.equal(a.marks('a/1').known, true);
+}{
+  // Outside the queue the row stays, the Verdict is exclusive, and a repeated Verdict key does not clear it.
+  const a = app(five);
+  a.open('view=all');
+  a.key('3');
+  a.key('1');
+  a.key('1');
+  assert.equal(a.sel, 'a/1');
+  assert.equal(a.marks('a/1').verdict, 'useful');
+  a.key('2');
+  assert.equal(a.marks('a/1').verdict, 'irrelevant');
+  assert.equal(a.marks('a/1').want, true);
+  a.key('3');
+  assert.equal(a.marks('a/1').want, false);
+  a.ACT.mark({dataset: {name: 'a/1', m: 'notforme'}});
+  assert.equal(a.marks('a/1').verdict, null);
+}{
+  // Want to try: trying or no longer wanting a repo removes it, and the next row down takes over.
+  const wanted = Object.fromEntries(['a/1', 'b/2', 'c/3', 'd/4'].map(name => [name, {want: true}]));
+  const library = [{slug: 'lib-only', title: 'lib/only', desc: 'kept', tags: []}];
+  const a = app(five, {library, marks: {...wanted, 'e/5': {want: true, tried: true}, 'lib/only': {want: true}}});
+  a.open('view=want');
+  assert.deepEqual(names(a), ['a/1', 'b/2', 'c/3', 'd/4', 'lib/only']);
+  a.act('sel', {name: 'b/2'});
+  a.key('1');
+  a.key('5');
+  assert.equal(a.sel, 'b/2');
+  a.key('4');
+  assert.equal(a.sel, 'c/3');
+  a.key('3');
+  assert.equal(a.sel, 'd/4');
+  a.CHG['today-tried']({checked: true});
+  assert.deepEqual(names(a), ['a/1', 'b/2', 'd/4', 'e/5', 'lib/only']);
+  a.key('4');
+  assert.equal(a.sel, 'd/4');
+  a.act('sel', {name: 'lib/only'});
+  a.key('3');
+  assert.equal(a.sel, 'a/1');
+}{
+  // Undo takes back one axis, and leaves an axis that has changed since alone.
+  const a = app(five, {marks: {'a/1': {verdict: 'useful', note: 'keep'}}});
+  a.open('view=all');
+  a.key('4');
+  a.key('2');
+  const undoTried = a.toasts.find(t => t.text.includes('tried')).undo;
+  undoTried();
+  assert.deepEqual({...a.marks('a/1'), at: ''}, record('a/1', {verdict: 'irrelevant', note: 'keep'}));
+  const undoNotForMe = a.toasts.find(t => t.text === 'Marked a/1 not for me').undo;
+  a.key('1');
+  undoNotForMe();
+  assert.equal(a.marks('a/1').verdict, 'useful');
+  assert.match(a.toasts.at(-1).text, /^Not undone, it has changed since/);
+}{
+  // Ten Verdicts at once would trip the learner's bulk check; nine, or any number of switches, will not.
+  const a = app(many(12));
+  a.open('view=queue');
+  a.act('select-unmarked');
+  assert.match(a.html, /data-m="useful" disabled/);
+  assert.doesNotMatch(a.html, /data-m="want" disabled/);
+  a.act('bulk', {m: 'useful'});
+  assert.equal(Object.keys(a.S.marks).length, 0);
+  a.act('bulk', {m: 'want'});
+  assert.equal(Object.keys(a.S.marks).length, 12);
+  for (let i = 0; i < 9; i++) a.CHG['today-check']({checked: true, dataset: {name: 'org/r' + i}});
+  a.act('bulk', {m: 'notforme'});
+  assert.equal(Object.values(a.S.marks).filter(m => m.verdict === 'irrelevant').length, 9);
+  a.undoLast();
+  assert.equal(Object.values(a.S.marks).filter(m => m.verdict).length, 0);
+  assert.equal(Object.values(a.S.marks).filter(m => m.want).length, 12);
+}{
+  // Notes are escaped wherever they are drawn, kept as drafts until saved, and never shown to the agent.
+  const hostile = '</textarea><img src=x onerror=alert(1)>';
+  const a = app(five, {marks: {'a/1': {verdict: 'useful', want: true, note: hostile}}});
+  a.open('view=all');
+  assert.ok(a.html.includes('&lt;/textarea&gt;&lt;img src=x'));
+  a.go('activity', 'marks');
+  assert.ok(a.html.includes('&lt;img src=x'));
+  assert.ok(!a.html.includes('<img'));
+  assert.ok(!JSON.stringify(a.agentContext({kind: 'repo', id: 'a/1'})).includes('onerror'));
+  a.S.settings.agentScopeOnly = false;
+  assert.ok(!JSON.stringify(a.agentContext({kind: 'all'})).includes('onerror'));
+  a.open('view=all');
+  a.input('repo-note', {name: 'a/1'}, 'half typed');
+  a.key('4');
+  assert.ok(a.html.includes('>half typed</textarea>'));
+  a.submit('repo-note', {name: 'a/1'}, '  typed\r\nin full ');
+  assert.equal(a.marks('a/1').note, 'typed\nin full');
+  assert.equal(a.marks('a/1').verdict, 'useful');
+}{
+  // Activity clears the one mark that was clicked.
+  const a = app(five, {marks: {'a/1': {verdict: 'useful', want: true, tried: true, note: 'n'}, 'x/note': {note: 'only'}}});
+  a.go('activity', 'marks');
+  for (const label of ['Useful', 'Want to try', 'Tried', 'Note']) assert.ok(a.html.includes(`<span class="chip">${label}<button`));
+  a.ACT['mark-clear']({dataset: {name: 'a/1', m: 'want'}});
+  assert.deepEqual({...a.marks('a/1'), at: ''}, record('a/1', {verdict: 'useful', tried: true, note: 'n'}));
+  a.ACT['mark-clear']({dataset: {name: 'a/1', m: 'want'}});
+  assert.equal(a.marks('a/1').want, false);
+}
+
+// A save that fails puts back the mark and the row it was made on, and nothing else.
+(async () => {
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const sent = [];
+  const api = (method, path, body) => new Promise((resolve, reject) => sent.push({body, resolve, reject}));
+  const a = app(five, {api, marks: {'a/1': {want: true}}});
+  a.open('view=queue');
+  a.key('1');
+  assert.equal(a.sel, 'b/2');
+  assert.deepEqual({...sent[0].body}, {name: 'a/1', verdict: 'useful'});
+  sent[0].reject(new Error('offline'));
+  await settle();
+  assert.equal(a.sel, 'a/1');
+  assert.deepEqual({...a.marks('a/1'), at: ''}, record('a/1', {want: true}));
+  assert.ok(names(a).includes('a/1'));
+  assert.match(a.toasts.at(-1).text, /Could not save the mark on a\/1: offline/);
+
+  // Someone who has moved on is not pulled back.
+  a.key('2');
+  a.key('j');
+  sent[1].reject(new Error('offline'));
+  await settle();
+  assert.equal(a.sel, 'c/3');
+
+  // A note that could not be saved is still there to save again.
+  a.submit('repo-note', {name: 'c/3'}, 'worth a look');
+  sent[2].reject(new Error('offline'));
+  await settle();
+  assert.equal(a.marks('c/3').note, '');
+  assert.ok(a.html.includes('>worth a look</textarea>'));
+  console.log('Discovery views passed');
+})().catch(error => { console.error(error); process.exitCode = 1; });

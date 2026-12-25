@@ -180,6 +180,7 @@ dl.facts dd{margin:0;font-variant-numeric:tabular-nums}
 .mark-word{font-size:12px;color:var(--ink-2);white-space:nowrap;display:inline-flex;gap:4px;align-items:center}
 .mark-word svg{width:14px;height:14px}
 .mark-word.useful svg{color:var(--good)}
+.mark-words{display:inline-flex;flex-wrap:wrap;justify-content:flex-end;gap:4px 10px}
 .table{width:100%;border-collapse:collapse}
 .table th{text-align:left;font-weight:500;color:var(--ink-3);font-size:12px;padding:6px 10px;border-bottom:1px solid var(--line);white-space:nowrap}
 .table td{padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:middle}
@@ -199,7 +200,7 @@ dl.facts dd{margin:0;font-variant-numeric:tabular-nums}
 .bulkbar .n{font-weight:600;margin-right:4px}
 
 /* ---------- mark bar ---------- */
-.markbar{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;margin:8px 0 16px}
+.markbar{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;margin:8px 0}
 .markbtn{display:flex;align-items:center;gap:8px;white-space:nowrap;height:40px;padding:0 12px 0 8px;border-radius:var(--r1);border:1px solid var(--line-2);background:var(--raised);cursor:pointer;font-weight:500;color:var(--ink)}
 .markbtn:hover{background:var(--hover)}
 .markbtn svg{color:var(--ink-2)}
@@ -212,6 +213,9 @@ kbd.key{min-width:22px;height:22px;border-bottom-width:2px;color:var(--ink-2);ba
 .markbtn[aria-pressed=true]{background:var(--accent-soft);border-color:var(--accent-ink)}
 .markbtn[aria-pressed=true] kbd.key{border-color:var(--accent-ink)}
 .markbtn[aria-pressed=true] svg{color:var(--accent-ink)}
+.repo-note{display:flex;flex-direction:column;gap:6px;margin:12px 0 20px}
+.repo-note textarea{width:100%;resize:vertical}
+.note-text{white-space:pre-wrap;overflow-wrap:anywhere}
 
 /* ---------- home ---------- */
 .home-grid{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(300px,1fr);gap:32px}

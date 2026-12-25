@@ -107,16 +107,27 @@ function actScores() {
     <p class="muted small">Source: ${esc(s.source)}.</p></div>`;
 }
 function actMarks() {
-  const list = Object.values(S.marks).sort((a, b) => b.at.localeCompare(a.at)); const c = list.length;
-  const by = Object.fromEntries(MARKS.map(m => [m.id, list.filter(x => x.m === m.id).length]));
+  const list = Object.values(S.marks).sort((a, b) => (b.at || '').localeCompare(a.at || ''));
+  const count = m => list.filter(x => isMarked(x.name, m)).length;
   return `<div style="max-width:820px"><div class="section-head"><h2>Marks towards learning</h2>${tip('marks')}</div>
     ${marksMeter()}
     <p class="ink2">Only Useful and Not for me marks matched to a prior list count, once per repository. Training and activation are separate steps. Idea Check learning is ${D.settings.learning.enabled ? 'enabled' : 'off'}.</p>
     <h3>All current marks</h3>
-    <table class="table" style="max-width:420px"><tbody>${MARKS.map(m => `<tr><td>${icon(m.icon)} ${m.label}</td><td class="num">${by[m.id]}</td></tr>`).join('')}</tbody></table>
-    <section class="section" style="margin-top:16px"><h2 style="margin-bottom:6px">${labelCount('Your marks, newest first', c)}</h2>${list.length ? list.slice(0, 30).map(x => `<div class="row dense" data-href="${repoHref(x.name)}"><div class="main"><div class="t" style="font-size:13px">${esc(x.name)}</div></div><span class="mark-word">${MARK[x.m].label}</span><span class="meta">${new Date(x.at).toTimeString().slice(0, 5)}</span><button class="btn ghost sm" data-act="mark-clear" data-name="${attr(x.name)}">Clear</button></div>`).join('') : `<p class="muted">${EMPTY} Open <a href="#/today">Today's finds</a> and press 1 to 4 on each find.</p>`}</section></div>`;
+    <table class="table" style="max-width:420px"><tbody>${MARKS.map(m => `<tr><td>${icon(m.icon)} ${m.label}</td><td class="num">${count(m)}</td></tr>`).join('')}</tbody></table>
+    <section class="section" style="margin-top:16px"><h2 style="margin-bottom:6px">${labelCount('Marked repos, newest first', list.length)}</h2>${list.length ? list.slice(0, 30).map(markedRow).join('') : `<p class="muted">${EMPTY} Open <a href="#/today">Today's finds</a> and press 1 to 5 on each find.</p>`}</section></div>`;
 }
-ACT['mark-clear'] = el => { const k = repoKey(el.dataset.name); const prev = S.marks[k]; doAction('Mark cleared', () => { delete S.marks[k]; }, () => { S.marks[k] = prev; }); };
+/* Each mark and the note has its own clear button, so clearing one never takes another with it. */
+function markedRow(x) {
+  const chip = (id, label) => `<span class="chip">${label}<button data-act="mark-clear" data-m="${id}" data-name="${attr(x.name)}" aria-label="Clear ${attr(label.toLowerCase())} on ${attr(x.name)}">${icon('x')}</button></span>`;
+  return `<div class="row dense" data-href="${repoHref(x.name)}"><div class="main"><div class="t" style="font-size:13px">${esc(x.name)}</div>${x.note ? `<div class="d">${esc(x.note)}</div>` : ''}</div>
+    <span class="mark-words">${activeMarks(x.name).map(m => chip(m.id, m.label)).join('')}${x.note ? chip('note', 'Note') : ''}</span><span class="meta">${x.at ? fdate(x.at) : ''}</span></div>`;
+}
+ACT['mark-clear'] = el => {
+  const {name, m} = el.dataset;
+  if (m === 'note') changeMarks([name], 'note', '', `Cleared the note on ${name}`);
+  else if (isMarked(name, MARK[m])) setMark(name, m);
+  else render(); // already gone, so the click must not set it again
+};
 
 /* ---------------- Settings ---------------- */
 const SET_TABS = [{id: 'sources', label: 'Sources'}, {id: 'judge', label: 'Models'}, {id: 'schedule', label: 'Schedule'}, {id: 'privacy', label: 'Privacy'}, {id: 'appearance', label: 'Appearance'}];

@@ -174,6 +174,89 @@ class PageTests(StudioCase):
         self.assertNotIn(BROKEN, text)
         self.assertIn("No library refresh yet", text)
 
+    def press(self, tab, key):
+        self.browser.evaluate(tab, f"document.body.dispatchEvent(new KeyboardEvent('keydown', {{key: '{key}', bubbles: true}}))")
+
+    def selected(self, tab):
+        return self.browser.evaluate(tab, "TODAY_UI.sel")
+
+    def wait_for(self, read, expected, wait=30):
+        """What read() gives once it equals expected, or its last value when it never does."""
+        deadline = time.monotonic() + wait
+        value = read()
+        while value != expected and time.monotonic() < deadline:
+            time.sleep(0.1)
+            value = read()
+        return value
+
+    def record(self, name):
+        shown = self.radar.resolve_repo_marks(self.radar.load_outcomes(), name)
+        return tuple(shown[axis] for axis in ("verdict", "want", "tried", "known"))
+
+    def open_queue(self):
+        tab = self.browser.open(f"http://127.0.0.1:{self.port}/#/today?view=queue")
+        text = self.browser.drawn(tab)
+        self.assertNotIn(BROKEN, text)
+        self.assertEqual(self.selected(tab), "owner/repo1")
+        return tab, text
+
+    def test_the_discovery_views_are_offered_and_draw(self):
+        _, text = self.open_queue()
+        for name in ("New discoveries", "Review queue", "Want to try", "All discoveries"):
+            self.assertIn(name, text)
+        for view in ("new", "want", "all"):
+            with self.subTest(view=view):
+                self.assertNotIn(BROKEN, self.page(f"today?view={view}"))
+
+    def test_the_five_keys_mark_the_selected_repo_and_only_a_settled_row_leaves_the_queue(self):
+        tab, _ = self.open_queue()
+        self.press(tab, "3")
+        self.press(tab, "4")
+        self.assertEqual(self.selected(tab), "owner/repo1")
+        self.press(tab, "1")
+        self.assertEqual(self.wait_for(lambda: self.record("owner/repo1"), ("useful", True, True, False)),
+                         ("useful", True, True, False))
+        self.assertEqual(self.selected(tab), "old/one")
+        self.press(tab, "5")
+        self.assertEqual(self.wait_for(lambda: self.record("old/one"), (None, False, False, True)),
+                         (None, False, False, True))
+
+    def test_undo_takes_back_only_the_last_axis(self):
+        tab, _ = self.open_queue()
+        self.press(tab, "3")
+        self.press(tab, "2")
+        self.wait_for(lambda: self.record("owner/repo1"), ("irrelevant", True, False, False))
+        self.press(tab, "u")
+        self.assertEqual(self.wait_for(lambda: self.record("owner/repo1"), (None, True, False, False)),
+                         (None, True, False, False))
+        self.assertEqual(self.selected(tab), "owner/repo1")
+
+    def test_a_mark_that_cannot_be_saved_is_taken_back_with_its_row(self):
+        path = os.path.join(self.data, "outcomes.json")
+        tab, _ = self.open_queue()
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("{damaged")
+        self.press(tab, "1")
+        self.assertEqual(self.wait_for(lambda: self.selected(tab), "owner/repo1"), "owner/repo1")
+        self.wait_for(lambda: self.browser.evaluate(tab, "marksOf('owner/repo1').verdict"), None)
+        self.assertIsNone(self.browser.evaluate(tab, "marksOf('owner/repo1').verdict"))
+        self.assertIn("Could not save the mark", self.browser.evaluate(tab, "document.querySelector('#toasts').innerText"))
+        with open(path, encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "{damaged")
+
+    def test_a_note_is_drawn_as_text_on_every_page_that_shows_it(self):
+        note = "</script><!--<script><img src=x onerror=window.hit=1>"
+        self.radar.set_outcome_note("owner/repo1", note)
+        for route in ("today?view=all&sel=owner%2Frepo1", "library/page/owner-repo1", "activity/marks", "search?q=onerror"):
+            with self.subTest(route=route):
+                tab = self.browser.open(f"http://127.0.0.1:{self.port}/#/{route}")
+                self.assertNotIn(BROKEN, self.browser.drawn(tab))
+                self.assertIsNone(self.browser.evaluate(tab, "window.hit"))
+                shown = self.browser.evaluate(
+                    tab, "document.querySelector('main').innerText"
+                         " + [...document.querySelectorAll('main textarea')].map(t => t.value).join('')")
+                self.assertIn(note, shown)
+
     def test_every_page_draws_before_the_library_has_ever_been_refreshed(self):
         os.remove(os.path.join(self.root, "wiki", "log.md"))
         for route in ("today", "ideas", "library", "search", "collections", "interests", "activity", "settings"):
@@ -232,7 +315,7 @@ class SandboxedFrameTests(StudioCase):
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline and not self.studio.marks():
             time.sleep(0.25)
-        self.assertEqual(self.studio.marks().get("owner/repo1", {}).get("m"), "useful")
+        self.assertEqual(self.studio.marks().get("owner/repo1", {}).get("verdict"), "useful")
 
     def test_a_new_tab_link_asks_the_page_around_it_to_open_it(self):
         self.browser.drawn(self.tab, self.frame)

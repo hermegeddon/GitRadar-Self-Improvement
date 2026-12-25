@@ -1,7 +1,7 @@
 /* Shell: router, sidebar, top bar, render loop, event delegation, keyboard. */
 const PLACES = [
   {id: 'home', label: 'Home', icon: 'home', job: 'One glance at today: what is not marked yet, which ideas need you, and how GitRadar is doing.'},
-  {id: 'today', label: 'Discoveries', icon: 'finds', job: 'New repos, the review queue and all saved discoveries. Give each one a mark: Useful, Tried, Not for me or Already known.'},
+  {id: 'today', label: 'Discoveries', icon: 'finds', job: 'New repos, the review queue, what you want to try and all saved discoveries. Give each one a Verdict, Useful or Not for me, or set it aside as Already known.'},
   {id: 'ideas', label: 'Ideas', icon: 'ideas', job: 'Your product ideas, most important first. Open one to see its brief, its evidence, a plan and its history.'},
   {id: 'library', label: 'Library', icon: 'library', job: 'The repos in your library: what each one is, why it matters, its status and its tags.'},
   {id: 'search', label: 'Search', icon: 'search', job: 'Find anything: repos, ideas and notes. Save searches you repeat.'},
@@ -140,7 +140,9 @@ const BINDINGS = [
   {scope: 'Everywhere', keys: ['Alt', 'Left'], label: 'Back'},
   {scope: 'Everywhere', keys: ['G', 'then a letter'], label: 'Go to: H home, T finds, I ideas, L library, S search, C collections, N interests, A activity'},
   {scope: 'Discoveries', keys: ['J', 'K'], label: 'Next or previous find'},
-  {scope: 'Discoveries', keys: ['1', '2', '3', '4'], label: 'Mark useful, tried, not for me, already known'},
+  {scope: 'Discoveries', keys: ['1'], label: 'Verdict: Useful'},
+  {scope: 'Discoveries', keys: ['2'], label: 'Verdict: Not for me (changed: 2 used to be Tried, which is now 4)'},
+  {scope: 'Discoveries', keys: ['3', '4', '5'], label: 'Switch on or off: Want to try, Tried, Already known'},
   {scope: 'Discoveries', keys: ['X'], label: 'Select for bulk marking or compare'},
   {scope: 'Discoveries', keys: ['C'], label: 'Compare the selected finds'},
   {scope: 'Discoveries', keys: ['A'], label: 'Add the find to an idea'},

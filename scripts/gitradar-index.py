@@ -138,13 +138,18 @@ SOURCE_ORDER = (SOURCE_LIBRARY, SOURCE_RADAR_LISTS, SOURCE_RADAR_STATE, SOURCE_C
 
 USAGE = f"""Usage: {SCRIPT_NAME} build [--settings PATH]
        {SCRIPT_NAME} search <text> [-n N] [--settings PATH]
-       {SCRIPT_NAME} mark <owner/name> useful|not-useful|tried [--note TEXT] [--settings PATH]
+       {SCRIPT_NAME} mark <owner/name> useful|not-useful|tried|want-to-try|known
+                         [--note TEXT | --clear] [--settings PATH]
+       {SCRIPT_NAME} mark <owner/name> --note TEXT [--settings PATH]
        {SCRIPT_NAME} marks [--state STATE] [--json] [--settings PATH]
 
 Commands:
   build          Rebuild the whole index from the configured sources.
   search <text>  Search repos and idea notes; -n N limits the results (10).
-  mark           Record what a repo was worth: useful, not-useful or tried.
+  mark           Record what a repo was worth: useful or not-useful (one replaces
+                 the other), and beside that tried, want-to-try or known.
+                 --clear takes that mark back. --note keeps one note per repo;
+                 --note "" clears it.
   marks          List the recorded marks, newest first, with a summary.
 
 Options:
@@ -2414,10 +2419,12 @@ def render_markdown(answer):
 # ── Command line ──────────────────────────────────────────────────────────
 
 
-# The three words a person types, and the recorder's own states they mean.
+# The words a person types, and the recorder's own states they mean.
 # Everything else about a mark - one event per (finding, state), the count, the
 # timestamps, the file - is the existing recorder's, not a second store.
-MARK_TO_STATE = {"useful": "useful", "not-useful": "irrelevant", "tried": "tried"}
+MARK_TO_STATE = {"useful": "useful", "not-useful": "irrelevant", "tried": "tried",
+                 "want-to-try": "investigate", "known": "already-known"}
+MARK_ALIASES = {"investigate": "want-to-try", "already-known": "known"}
 MARK_WORDS = ", ".join(MARK_TO_STATE)
 MARK_STATES = ("useful", "irrelevant", "investigate", "tried", "already-known")
 
@@ -2432,10 +2439,43 @@ def _take(args, flag):
     return args[index + 1], args[:index] + args[index + 2:]
 
 
+def parse_mark_args(args):
+    """The options of `mark`. Every switch is read here, so a mistyped one is refused, not dropped."""
+    words, note, clear = [], None, False
+    remaining = iter(args)
+    for arg in remaining:
+        if arg == "--clear":
+            clear = True
+        elif arg == "--note":
+            if note is not None:
+                raise IndexToolError("--note can be given once")
+            note = next(remaining, None)
+            if note is None or note.startswith("--"):
+                raise IndexToolError("--note needs a value")
+        elif arg.startswith("-"):
+            raise IndexToolError(f"unknown option {arg!r} for mark")
+        else:
+            words.append(arg)
+
+    note_only = len(words) == 1 and note is not None and not clear
+    if len(words) != 2 and not note_only:
+        raise IndexToolError("mark needs a repo as owner/name and one of " + MARK_WORDS)
+    name = words[0]
+    if REPO_SHAPE.fullmatch(name) is None or any(part in (".", "..") for part in name.split("/")):
+        raise IndexToolError(f"mark needs a repo as owner/name, got {name!r}")
+    mark = None if note_only else MARK_ALIASES.get(words[1], words[1])
+    if mark is not None and mark not in MARK_TO_STATE:
+        raise IndexToolError(f"unknown mark {mark!r}; expected one of {MARK_WORDS}")
+    if clear and note:
+        raise IndexToolError("--clear takes a mark back and --note adds to one; give one or the other")
+    return {"name": name, "mark": mark, "note": note, "clear": clear}
+
+
 def parse_args(args):
     """(command, options, settings_path). Raises IndexToolError on a bad line."""
     settings_path, args = _take(args, "--settings")
-    note, args = _take(args, "--note")
+    if args and args[0] == "mark":
+        return "mark", parse_mark_args(args[1:]), settings_path
     state, args = _take(args, "--state")
     raw_limit, args = _take(args, "-n")
     as_json = "--json" in args
@@ -2472,14 +2512,7 @@ def parse_args(args):
             raise IndexToolError("search needs text to look for")
         return "search", {"query": " ".join(rest), "limit": limit}, settings_path
     if command == "mark":
-        if len(rest) != 2:
-            raise IndexToolError("mark needs a repo as owner/name and one of " + MARK_WORDS)
-        name, mark = rest
-        if REPO_SHAPE.match(name) is None:
-            raise IndexToolError(f"mark needs a repo as owner/name, got {name!r}")
-        if mark not in MARK_TO_STATE:
-            raise IndexToolError(f"unknown mark {mark!r}; expected one of {MARK_WORDS}")
-        return "mark", {"name": name, "mark": mark, "note": note or ""}, settings_path
+        raise IndexToolError("the options of mark go after it: mark <owner/name> <mark> [--note TEXT | --clear]")
     if command == "marks":
         if rest:
             raise IndexToolError(f"marks takes no arguments, got {rest[0]!r}")
@@ -2645,31 +2678,72 @@ def learning_hook(radar, idea, answer, now):
     return note, [f"", f"Ranking: {note['state']}" + (f" ({note['reason']})" if note.get("reason") else "")]
 
 
-def run_mark(radar, name, mark, note):
-    """Record one mark through the existing outcome recorder."""
-    event = radar.record_outcome(name, MARK_TO_STATE[mark], note=note, source="idea-check")
-    print(f"marked {event['finding']} {mark} (x{event['count']})")
-    if event.get("note"):
-        print(f"  note: {event['note']}")
+def run_mark(radar, name, mark, note, clear):
+    """Record or take back one mark, or keep a note, through the radar's marks file."""
+    try:
+        if clear:
+            message = clear_mark(radar, name, mark)
+        elif mark:
+            event = radar.record_mark(name, MARK_TO_STATE[mark], note=note, source="idea-check")
+            message = f"marked {event['finding']} {mark} (x{event['count']})"
+        else:
+            message = f"{'kept the' if note.strip() else 'cleared the'} note on {radar.finding_identity(name)}"
+        if note is not None and (clear or not mark):
+            radar.set_outcome_note(name, note)
+    except radar.OutcomesUnreadable as error:
+        print(f"{SCRIPT_NAME}: {error}", file=sys.stderr)
+        return 2
+    print(message)
+    kept = radar.resolve_repo_marks(radar.load_outcomes(), name)["note"]
+    if kept:
+        print(f"  note: {kept}")
     return 0
+
+
+def clear_mark(radar, name, mark):
+    """Take one mark back, however often it was recorded; returns the line to print.
+
+    An older repo can hold both verdicts. Clearing the one that counts clears both, or the
+    displaced one would come back; clearing the other leaves the one that counts alone.
+    """
+    state = MARK_TO_STATE[mark]
+    with radar.StateLock():
+        before = radar.load_outcomes_strict()
+        ident = radar.finding_identity(name)
+        if state == radar.resolve_repo_marks(before, name)["verdict"]:
+            radar.set_verdict(name, None)
+        else:
+            radar.set_outcome_state(name, state, False)
+    if f"{ident}|{state}" not in before["events"]:
+        return f"{ident} was not marked {mark}; nothing to clear"
+    return f"cleared {mark} on {ident}"
 
 
 def run_marks(radar, state, as_json):
-    """List the recorded marks, newest first, with the recorder's summary."""
+    """List the recorded marks, newest first, with each repo's note and the recorder's summary."""
     rows = list(reversed(radar.read_outcomes(state=state)))
+    records = radar.resolve_all_marks(radar.load_outcomes())
     summary = radar.outcome_summary()
+    marked = {radar.finding_identity(row["finding"]) for row in rows}
     if as_json:
-        print(json.dumps({"events": rows, "summary": summary}, indent=2))
+        shown = {name: record for name, record in records.items() if state is None or name in marked}
+        print(json.dumps({"events": rows, "repos": shown, "summary": summary}, indent=2))
         return 0
-    if not rows:
+    note_only = [record for name, record in records.items() if name not in marked] if state is None else []
+    if not rows and not note_only:
         print("no marks recorded")
     for row in rows:
         line = f"{row['finding']:32} {row['state']:12} x{row.get('count', 0):<3} {row.get('last_at', '')}"
-        if row.get("note"):
-            line += f"  {row['note']}"
-        print(line)
+        note = records.get(radar.finding_identity(row["finding"]), {}).get("note")
+        print(line + (f"  {one_line(note)}" if note else ""))
+    for record in note_only:
+        print(f"{record['name']:32} {'note only':12} {'':4} {record['at']}  {one_line(record['note'])}")
     print("summary: " + ", ".join(f"{name} {summary[name]}" for name in MARK_STATES))
     return 0
+
+
+def one_line(note):
+    return " ".join(note.split())
 
 
 def main(argv):
@@ -2696,7 +2770,7 @@ def main(argv):
 
     # Marks are the recorder's, not the index's: they work before any build.
     if command == "mark":
-        return run_mark(radar, options["name"], options["mark"], options["note"])
+        return run_mark(radar, options["name"], options["mark"], options["note"], options["clear"])
     if command == "marks":
         return run_marks(radar, options["state"], options["json"])
 

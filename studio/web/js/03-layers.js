@@ -64,10 +64,10 @@ function toast(text, undo) {
 let peekTimer = null, peekFor = null;
 function peekHtml(name) {
   const r = repo(name); if (!r) return '';
-  const m = markOf(r.full_name);
+  const note = marksOf(r.full_name).note;
   return `<h3>${esc(r.full_name)}</h3><div class="d">${esc(r.description || 'No description.')}</div>
     <dl class="facts small"><dt>Stars</dt><dd>${n(r.stars)}</dd><dt>Language</dt><dd>${esc(r.language || 'unknown')}</dd>
-    <dt>Kind</dt><dd>${esc(classWord(r.classification))}</dd><dt>Your mark</dt><dd>${m ? esc(MARK[m].label) : 'Not marked'}</dd>
+    <dt>Kind</dt><dd>${esc(classWord(r.classification))}</dd><dt>Your marks</dt><dd>${esc(markWords(r.full_name))}</dd>${note ? `<dt>Your note</dt><dd class="note-text">${esc(note)}</dd>` : ''}
     <dt>In your library</dt><dd>${mainSlug(r) ? 'Yes' : 'Not yet'}</dd></dl>
     <p class="small ink2" style="margin:8px 0 0">Why it was picked: ${esc(pickedBecause(r))}</p>`;
 }
@@ -105,7 +105,7 @@ ACT.shortcuts = () => openShortcuts();
 function openTour(step = 0) {
   const loop = [
     ['finds', "Every morning GitRadar finds repos on GitHub that match your interests: these are today's finds."],
-    ['useful', 'You mark each find: Useful, Tried, Not for me or Already known. One click or one key.'],
+    ['useful', 'You give each find a Verdict, Useful or Not for me, and can add Want to try, Tried or Already known. One click or one key each.'],
     ['interests', 'Check Activity for qualifying marks and training readiness.'],
     ['ideas', 'You keep your own product ideas in Ideas, in your order of importance.'],
     ['run', 'An idea check searches for repos that already do your idea, parts to build it from and people asking for it.'],
@@ -201,7 +201,7 @@ function openCompare(names) {
     ['What it is', r => r.description || 'No description'], ['Kind', r => classWord(r.classification)], ['Stars', r => n(r.stars)],
     ['Forks', r => n(r.forks)], ['Language', r => r.language || 'unknown'], ['Created', r => fdate(r.created)], ['Last push', r => fdate(r.pushed)],
     ['Open issues', r => n(r.issues)], ['Licence', r => r.license || 'unknown'], ['Why it was picked', r => pickedBecause(r)],
-    ['Your mark', r => markOf(r.full_name) ? MARK[markOf(r.full_name)].label : 'Not marked'], ['In your library', r => mainSlug(r) ? 'Yes' : 'No']];
+    ['Your marks', r => markWords(r.full_name)], ['In your library', r => mainSlug(r) ? 'Yes' : 'No']];
   const known = rs.filter(r => r.stars != null).sort((a, b) => b.stars - a.stars);
   const newest = rs.filter(r => r.created).sort((a, b) => b.created.localeCompare(a.created));
   const summary = [known.length ? `${known[0].full_name} has the most stars (${n(known[0].stars)}).` : '', newest.length > 1 ? `${newest[0].full_name} is the newest (created ${fdate(newest[0].created)}).` : '',

@@ -1,19 +1,77 @@
-/* Discoveries: list + reading pane; one click or one key to mark; bulk mark; filters; add to idea. */
-const TODAY_UI = {sel: null, checked: new Set(), filter: 'all', kind: '', lang: '', day: null, page: [], query: '', route: null};
-function setMark(name, m, opts = {}) {
-  const k = repoKey(name); const prev = S.marks[k];
-  const clear = prev && prev.m === m && !opts.force;
-  const label = clear ? `Cleared the mark on ${name}` : `Marked ${name} ${MARK[m].label.toLowerCase()}`;
-  advanceBeforeMark([name]);
-  doAction(label, () => { if (clear) delete S.marks[k]; else S.marks[k] = {m, at: new Date().toISOString(), name}; },
-    () => { if (prev) S.marks[k] = prev; else delete S.marks[k]; });
+/* Discoveries: list + reading pane; one click or one key per mark; a note per repo; bulk mark; filters; add to idea. */
+const TODAY_UI = {sel: null, checked: new Set(), filter: 'all', withTried: false, kind: '', lang: '', day: null, page: [], query: '', route: null};
+/* Set one axis of some repos. Undo and a failed save put back that axis only, and only where it still
+   holds what was set here, so neither can overwrite a later change. */
+function changeMarks(names, axis, value, label) {
+  const changes = names.map(name => ({name, key: repoKey(name), before: axisOf(S.marks, repoKey(name), axis)}))
+    .filter(c => c.before !== value);
+  if (!changes.length) { toast('No change: that is already set', null); render(); return; }
+
+  const listBefore = ROUTE.place === 'today' ? todayList() : [];
+  const selected = TODAY_UI.sel;
+  let successor;
+  const backToRow = c => { if (c.name === selected && TODAY_UI.sel === successor) TODAY_UI.sel = selected; };
+  doAction(label, () => {
+    const stamp = axis === 'note' ? {} : {at: new Date().toISOString()};
+    changes.forEach(c => setAxis(S.marks, c.key, axis, value, {name: c.name, ...stamp}));
+    keepPlace(listBefore);
+    successor = TODAY_UI.sel;
+    changes.forEach(c => MARK_FAILED.set(c.key + '|' + axis, unsaved => {
+      if (axis === 'note' && !NOTE_DRAFTS.has(c.key)) NOTE_DRAFTS.set(c.key, unsaved);
+      backToRow(c);
+    }));
+  }, () => {
+    const current = changes.filter(c => axisOf(S.marks, c.key, axis) === value);
+    current.forEach(c => {
+      MARK_FAILED.delete(c.key + '|' + axis);
+      setAxis(S.marks, c.key, axis, c.before, {name: c.name});
+      backToRow(c);
+    });
+    return current.length > 0;
+  });
 }
-function bulkMark(names, m) {
-  advanceBeforeMark(names);
-  const prev = names.map(nm => [repoKey(nm), S.marks[repoKey(nm)]]);
-  doAction(`Marked ${plural(names.length, 'find')} ${MARK[m].label.toLowerCase()}`, () => { names.forEach(nm => { S.marks[repoKey(nm)] = {m, at: new Date().toISOString(), name: nm}; }); TODAY_UI.checked.clear(); },
-    () => { prev.forEach(([k, v]) => { if (v) S.marks[k] = v; else delete S.marks[k]; }); });
+/* A click on a mark that is set clears it; {on: true} only ever sets it. */
+function setMark(name, id, opts = {}) {
+  const mark = MARK[id]; const on = opts.on || !isMarked(name, mark);
+  changeMarks([name], mark.axis, on ? mark.value : BLANK_MARKS[mark.axis],
+    on ? `Marked ${name} ${mark.label.toLowerCase()}` : `Cleared ${mark.label.toLowerCase()} on ${name}`);
 }
+/* Ten Verdicts within ten seconds read as a bulk write, and learning then refuses every mark. */
+const BULK_VERDICT_MAX = 9;
+const BULK_VERDICT_WHY = `Useful and Not for me can be set on ${BULK_VERDICT_MAX} repos at once at most: more would look like a bulk write, and learning would stop using your marks.`;
+function bulkMark(names, id) {
+  const mark = MARK[id];
+  if (mark.axis === 'verdict' && names.length > BULK_VERDICT_MAX) { toast(BULK_VERDICT_WHY, null); return; }
+  TODAY_UI.checked.clear();
+  changeMarks(names, mark.axis, mark.value, `Marked ${plural(names.length, 'find')} ${mark.label.toLowerCase()}`);
+}
+/* The marks and the note of one repo, on Discoveries and on its library page. */
+function markBar(name, showKeys) {
+  const button = x => { const on = isMarked(name, x); return `<button class="markbtn" data-act="mark" data-m="${x.id}" data-name="${attr(name)}" aria-pressed="${on}" ${showKeys ? `aria-keyshortcuts="${x.key}" title="Key ${x.key}"` : ''}>${showKeys ? `<kbd class="key" aria-hidden="true">${x.key}</kbd>` : ''}${icon(x.icon)}<span>${x.label}</span>${on ? `<span class="chosen">${icon('check')}<span class="sr-only">chosen</span></span>` : ''}</button>`; };
+  const group = (label, marks) => `<div class="markbar" role="group" aria-label="${label}">${marks.map(button).join('')}</div>`;
+  return `<div class="markhead"><h2>Your marks</h2>${tip('marks')}<span class="muted small">One Verdict per repo, and any of the switches below it. Click a mark again to clear it.</span></div>
+    ${group('Verdict', MARKS.filter(x => x.axis === 'verdict'))}${group('Switches', MARKS.filter(x => x.axis !== 'verdict'))}`;
+}
+const NOTE_MAX = 2000;
+function noteEditor(name) {
+  const text = NOTE_DRAFTS.get(repoKey(name)) ?? marksOf(name).note;
+  return `<form class="repo-note" data-submit="repo-note" data-name="${attr(name)}"><label class="field" for="repo-note">Your note</label>
+    <textarea class="input" id="repo-note" rows="2" maxlength="${NOTE_MAX}" data-input="repo-note" data-name="${attr(name)}" placeholder="Anything to remember about this repo">${esc(text)}</textarea>
+    <div class="actions"><button class="btn sm" type="submit">${icon('save')}Save note</button><span class="muted small">Private: never sent to the agent.</span></div></form>`;
+}
+/* The same tidying as the server's, so what was sent compares equal to what comes back. */
+function normalizeNote(text) {
+  return text.replace(/\r\n?/g, '\n').replace(/[^\P{Cc}\n\t]|\p{Cs}/gu, '').trim().slice(0, NOTE_MAX).trimEnd();
+}
+INP['repo-note'] = el => {
+  const key = repoKey(el.dataset.name);
+  if (el.value === marksOf(key).note) NOTE_DRAFTS.delete(key); else NOTE_DRAFTS.set(key, el.value);
+};
+SUB['repo-note'] = form => {
+  const name = form.dataset.name; const text = normalizeNote(form.querySelector('textarea').value);
+  NOTE_DRAFTS.delete(repoKey(name));
+  changeMarks([name], 'note', text, `${text ? 'Saved' : 'Cleared'} the note on ${name}`);
+};
 const scanDays = Object.keys(D.finds).sort();
 const firstSeen = new Map();
 for (const day of scanDays) for (const f of D.finds[day]) {
@@ -21,7 +79,7 @@ for (const day of scanDays) for (const f of D.finds[day]) {
   if (!firstSeen.has(key)) firstSeen.set(key, day);
 }
 const latestScan = scanDays[scanDays.length - 1] || D.today;
-const discoveryViews = {new: 'New discoveries', queue: 'Review queue', all: 'All discoveries'};
+const discoveryViews = {new: 'New discoveries', queue: 'Review queue', want: 'Want to try', all: 'All discoveries'};
 // Stable passes round-robin owners, then languages, without crossing a date or score boundary.
 function spreadTies(rows, group) {
   const counts = new Map();
@@ -44,8 +102,15 @@ function discoveryRows(days) {
   return list;
 }
 const discoveryHistory = discoveryRows([...scanDays].reverse());
+const discoveryKeys = new Set(discoveryHistory.map(f => repoKey(f.full_name)));
+/* Everything wanted, including repos marked from the library or the command line that no scan listed. */
+function wantedRows(withTried) {
+  const elsewhere = Object.entries(S.marks).filter(([key]) => !discoveryKeys.has(key)).map(([key, m]) => repo(key) || {full_name: m.name});
+  return discoveryHistory.concat(elsewhere).filter(f => { const m = marksOf(f.full_name); return m.want && (withTried || !m.tried); });
+}
 function discoveries(view, day) {
-  if (view === 'queue') return discoveryHistory.filter(f => !markOf(f.full_name));
+  if (view === 'queue') return discoveryHistory.filter(f => needsReview(f.full_name));
+  if (view === 'want') return wantedRows(TODAY_UI.withTried);
   if (!day) return discoveryHistory;
   if (view === 'new' && day === latestScan) return discoveryHistory.filter(f => f.first === day);
   const rows = discoveryRows([day]);
@@ -64,28 +129,36 @@ function todayList(all = discoveries(TODAY_UI.view, TODAY_UI.day)) {
     return terms.every(term => text.includes(term));
   });
 }
-// Choose the successor before doAction re-renders and removes marked rows.
-function advanceBeforeMark(names) {
-  if (ROUTE.place !== 'today' || !names.includes(TODAY_UI.sel) || markOf(TODAY_UI.sel)) return;
-  const list = todayList(); const i = list.findIndex(f => f.full_name === TODAY_UI.sel);
-  const skip = new Set(names);
-  const eligible = f => !skip.has(f.full_name) && !markOf(f.full_name);
-  const next = list.slice(i + 1).find(eligible) || list.find(eligible);
-  if (next) TODAY_UI.sel = next.full_name;
+/* The selected row stays selected unless the change took it out of the list. Then the next row below it
+   that is still listed takes over, or the first row when none is left below. */
+function keepPlace(listBefore) {
+  const listed = todayList(); const names = new Set(listed.map(f => f.full_name));
+  const at = listBefore.findIndex(f => f.full_name === TODAY_UI.sel);
+  if (at < 0 || names.has(TODAY_UI.sel)) return;
+  const next = listBefore.slice(at + 1).find(f => names.has(f.full_name)) || listed[0];
+  TODAY_UI.sel = next?.full_name;
 }
 function revealSelection() {
   $('.today .row[aria-selected=true]')?.scrollIntoView({block: 'nearest'});
 }
 const TODAY_PAGE = 150;
+const viewHelp = {
+  new: 'First seen in this scan, compared with earlier saved scans.',
+  queue: 'Repos from all scans with no Verdict that you did not already know. Give a Verdict to move on.',
+  want: 'What you set aside to try, from every scan and your library. Tried repos leave the list.',
+  all: 'One entry per repo, newest discoveries first.',
+};
+const emptyView = {queue: 'Review queue is empty.', want: 'Nothing to try yet. Press 3 on a repo to add it here.'};
 VIEWS.today = {
   crumbs(r) { const day = r.q.get('day'); return scanDays.includes(day) && day !== latestScan ? [{label: fdate(day), href: '#/today?day=' + day}] : []; },
   render(r) {
     const qsel = r.q.get('sel');
-    const view = ['queue', 'all', 'new'].includes(r.q.get('view')) ? r.q.get('view') : qsel ? 'all' : 'new';
-    const day = view !== 'queue' && scanDays.includes(r.q.get('day')) ? r.q.get('day') : view === 'new' ? latestScan : null;
+    const view = Object.hasOwn(discoveryViews, r.q.get('view')) ? r.q.get('view') : qsel ? 'all' : 'new';
+    const byDay = view === 'new' || view === 'all'; // the other two views cover every scan
+    const day = byDay && scanDays.includes(r.q.get('day')) ? r.q.get('day') : view === 'new' ? latestScan : null;
     const route = r.q.toString();
     if (route !== TODAY_UI.route) {
-      Object.assign(TODAY_UI, {day, view, route, query: r.q.get('q') || '', sel: qsel, filter: 'all', lang: '', kind: ''});
+      Object.assign(TODAY_UI, {day, view, route, query: r.q.get('q') || '', sel: qsel, filter: 'all', withTried: false, lang: '', kind: ''});
       TODAY_UI.checked.clear();
     }
     const all = discoveries(view, day); const list = todayList(all);
@@ -97,7 +170,7 @@ VIEWS.today = {
     TODAY_UI.sel = selected?.full_name;
     TODAY_UI.page = shown;
     TODAY_UI.checked = new Set(shown.filter(f => TODAY_UI.checked.has(f.full_name)).map(f => f.full_name));
-    const marked = view === 'queue' ? 0 : all.filter(f => markOf(f.full_name)).length;
+    const marked = !byDay ? 0 : all.filter(f => markOf(f.full_name)).length;
     const kinds = [...new Set(all.map(f => f.classification).concat(TODAY_UI.kind).filter(Boolean))];
     const langs = [...new Set(all.map(f => f.language || 'unknown').concat(TODAY_UI.lang).filter(Boolean))].sort();
     const checked = [...TODAY_UI.checked];
@@ -108,11 +181,12 @@ VIEWS.today = {
             ${Object.entries(discoveryViews).map(([id, label]) => `<a class="btn sm ${view === id ? 'primary' : 'ghost'}" href="#/today?view=${id}" ${view === id ? 'aria-current="page"' : ''}>${label}</a>`).join('')}
           </div>
           <div class="actions"><h1 style="flex:1">${discoveryViews[view]}</h1>
-            ${view === 'queue' ? '' : `<select class="input" data-change="today-day" aria-label="Which day">${view === 'all' ? '<option value="">All scans</option>' : ''}${[...scanDays].reverse().map(d => `<option value="${d}" ${d === day ? 'selected' : ''}>${d === latestScan ? 'Latest, ' : ''}${fdate(d)}</option>`).join('')}</select>`}</div>
-          <p class="help-line">${view === 'new' ? 'First seen in this scan, compared with earlier saved scans.' : view === 'queue' ? 'Unmarked repos from all scans. Mark one to move on.' : 'One entry per repo, newest discoveries first.'}</p>
+            ${!byDay ? '' : `<select class="input" data-change="today-day" aria-label="Which day">${view === 'all' ? '<option value="">All scans</option>' : ''}${[...scanDays].reverse().map(d => `<option value="${d}" ${d === day ? 'selected' : ''}>${d === latestScan ? 'Latest, ' : ''}${fdate(d)}</option>`).join('')}</select>`}</div>
+          <p class="help-line">${viewHelp[view]}</p>
           <div class="actions">
             <input type="search" id="today-search" class="input" style="flex:1;min-width:160px" data-input="today-search" value="${attr(TODAY_UI.query)}" aria-label="Search discoveries" placeholder="Search repos, descriptions, topics">
-            ${view === 'queue' ? '' : `<div class="seg" style="flex-wrap:wrap" role="tablist" aria-label="Show">${[['all', 'All', all.length], ['unmarked', 'Not marked', all.length - marked], ['marked', 'Marked', marked]].map(([id, l, c]) => `<button role="tab" aria-selected="${TODAY_UI.filter === id}" data-act="today-filter" data-f="${id}">${labelCount(l, c)}</button>`).join('')}</div>`}
+            ${view === 'want' ? `<label class="actions small"><input type="checkbox" data-change="today-tried" ${TODAY_UI.withTried ? 'checked' : ''}> Include tried</label>` : ''}
+            ${!byDay ? '' : `<div class="seg" style="flex-wrap:wrap" role="tablist" aria-label="Show">${[['all', 'All', all.length], ['unmarked', 'Not marked', all.length - marked], ['marked', 'Marked', marked]].map(([id, l, c]) => `<button role="tab" aria-selected="${TODAY_UI.filter === id}" data-act="today-filter" data-f="${id}">${labelCount(l, c)}</button>`).join('')}</div>`}
             </div><div class="actions" style="margin-top:8px"><select class="input" data-change="today-kind" aria-label="Filter by kind" style="flex:1"><option value="">Any kind</option>${kinds.map(k => `<option value="${attr(k)}" ${TODAY_UI.kind === k ? 'selected' : ''}>${esc(classWord(k))}</option>`).join('')}</select>
             <select class="input" data-change="today-lang" aria-label="Filter by language" style="flex:1"><option value="">Any language</option>${langs.map(k => `<option ${TODAY_UI.lang === k ? 'selected' : ''}>${esc(k)}</option>`).join('')}</select>
           </div>
@@ -123,19 +197,19 @@ VIEWS.today = {
           <button class="btn sm" data-act="today-next" ${start + shown.length < list.length ? '' : 'disabled'}>Next</button>
         </div>
         ${checked.length ? `<div class="bulkbar" role="toolbar" aria-label="Selected finds"><span class="n">${checked.length} ticked</span>
-          ${MARKS.map(m => `<button class="btn sm" data-act="today-bulk" data-m="${m.id}">${icon(m.icon)}${m.label}</button>`).join('')}
+          ${MARKS.map(m => `<button class="btn sm" data-act="today-bulk" data-m="${m.id}" ${m.axis === 'verdict' && checked.length > BULK_VERDICT_MAX ? `disabled title="${attr(BULK_VERDICT_WHY)}"` : ''}>${icon(m.icon)}${m.label}</button>`).join('')}
           <button class="btn sm" data-act="today-compare" ${checked.length < 2 || checked.length > 4 ? 'disabled title="Tick 2 to 4 finds to compare"' : ''}>${icon('compare')}Compare</button>
           <button class="btn sm" data-act="today-collect-sel">${icon('folderplus')}Add to collection</button>
           <button class="btn ghost sm" data-act="today-clear">Clear</button></div>`
-          : `<div class="bulkbar"><span class="muted small" style="flex:1">Tick to mark, compare or collect.</span><button class="btn ghost sm" data-act="today-select-unmarked">Tick unmarked on page</button></div>`}
+          : `<div class="bulkbar"><span class="muted small" style="flex:1">Tick to mark, compare or collect.</span><button class="btn ghost sm" data-act="today-select-unmarked">Tick unreviewed on page</button></div>`}
         <div class="list-body" data-scroll="todaylist-${start}" role="listbox" aria-label="Finds">
-          ${shown.length ? shown.map(f => { const m = markOf(f.full_name); return `<div class="row tall" role="option" aria-selected="${f.full_name === TODAY_UI.sel}" data-act="today-sel" data-name="${attr(f.full_name)}" id="find-${f.pos}">
+          ${shown.length ? shown.map(f => `<div class="row tall" role="option" aria-selected="${f.full_name === TODAY_UI.sel}" data-act="today-sel" data-name="${attr(f.full_name)}" id="find-${f.pos}">
             <label class="check" title="Tick"><input type="checkbox" data-change="today-check" data-name="${attr(f.full_name)}" ${TODAY_UI.checked.has(f.full_name) ? 'checked' : ''} aria-label="Select ${attr(f.full_name)}"></label>
             <span class="rk">${f.pos}</span>
             <div class="main"><div class="t" data-peek="${attr(f.full_name)}">${esc(f.full_name)}</div><div class="d" data-clamp>${esc(f.description || '')}</div></div>
-            <div style="display:flex;flex-direction:column;align-items:flex-end;gap:2px"><span class="meta">${stackPoints(f)}</span><span class="meta">${f.stars != null ? n(f.stars) + ' stars' : ''}</span>${m ? `<span class="mark-word ${m}">${icon(MARK[m].icon)}${MARK[m].label}</span>` : ''}</div></div>`; }).join('')
-            : `<p class="muted" style="padding:12px">${!all.length ? view === 'queue' ? 'Review queue is empty.' : 'No discoveries in this view.' : 'No discoveries match these filters.'}
-              ${all.length || (view === 'queue' && (TODAY_UI.lang || TODAY_UI.kind)) ? '<button class="btn sm" data-act="today-reset">Clear filters</button>' : ''}</p>`}
+            <div style="display:flex;flex-direction:column;align-items:flex-end;gap:2px"><span class="meta">${stackPoints(f)}</span><span class="meta">${f.stars != null ? n(f.stars) + ' stars' : ''}</span>${markBadges(f.full_name)}</div></div>`).join('')
+            : `<p class="muted" style="padding:12px">${!all.length ? emptyView[view] || 'No discoveries in this view.' : 'No discoveries match these filters.'}
+              ${all.length || (!byDay && (TODAY_UI.lang || TODAY_UI.kind)) ? '<button class="btn sm" data-act="today-reset">Clear filters</button>' : ''}</p>`}
         </div>
       </div>
       <div class="pane" data-scroll="todaypane-${attr(TODAY_UI.sel)}">${findPane(selected, list.length)}</div></div>`;
@@ -146,7 +220,7 @@ function stackPoints(f) {
 }
 function findPane(row, total) {
   if (!row) return '<p class="muted">Pick a find on the left.</p>';
-  const name = row.full_name; const m = markOf(name);
+  const name = row.full_name;
   const f = {...repo(name), ...row};
   const text = repoText(f);
   const hits = interestHits(text); const ideas = ideaMatches(text); const slug = mainSlug(f);
@@ -156,9 +230,9 @@ function findPane(row, total) {
     <h1 style="margin:2px 0 6px">${esc(f.full_name)}</h1>
     <p class="prose" style="margin:0">${esc(f.description || 'No description.')}</p></div>
   <div style="max-width:780px">
-    <div class="markhead"><h2>Your mark</h2>${tip('marks')}<span class="muted small">One mark per repo. Pick another to change it, or the same one again to clear it.</span></div>
-    <div class="markbar" role="group" aria-label="Mark this find">${MARKS.map(x => `<button class="markbtn" data-act="mark" data-m="${x.id}" data-name="${attr(name)}" aria-pressed="${m === x.id}" aria-keyshortcuts="${x.key}" title="Key ${x.key}"><kbd class="key" aria-hidden="true">${x.key}</kbd>${icon(x.icon)}<span>${x.label}</span>${m === x.id ? `<span class="chosen">${icon('check')}<span class="sr-only">chosen</span></span>` : ''}</button>`).join('')}</div>
-    <p class="muted small" style="margin:-8px 0 16px">Keys 1 to 4 mark the selected find. ${m ? `Marked ${esc(MARK[m].label.toLowerCase())}.` : 'Not marked yet.'}</p>
+    ${markBar(name, true)}
+    <p class="muted small" style="margin:0 0 16px">Keys 1 to 5 mark the selected find. ${esc(markWords(name))}.</p>
+    ${noteEditor(name)}
     <div class="actions" style="margin-bottom:20px">
       <button class="btn" data-act="add-idea" data-name="${attr(name)}">${icon('ideas')}Add to idea</button>
       <button class="btn" data-act="collect-repo" data-name="${attr(name)}">${icon('folderplus')}Add to collection</button>
@@ -190,6 +264,7 @@ ACT['today-prev'] = () => changePage(-1);
 INP['today-search'] = el => { TODAY_UI.query = el.value; render(); };
 ACT['today-reset'] = () => { Object.assign(TODAY_UI, {sel: null, filter: 'all', kind: '', lang: '', query: ''}); render(); };
 CHG['today-kind'] = el => { TODAY_UI.kind = el.value; render(); };
+CHG['today-tried'] = el => { TODAY_UI.withTried = el.checked; render(); };
 CHG['today-lang'] = el => { TODAY_UI.lang = el.value; render(); };
 CHG['today-day'] = el => {
   const q = new URLSearchParams({view: TODAY_UI.view});
@@ -202,7 +277,7 @@ ACT['today-bulk'] = el => bulkMark([...TODAY_UI.checked], el.dataset.m);
 ACT['today-compare'] = () => openCompare([...TODAY_UI.checked]);
 ACT['today-collect-sel'] = () => openCollectPicker([...TODAY_UI.checked].map(x => ({kind: 'repo', id: x})));
 ACT['today-clear'] = () => { TODAY_UI.checked.clear(); render(); };
-ACT['today-select-unmarked'] = () => { TODAY_UI.page.filter(f => !markOf(f.full_name)).forEach(f => TODAY_UI.checked.add(f.full_name)); render(); };
+ACT['today-select-unmarked'] = () => { TODAY_UI.page.filter(f => needsReview(f.full_name)).forEach(f => TODAY_UI.checked.add(f.full_name)); render(); };
 ACT['add-idea'] = el => openIdeaPicker([el.dataset.name]);
 ACT['collect-repo'] = el => openCollectPicker([{kind: 'repo', id: el.dataset.name}]);
 ACT['ask-repo'] = el => { AGENT.scope = {kind: 'repo', id: el.dataset.name}; toggleAgent(true); };
@@ -212,8 +287,10 @@ PLACE_KEYDOWN.today = e => {
     const list = todayList(); const i = list.findIndex(f => f.full_name === TODAY_UI.sel);
     e.preventDefault(); const nx = list[i + (k === 'j' || k === 'arrowdown' ? 1 : -1)];
     if (nx) { TODAY_UI.sel = nx.full_name; render(); revealSelection(); }
-  } else if (['1', '2', '3', '4'].includes(k) && TODAY_UI.sel) {
-    e.preventDefault(); setMark(TODAY_UI.sel, MARKS[+k - 1].id, {force: true}); revealSelection();
+  } else if (MARKS.some(m => m.key === k) && TODAY_UI.sel) {
+    const mark = MARKS.find(m => m.key === k);
+    // A Verdict key pressed twice still means that Verdict; the switches turn on and off.
+    e.preventDefault(); setMark(TODAY_UI.sel, mark.id, {on: mark.axis === 'verdict'}); revealSelection();
   }
   else if (k === 'x' && TODAY_UI.sel) { if (TODAY_UI.checked.has(TODAY_UI.sel)) TODAY_UI.checked.delete(TODAY_UI.sel); else TODAY_UI.checked.add(TODAY_UI.sel); render(); }
   else if (k === 'c') { openCompare([...TODAY_UI.checked]); }

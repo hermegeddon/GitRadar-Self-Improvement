@@ -248,13 +248,21 @@ class MarkTests(StudioCase):
         events = self.radar.read_outcomes()
         self.assertEqual([(e["finding"], e["state"], e["source"]) for e in events],
                          [("owner/repo1", "irrelevant", "studio")])
-        self.assertEqual(self.studio.data()["marks"]["owner/repo1"]["m"], "notforme")
+        self.assertEqual(self.studio.data()["marks"]["owner/repo1"], answer["record"])
+        self.assertEqual(answer["record"]["verdict"], "irrelevant")
 
-    def test_changing_a_mark_takes_back_the_old_one(self):
+    def test_changing_a_mark_on_another_axis_keeps_the_verdict(self):
+        # An older page sends the mark it replaces as undo. Tried does not replace a verdict.
         self.studio.mark("owner/repo1", "useful")
         answer = self.studio.mark("owner/repo1", "tried", undo_of="useful")
         self.assertEqual(answer["mark"], "tried")
-        self.assertEqual([e["state"] for e in self.radar.read_outcomes()], ["tried"])
+        self.assertEqual((answer["record"]["verdict"], answer["record"]["tried"]), ("useful", True))
+        self.assertEqual({e["state"] for e in self.radar.read_outcomes()}, {"useful", "tried"})
+
+    def test_changing_the_verdict_takes_back_the_old_one(self):
+        self.studio.mark("owner/repo1", "useful")
+        self.studio.mark("owner/repo1", "notforme", undo_of="useful")
+        self.assertEqual([e["state"] for e in self.radar.read_outcomes()], ["irrelevant"])
 
     def test_clearing_a_mark_leaves_nothing_behind(self):
         self.studio.mark("owner/repo1", "known")

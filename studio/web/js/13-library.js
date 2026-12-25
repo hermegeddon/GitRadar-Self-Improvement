@@ -107,7 +107,7 @@ function repoPage(name) {
   return repoDetail(r, null, null);
 }
 function repoDetail(r, p, twin) {
-  const name = r.full_name; const m = markOf(name);
+  const name = r.full_name;
   const cols = inCollections('repo', name); const ideas = allIdeas().filter(i => ideaEvidence(i).some(e => repoKey(e.name) === repoKey(name)));
   const tags = p ? pageTags(p) : [];
   const merged = p ? ((S.lib[p.slug] || {}).mergedFrom || []).concat(p.merged_from || []) : [];
@@ -118,7 +118,7 @@ function repoDetail(r, p, twin) {
     <div style="display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:32px">
       <div>
         <section class="section"><h2 style="margin-bottom:6px">Why it matters</h2><p class="prose" style="margin:0">${esc((p && p.why) || pickedBecause(r))}</p></section>
-        <section class="section"><div class="markhead"><h2>Your mark</h2>${tip('marks')}<span class="muted small">One mark per repo. Pick another to change it, or the same one again to clear it.</span></div><div class="markbar" style="margin:0" role="group" aria-label="Mark this repo">${MARKS.map(x => `<button class="markbtn" data-act="mark" data-m="${x.id}" data-name="${attr(name)}" aria-pressed="${m === x.id}">${icon(x.icon)}<span>${x.label}</span>${m === x.id ? `<span class="chosen">${icon('check')}<span class="sr-only">chosen</span></span>` : ''}</button>`).join('')}</div></section>
+        <section class="section">${markBar(name)}${noteEditor(name)}</section>
         <section class="section"><h2 style="margin-bottom:8px">Use it</h2><div class="actions">
           <button class="btn" data-act="add-idea" data-name="${attr(name)}">${icon('ideas')}Add to idea</button><button class="btn" data-act="collect-repo" data-name="${attr(name)}">${icon('folderplus')}Add to collection</button>
           <button class="btn" data-act="compare-with" data-name="${attr(name)}">${icon('compare')}Compare with...</button></div>

@@ -20,6 +20,7 @@ v4.1.0 — Dual-mode, pushed_at tracking, trending as primary source.
 """
 
 import collections
+import contextlib
 import copy
 import difflib
 import hashlib
@@ -34,6 +35,7 @@ import tempfile
 import threading
 import uuid
 import time
+import unicodedata
 import fcntl
 import urllib.error
 import urllib.parse
@@ -1985,6 +1987,8 @@ def recheck_tracked(budget=None, fetch=None, identities=None):
 
 OUTCOMES_FILE = os.path.join(DATA_DIR, "outcomes.json")
 OUTCOME_STATES = ("irrelevant", "already-known", "investigate", "tried", "useful")
+VERDICT_STATES = ("useful", "irrelevant")  # one at most per repo; the other states are independent toggles
+OUTCOME_NOTE_MAX_CHARS = 2000
 
 METRIC_LABEL_NOTE = (
     "filter_accepted counts findings that passed filtering; it is not a "
@@ -2011,32 +2015,103 @@ def load_outcomes():
         return {"schema": 1, "events": {}}
 
 
-def record_outcome(finding, state, note=None, source="local"):
-    """Record one outcome per (finding, state), deduplicated."""
-    if state not in OUTCOME_STATES:
-        raise ValueError(f"unknown outcome state {state!r}; expected one of {OUTCOME_STATES}")
+class OutcomesUnreadable(Exception):
+    """The marks file is there but cannot be trusted, so a write must leave it alone."""
+
+
+def load_outcomes_strict():
+    """The marks file for a write: a missing file is empty, a damaged one is refused.
+
+    load_outcomes() reads a damaged file as empty, which is fine for a report. A write that did the
+    same would replace every recorded mark with the one being saved.
+    """
+    try:
+        with open(OUTCOMES_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return {"schema": 1, "events": {}}
+    except (OSError, ValueError) as error:
+        raise OutcomesUnreadable(f"{OUTCOMES_FILE} cannot be read, so nothing was changed: {error}") from error
+    sections = (data.get("events"), data.get("notes", {})) if isinstance(data, dict) else (None,)
+    if not all(isinstance(section, dict) and all(isinstance(entry, dict) for entry in section.values())
+               for section in sections):
+        raise OutcomesUnreadable(f"{OUTCOMES_FILE} does not hold marks, so nothing was changed")
+    return data
+
+
+@contextlib.contextmanager
+def _outcomes_edit():
+    """One change to the marks file: loaded, edited and published once under a single lock."""
+    with StateLock():
+        data = load_outcomes_strict()
+        before = copy.deepcopy(data)
+        yield data
+        if data != before:
+            atomic_write_json(OUTCOMES_FILE, data)
+
+
+def _outcome_stamp(now=None):
+    if isinstance(now, str):
+        return now
+    return (now or datetime.now(timezone.utc)).isoformat().replace("+00:00", "Z")
+
+
+def _outcome_identity(finding):
     ident = finding_identity(finding)
     if not ident:
         raise ValueError("finding identity must be non-empty")
+    return ident
+
+
+def _check_outcome_state(state):
+    if state not in OUTCOME_STATES:
+        raise ValueError(f"unknown outcome state {state!r}; expected one of {OUTCOME_STATES}")
+
+
+def _new_outcome(ident, state, source, stamp, note=""):
+    return {"finding": ident, "state": state, "count": 1, "first_at": stamp, "last_at": stamp,
+            "source": source, "note": note}
+
+
+def _count_outcome(data, ident, state, note, source, stamp):
+    """Add one record of (finding, state) to the loaded marks."""
+    events = data["events"]
     key = f"{ident}|{state}"
-    with StateLock():
-        data = load_outcomes()
-        events = data.setdefault("events", {})
-        now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-        event = events.get(key)
-        if event is None:
-            events[key] = {
-                "finding": ident, "state": state, "count": 1,
-                "first_at": now, "last_at": now, "source": source,
-                "note": note or "",
-            }
-        else:
-            event["count"] = int(event.get("count", 1)) + 1
-            event["last_at"] = now
-            if note:
-                event["note"] = note
-        atomic_write_json(OUTCOMES_FILE, data)
-        return dict(events[key])
+    event = events.get(key)
+    if event is None:
+        events[key] = _new_outcome(ident, state, source, stamp, note or "")
+        return
+    event["count"] = int(event.get("count", 1)) + 1
+    event["last_at"] = stamp
+    if note:
+        event["note"] = note
+
+
+def _put_outcome_note(data, ident, text, stamp):
+    text = normalize_outcome_note(text)
+    notes = data.setdefault("notes", {})
+    if notes.get(ident, {}).get("text") != text:
+        notes[ident] = {"text": text, "updated_at": stamp}
+
+
+def normalize_outcome_note(text):
+    """A note as it is kept: plain printable text, line breaks allowed, at most OUTCOME_NOTE_MAX_CHARS."""
+    if not isinstance(text, str):
+        raise ValueError("a note must be text")
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    # Control characters and lone surrogates would break the UTF-8 page and terminal output.
+    text = "".join(char for char in text
+                   if char in "\n\t" or unicodedata.category(char) not in ("Cc", "Cs"))
+    return text.strip()[:OUTCOME_NOTE_MAX_CHARS].rstrip()
+
+
+def record_outcome(finding, state, note=None, source="local"):
+    """Record one outcome per (finding, state), deduplicated."""
+    _check_outcome_state(state)
+    ident = _outcome_identity(finding)
+    with _outcomes_edit() as data:
+        _count_outcome(data, ident, state, note, source, _outcome_stamp())
+    return dict(data["events"][f"{ident}|{state}"])
 
 
 def withdraw_outcome(finding, state):
@@ -2045,27 +2120,174 @@ def withdraw_outcome(finding, state):
     The count drops by one and the event goes when it reaches nothing. Returns the event as it
     now stands, or None when nothing was left (or nothing was there to take back).
     """
-    if state not in OUTCOME_STATES:
-        raise ValueError(f"unknown outcome state {state!r}; expected one of {OUTCOME_STATES}")
-    ident = finding_identity(finding)
-    if not ident:
-        raise ValueError("finding identity must be non-empty")
-    key = f"{ident}|{state}"
-    with StateLock():
-        data = load_outcomes()
-        events = data.setdefault("events", {})
-        event = events.get(key)
+    _check_outcome_state(state)
+    key = f"{_outcome_identity(finding)}|{state}"
+    with _outcomes_edit() as data:
+        event = data["events"].get(key)
         if event is None:
             return None
-        count = int(event.get("count", 1)) - 1
-        if count <= 0:
-            del events[key]
-            result = None
-        else:
-            event["count"] = count
-            result = dict(event)
-        atomic_write_json(OUTCOMES_FILE, data)
-        return result
+        event["count"] = int(event.get("count", 1)) - 1
+        if event["count"] <= 0:
+            del data["events"][key]
+            return None
+        return dict(event)
+
+
+def record_mark(finding, state, note=None, source="local", now=None):
+    """Record a mark typed by hand, and return the event.
+
+    Counted like record_outcome(), but a verdict also displaces every record of the opposite one, and
+    a note (when given) becomes the repo's note. All of it is published at once.
+    """
+    _check_outcome_state(state)
+    ident = _outcome_identity(finding)
+    stamp = _outcome_stamp(now)
+    if note is not None:
+        note = normalize_outcome_note(note)
+    with _outcomes_edit() as data:
+        if state in VERDICT_STATES:
+            _drop_verdicts(data, ident, keep=state)
+        _count_outcome(data, ident, state, note, source, stamp)
+        if note is not None:
+            _put_outcome_note(data, ident, note, stamp)
+    return dict(data["events"][f"{ident}|{state}"])
+
+
+def _drop_verdicts(data, ident, keep=None):
+    for state in VERDICT_STATES:
+        if state != keep:
+            data["events"].pop(f"{ident}|{state}", None)
+
+
+def set_outcome_state(finding, state, present, source="studio", now=None):
+    """Make (finding, state) present or absent, whatever its count; return the repo's resolved marks.
+
+    Setting a state that is already there changes nothing, so a repeated request never moves its time.
+    """
+    _check_outcome_state(state)
+    ident = _outcome_identity(finding)
+    key = f"{ident}|{state}"
+    with _outcomes_edit() as data:
+        if not present:
+            data["events"].pop(key, None)
+        elif key not in data["events"]:
+            data["events"][key] = _new_outcome(ident, state, source, _outcome_stamp(now))
+    return resolve_repo_marks(data, ident)
+
+
+def set_verdict(finding, verdict, source="studio", now=None):
+    """Set the repo's one verdict ("useful", "irrelevant") or clear it (None); return its resolved marks.
+
+    The opposite verdict goes in the same publish, however often it was recorded, so no reader ever
+    sees both or neither. Toggles and notes are left alone.
+    """
+    if verdict is not None and verdict not in VERDICT_STATES:
+        raise ValueError(f"unknown verdict {verdict!r}; expected one of {VERDICT_STATES} or None")
+    ident = _outcome_identity(finding)
+    stamp = _outcome_stamp(now)
+    with _outcomes_edit() as data:
+        previous = resolve_repo_marks(data, ident)["verdict"]
+        _drop_verdicts(data, ident, keep=verdict)
+        if verdict is not None and previous != verdict:
+            event = data["events"].setdefault(f"{ident}|{verdict}", _new_outcome(ident, verdict, source, stamp))
+            # An older repo can hold both verdicts. Choosing the one that had lost is a new decision.
+            event.update(last_at=stamp, source=source)
+    return resolve_repo_marks(data, ident)
+
+
+def set_outcome_note(finding, text, now=None):
+    """Set the repo's own note, with or without marks beside it; return its resolved marks.
+
+    An empty note is kept as "" rather than removed: older events carry notes of their own, and
+    without the entry a cleared note would come back from them.
+    """
+    ident = _outcome_identity(finding)
+    with _outcomes_edit() as data:
+        _put_outcome_note(data, ident, text, _outcome_stamp(now))
+    return resolve_repo_marks(data, ident)
+
+
+# ── The current marks of a repo ──────────────────────────────────────
+
+def _outcome_time(text):
+    """A recorded time as an aware datetime; an unreadable one sorts before every real one."""
+    try:
+        when = datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+    except ValueError:
+        return datetime.min.replace(tzinfo=timezone.utc)
+    return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+
+
+def _resolve_marks(ident, events, note_entry):
+    """One repo's marks from its events, oldest first, and its entry in "notes" (None without one)."""
+    verdict_rank, verdict = None, None
+    at, note = "", ""
+    toggles = set()
+    for event in events:
+        state = event["state"]
+        recorded_at = event.get("last_at") or event.get("first_at") or ""
+        when = _outcome_time(recorded_at)
+        if not at or when >= _outcome_time(at):
+            at = recorded_at
+        note = str(event.get("note") or note)
+        if state not in VERDICT_STATES:
+            toggles.add(state)
+            continue
+        # The learner reads marks from these sources only, so between two verdicts theirs decides.
+        rank = (event.get("source") in ("idea-check", "studio"), when)
+        if verdict_rank is None or rank >= verdict_rank:
+            verdict_rank, verdict = rank, state
+    if note_entry is not None:
+        note = str(note_entry.get("text") or "")
+        at = at or (str(note_entry.get("updated_at") or "") if note else "")
+    return {"name": ident, "verdict": verdict, "want": "investigate" in toggles, "tried": "tried" in toggles,
+            "known": "already-known" in toggles, "note": note, "at": at}
+
+
+def _events_by_repo(data):
+    """{repo: its events, in the order gitradar-learn.py reads them}."""
+    rows = []
+    events = data.get("events")
+    if not isinstance(events, dict):
+        return {}
+    for key, event in events.items():
+        if not isinstance(event, dict):
+            continue
+        key_repo, _, key_state = key.rpartition("|")
+        ident = finding_identity(event.get("finding") or key_repo)
+        state = event.get("state") or key_state
+        if ident and state in OUTCOME_STATES:
+            rows.append((ident, {**event, "state": state}))
+    grouped = defaultdict(list)
+    for ident, event in sorted(rows, key=lambda row: str(row[1].get("last_at") or "")):
+        grouped[ident].append(event)
+    return grouped
+
+
+def _note_entries(data):
+    notes = data.get("notes")
+    if not isinstance(notes, dict):
+        return {}
+    return {ident: entry for ident, entry in notes.items() if isinstance(entry, dict)}
+
+
+def resolve_repo_marks(data, finding):
+    """The current marks of one repo in the loaded marks file; never changes the file.
+
+    {name, verdict: "useful" | "irrelevant" | None, want, tried, known, note, at}. A repo holding both
+    verdicts (possible before they were exclusive) reads as the learner's real_marks() reads it: the
+    newest one, and on a tie the later event.
+    """
+    ident = finding_identity(finding)
+    return _resolve_marks(ident, _events_by_repo(data).get(ident, ()), _note_entries(data).get(ident))
+
+
+def resolve_all_marks(data):
+    """{repo: its current marks} for every repo with a mark or a note."""
+    events, notes = _events_by_repo(data), _note_entries(data)
+    records = {ident: _resolve_marks(ident, events.get(ident, ()), notes.get(ident))
+               for ident in {**events, **notes}}
+    return {ident: record for ident, record in records.items() if ident in events or record["note"]}
 
 
 def read_outcomes(ident=None, state=None):
