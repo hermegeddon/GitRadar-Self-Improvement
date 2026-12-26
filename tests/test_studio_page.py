@@ -165,6 +165,27 @@ class PageTests(StudioCase):
         self.assertTrue(text.strip(), f"#/{route}: the Studio drew nothing")
         return text
 
+    def test_quarantine_hidden_on_home_and_queue_until_revealed(self):
+        import sqlite3
+        from contextlib import closing
+
+        seed_display(Path(self.data))
+        with closing(sqlite3.connect(Path(self.data, "repo-signals.sqlite"))) as db:
+            db.execute("""UPDATE repo_signals SET lineage_kind='suspected_impersonator',
+                          parent_repo='original/tool', caution_flags_json='["suspected_impersonator"]'
+                          WHERE repo_norm='owner/repo1'""")
+            db.commit()
+        self.assertNotIn("owner/repo1", self.page("home"))
+        tab = self.browser.open(f"http://127.0.0.1:{self.port}/#/today?view=queue")
+        text = self.browser.drawn(tab)
+        self.assertNotIn("owner/repo1", text)
+        self.assertIn("Show quarantined (1)", text)
+        self.browser.evaluate(tab, """document.querySelector('[data-k="quarantined"]').click()""")
+        text = self.browser.drawn(tab)
+        self.assertIn("owner/repo1", text)
+        self.assertIn("Impersonates original/tool", text)
+        self.assertIn("Quarantined impersonator", self.page("library/page/owner-repo1"))
+
     def test_signal_controls_on_discoveries_and_library(self):
         seed_display(Path(self.data))
         listing = Path(self.runs, "2026-12-10", "github-radar-repos-daily.txt")

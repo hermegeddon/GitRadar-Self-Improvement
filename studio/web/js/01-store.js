@@ -195,7 +195,18 @@ function logEvent(text, ideaId) { S.log.unshift({at: new Date().toISOString(), t
 /* ---- repos: one record per GitHub repo, joined from finds and library pages ---- */
 const REPOS = new Map();
 function repoKey(name) { return String(name || '').toLowerCase(); }
+function mergeReplacements(target, row) {
+  if (!row.replaced_repos?.length) return;
+  const items = new Map((target.replaced_repos || []).map(item => [repoKey(item.full_name), item]));
+  for (const item of row.replaced_repos) items.set(repoKey(item.full_name), item);
+  target.replaced_repos = [...items.values()];
+}
 function copySignals(target, row) {
+  mergeReplacements(target, row);
+  for (const key of ['lineage_kind', 'canonical_repo', 'canonical_display_name', 'parent_repo',
+    'parent_display_name', 'parent_stars', 'fork_count', 'post_fork_commit_days']) {
+    if (row[key] != null || target[key] == null) target[key] = row[key];
+  }
   for (const key of ['vitality_tier', 'vitality_stale', 'days_since_last_commit', 'last_commit_date',
     'commit_days_14d', 'relevance_score', 'readiness_score', 'star_farm_penalty', 'platform_fit', 'buy_in',
     'caution_flags', 'activity_kind', 'activity_changed_at', 'pitch_similarity', 'weekly_activity',
@@ -281,7 +292,14 @@ function repoHref(name) {
   const s = mainSlug(r) || (r.noRepo && r.libSlugs[0]);
   return s ? '#/library/page/' + encodeURIComponent(s) : '#/library/repo/' + r.full_name.split('/').map(encodeURIComponent).join('/');
 }
-function marksOf(name) { return S.marks[repoKey(name)] || BLANK_MARKS; }
+function marksOf(name) {
+  const key = repoKey(name);
+  if (S.marks[key]) return S.marks[key];
+  for (const alias of D.renamedAliases?.[key] || []) {
+    if (S.marks[alias]) return S.marks[alias];
+  }
+  return BLANK_MARKS;
+}
 function isMarked(name, mark) { return marksOf(name)[mark.axis] === mark.value; }
 function activeMarks(name) { return MARKS.filter(m => isMarked(name, m)); }
 /* The repo's record when it has any mark, else null; a note on its own is not a mark. */

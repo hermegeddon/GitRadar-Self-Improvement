@@ -13,6 +13,10 @@ function mostAlive(a, b) {
     || name(a).localeCompare(name(b)) || (a.slug || '').localeCompare(b.slug || '');
 }
 function matchesSignals(row, filters) {
+  if (!showingQuarantined(filters) && isQuarantined(row)) return false;
+  if (filters.lineage === 'replaced') {
+    if (!row.replaced_repos?.length) return false;
+  } else if (filters.lineage && row.lineage_kind !== filters.lineage) return false;
   if (filters.hide && row.install_status === 'installed') return false;
   if (filters.vitality && vitality(row) !== filters.vitality) return false;
   if (filters.platform && (row.platform_fit || 'unknown') !== filters.platform) return false;
@@ -26,6 +30,11 @@ function matchesSignals(row, filters) {
 }
 function signalBadges(row) {
   const labels = ['Vitality ' + vitality(row) + (row.vitality_stale ? ' (stale)' : '')];
+  const parent = row.parent_display_name || row.parent_repo;
+  if (row.lineage_kind === 'meaningful_fork' && parent) labels.push('Fork of ' + parent);
+  if (row.replaced_repos?.length) labels.push(`Canonical (${row.replaced_repos.length} replaced)`);
+  if (row.lineage_kind === 'renamed_or_transferred' && row.canonical_display_name) labels.push('Moved to ' + row.canonical_display_name);
+  if (isQuarantined(row)) labels.push('⚠ Quarantined impersonator' + (parent ? ' of ' + parent : ''));
   if (row.relevance_score != null) labels.push('Relevance ' + row.relevance_score);
   if (row.readiness_score != null) labels.push('Readiness ' + row.readiness_score);
   if (row.star_farm_penalty > 0) labels.push('⚠ Star farm penalty ' + row.star_farm_penalty);
@@ -40,7 +49,25 @@ function signalBadges(row) {
   return `<div class="signals">${labels.map(label => `<span class="chip ${label.startsWith('⚠') ? 'st-warn' : ''}">${esc(label)}</span>`).join('')}</div>`;
 }
 
+function lineageNotes(row) {
+  const parent = row.parent_display_name || row.parent_repo;
+  const notes = [];
+  if (row.replaced_repos?.length) {
+    const names = row.replaced_repos.map(x => `${x.full_name} (${x.lineage_kind.replaceAll('_', ' ')})`);
+    notes.push(`<p class="small">Replaced ${esc(names.join(', '))} with canonical upstream.</p>`);
+  }
+  if (row.lineage_kind === 'meaningful_fork' && parent) {
+    notes.push(`<p>Fork of <a href="https://github.com/${attr(parent)}" target="_blank" rel="noopener">${esc(parent)}</a></p>`);
+  }
+  if (isQuarantined(row)) {
+    notes.push(`<div class="note warn">Quarantined because the project text or activity suggests impersonation.
+      ${parent ? 'Impersonates ' + esc(parent) + '.' : ''} Verify the source before using it.</div>`);
+  }
+  return notes.join('');
+}
+
 function signalControls(view, rows, filters) {
+  const qCount = rows.filter(isQuarantined).length;
   const flags = new Set(rows.flatMap(row => row.caution_flags || []));
   if (filters.flags) flags.add(filters.flags);
   flags.delete('none');
@@ -60,6 +87,8 @@ function signalControls(view, rows, filters) {
     ${select('platform', 'Platform fit', ['windows-ok', 'linux-or-wsl', 'macos-only', 'unknown'])}
     ${select('buy', 'Buy-in', ['self-contained', 'paid-api', 'hardware', 'external-service', 'unknown'])}
     ${select('flags', 'Cautions', cautionChoices)}
+    ${select('lineage', 'Lineage', ['canonical', 'meaningful_fork', 'replaced', 'suspected_impersonator'])}
+    <label class="actions small"><input type="checkbox" data-change="signals" data-view="${view}" data-k="quarantined" ${filters.quarantined ? 'checked' : ''}> Show quarantined${qCount ? ` (${qCount})` : ''}</label>
     ${select('week', 'Weekly activity', ['any', 'substantive_update', 'minor_or_code_push', 'new'])}
     ${view === 'today' ? select('order', 'Order', ['alive'], 'Scan order') : ''}
     <label class="actions small"><input type="checkbox" data-change="signals" data-view="${view}" data-k="hide" ${filters.hide ? 'checked' : ''}> Hide installed</label>

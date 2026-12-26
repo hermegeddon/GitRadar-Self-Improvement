@@ -52,6 +52,37 @@ def seed_display(folder):
 
 
 class DisplayDataTests(unittest.TestCase):
+    def test_read_only_v1_projection_never_migrates_on_read(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "repo-signals.sqlite"
+            with closing(sqlite3.connect(path)) as db:
+                db.executescript("""PRAGMA user_version=1;
+                    CREATE TABLE repo_signals (repo_norm TEXT, vitality_tier TEXT);
+                    INSERT INTO repo_signals VALUES ('owner/repo', 'active');""")
+            before = path.read_bytes()
+            display = DisplayData({}, root)
+            row = display.fields("Owner/Repo")
+            self.assertEqual(row["vitality_tier"], "active")
+            self.assertEqual(row["star_farm_penalty"], 0.0)
+            self.assertIsNone(row["lineage_kind"])
+            self.assertEqual(path.read_bytes(), before)
+
+    def test_synthetic_card_and_missing_upstream_do_not_borrow_clone_metadata(self):
+        with tempfile.TemporaryDirectory() as root:
+            display = DisplayData({}, root)
+            row = dict(full_name="Clone/Repo", description="Copy", lineage_kind="shadow_clone",
+                       canonical_repo="source/repo", canonical_display_name="Source/Repo")
+            self.assertEqual(display.canonical_row(row)["description"], "")
+            renamed = dict(row, lineage_kind="renamed_or_transferred")
+            self.assertEqual(display.canonical_row(renamed)["description"], "Copy")
+            display.signals["source/repo"] = dict(description_text="Original", topics_json="broken", fork_count=5)
+            card = display.canonical_row(row, scorer_fn=lambda repo: {"score": 42})
+            self.assertEqual((card["description"], card["topics"], card["forks"], card["score"]),
+                             ("Original", [], 5, 42))
+            for kind in ("canonical", "meaningful_fork", "suspected_impersonator", None):
+                other = dict(row, lineage_kind=kind)
+                self.assertIs(display.canonical_row(other), other)
+
     def test_only_verified_pages_match_sidecars(self):
         with tempfile.TemporaryDirectory() as root:
             seed_display(Path(root))
@@ -116,7 +147,7 @@ class StudioDisplayTests(StudioCase):
             self.assertIsNone(row["readiness_score"])
             self.assertIsNone(row["weekly_activity"]["activity_kind"])
             json.dumps(row, allow_nan=False)
-            db.execute("PRAGMA user_version=2")
+            db.execute("PRAGMA user_version=3")
             row = self.studio.library_search("repo1")[0]
             self.assertIsNone(row["weekly_activity"])
             self.assertIsNone(row["vitality_tier"])
@@ -154,7 +185,13 @@ class IndexDisplayTests(LearnCase):
         bare = b"1. [repo] owner/repo1: >>>memory<<< store\n"
         self.assertEqual(self.search(), bare)
         seed_display(Path(self.data_dir))
+        with closing(sqlite3.connect(Path(self.data_dir, "repo-signals.sqlite"))) as db:
+            db.execute("""UPDATE repo_signals SET lineage_kind='meaningful_fork', parent_repo='source/tool'
+                          WHERE repo_norm='owner/repo1'""")
+            db.commit()
         shown = self.search().decode()
+        self.assertIn("[lineage_kind: meaningful_fork]", shown)
+        self.assertIn("[parent_repo: source/tool]", shown)
         for value in ("active", "windows-ok", "paid-api", "installed", "weekly_activity: new"):
             self.assertIn(value, shown)
         with patch.object(self.module, "learning_hook", wraps=self.module.learning_hook) as learning:

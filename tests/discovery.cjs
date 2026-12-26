@@ -12,11 +12,12 @@ const history = {
 };
 const record = (name, marks) => ({name, verdict: null, want: false, tried: false, known: false, note: '', at: '', ...marks});
 // With an api, changes are really sent to it; without one, saving does nothing.
-function app(finds = history, {api, marks = {}, library = []} = {}) {
+function app(finds = history, {api, marks = {}, library = [], renamedAliases = {}} = {}) {
   const window = {GR_ICONS: {}, addEventListener() {}, GR_DATA: {finds, today: latest, runs: [{}],
     refreshes: [], score: {}, interests: [], ideas: [], library: [], libraryTotal: 0,
     settings: {sources: [], demandSources: [], learning: {}}}};
   window.GR_DATA.library = library;
+  window.GR_DATA.renamedAliases = renamedAliases;
   window.GR_DATA.marks = Object.fromEntries(Object.entries(marks).map(([name, m]) => [name, record(name, m)]));
   const toasts = [];
   const ctx = vm.createContext({window, URLSearchParams, stubApi: api, toasts, document: {addEventListener() {}, querySelector() {return null;}}});
@@ -48,6 +49,40 @@ function app(finds = history, {api, marks = {}, library = []} = {}) {
       openCompare, openCollectPicker, agentActs, peekHtml, ACT, CHG, INP, S, placeCount, VIEWS})`, ctx);
 }
 const names = a => Array.from(a.html.matchAll(/data-act="today-sel" data-name="([^"]+)/g), m => m[1]);
+{
+  const replaced = (name, kind) => ({full_name: name, lineage_kind: kind});
+  const fork = replaced('copy/tool', 'trivial_fork');
+  const move = replaced('old/tool', 'renamed_or_transferred');
+  const canonical = {...row('source/tool'), lineage_kind: 'canonical', replaced_repos: [fork]};
+  const suspect = {...row('fake/tool', 99), lineage_kind: 'suspected_impersonator',
+    parent_repo: 'source/tool', caution_flags: ['suspected_impersonator']};
+  const finds = {[first]: [{...canonical, replaced_repos: [move, fork]}], [latest]: [canonical, suspect]};
+  const marks = {'copy/tool': {known: true}, 'old/tool': {note: 'old'}, 'fake/tool': {want: true}};
+  const renamedAliases = {'source/tool': ['old/tool']};
+  const library = [{slug: 'source-tool', title: 'source/tool', repo: 'source/tool', lineage_kind: null, tags: []}];
+  const a = app(finds, {marks, library, renamedAliases});
+  a.open('view=queue');
+  assert.deepEqual(names(a), ['source/tool']);
+  assert.equal(a.marks('source/tool').note, 'old');
+  assert.equal(a.marks('source/tool').known, false);
+  assert.equal(a.repo('source/tool').replaced_repos.length, 2);
+  assert.match(a.html, /Canonical \(2 replaced\)/);
+  assert.match(a.html, /Replaced copy\/tool \(trivial fork\), old\/tool \(renamed or transferred\) with canonical upstream/);
+  assert.match(a.html, /Show quarantined \(1\)/);
+  a.CHG.signals({dataset: {view: 'today', k: 'quarantined'}, type: 'checkbox', checked: true});
+  assert.deepEqual(names(a), ['fake/tool', 'source/tool']);
+  assert.match(a.html, /Impersonates source\/tool/);
+  a.open('view=all');
+  assert.deepEqual(names(a), ['source/tool']);
+  a.CHG.signals({dataset: {view: 'today', k: 'lineage'}, value: 'suspected_impersonator'});
+  assert.deepEqual(names(a), ['fake/tool']);
+  a.open('view=want');
+  assert.deepEqual(names(a), ['fake/tool']);
+  a.open('view=queue');
+  a.key('1');
+  assert.equal(a.marks('source/tool').verdict, 'useful');
+  assert.equal(a.marks('old/tool').verdict, null);
+}
 {
   const library = [
     {slug: 'outside-tool', title: 'Outside Tool', repo: null, desc: 'Offline editor', tags: ['text'], language: 'Rust'},

@@ -95,6 +95,7 @@ function discoveryRows(days) {
   for (const day of days) for (const f of D.finds[day] || []) {
     const key = repoKey(f.full_name);
     if (!rows.has(key)) rows.set(key, {...f, first: firstSeen.get(key)});
+    else mergeReplacements(rows.get(key), f);
   }
   const list = [...rows.values()];
   spreadTies(list, f => repoKey(f.full_name).split('/')[0]);
@@ -103,12 +104,19 @@ function discoveryRows(days) {
 }
 const discoveryHistory = discoveryRows([...scanDays].reverse());
 const discoveryKeys = new Set(discoveryHistory.map(f => repoKey(f.full_name)));
+for (const [name, aliases] of Object.entries(D.renamedAliases || {})) {
+  if (discoveryKeys.has(name)) aliases.forEach(alias => discoveryKeys.add(alias));
+}
 /* Everything wanted, including repos marked from the library or the command line that no scan listed. */
 function wantedRows(withTried) {
   const elsewhere = Object.entries(S.marks).filter(([key]) => !discoveryKeys.has(key)).map(([key, m]) => repo(key) || {full_name: m.name});
   return discoveryHistory.concat(elsewhere).filter(f => { const m = marksOf(f.full_name); return m.want && (withTried || !m.tried); });
 }
-function discoveries(view, day) {
+function isQuarantined(row) { return row.lineage_kind === 'suspected_impersonator'; }
+function showingQuarantined(filters = TODAY_UI.signals) {
+  return !!(filters.quarantined || filters.flags === 'suspected_impersonator' || filters.lineage === 'suspected_impersonator');
+}
+function discoveryScope(view, day) {
   if (view === 'queue') return discoveryHistory.filter(f => needsReview(f.full_name));
   if (view === 'want') return wantedRows(TODAY_UI.withTried);
   if (!day) return discoveryHistory;
@@ -116,10 +124,14 @@ function discoveries(view, day) {
   const rows = discoveryRows([day]);
   return view === 'new' ? rows.filter(f => f.first === day) : rows;
 }
+function discoveries(view, day, rows = discoveryScope(view, day)) {
+  return view === 'want' || showingQuarantined() ? rows : rows.filter(f => !isQuarantined(f));
+}
 function todayList(all = discoveries(TODAY_UI.view, TODAY_UI.day)) {
+  const filters = TODAY_UI.view === 'want' ? {...TODAY_UI.signals, quarantined: true} : TODAY_UI.signals;
   const terms = TODAY_UI.query.toLowerCase().split(/\s+/).filter(Boolean);
   const list = all.filter(f => {
-    if (!matchesSignals(f, TODAY_UI.signals)) return false;
+    if (!matchesSignals(f, filters)) return false;
     const m = markOf(f.full_name);
     if (TODAY_UI.filter === 'unmarked' && m) return false;
     if (TODAY_UI.filter === 'marked' && !m) return false;
@@ -163,7 +175,8 @@ VIEWS.today = {
       Object.assign(TODAY_UI, {day, view, route, signals: {}, query: r.q.get('q') || '', sel: qsel, filter: 'all', withTried: false, lang: '', kind: ''});
       TODAY_UI.checked.clear();
     }
-    const all = discoveries(view, day); const list = todayList(all);
+    const scope = discoveryScope(view, day);
+    const all = discoveries(view, day, scope); const list = todayList(all);
     const key = repoKey(TODAY_UI.sel);
     const index = Math.max(0, list.findIndex(f => repoKey(f.full_name) === key));
     const start = Math.floor(index / TODAY_PAGE) * TODAY_PAGE;
@@ -192,7 +205,7 @@ VIEWS.today = {
             </div><div class="actions" style="margin-top:8px"><select class="input" data-change="today-kind" aria-label="Filter by kind" style="flex:1"><option value="">Any kind</option>${kinds.map(k => `<option value="${attr(k)}" ${TODAY_UI.kind === k ? 'selected' : ''}>${esc(classWord(k))}</option>`).join('')}</select>
             <select class="input" data-change="today-lang" aria-label="Filter by language" style="flex:1"><option value="">Any language</option>${langs.map(k => `<option ${TODAY_UI.lang === k ? 'selected' : ''}>${esc(k)}</option>`).join('')}</select>
           </div>
-          ${signalControls('today', all, TODAY_UI.signals)}
+          ${signalControls('today', scope, TODAY_UI.signals)}
         </div>
         <div class="list-more">
           <button class="btn sm" data-act="today-prev" ${start ? '' : 'disabled'}>Previous</button>
@@ -231,7 +244,7 @@ function findPane(row, total) {
   return `<div class="pane-head"><div class="muted small">Find ${row.pos} of ${total} · First seen ${fdate(row.first)}${stackPoints(row) ? ' · ' + stackPoints(row) : ''}</div>
     ${Number.isFinite(row.original_score) ? `<div class="small ink2">Rescored with the current stack at scan time · saved score ${row.original_score.toFixed(2)}</div>` : ''}
     <h1 style="margin:2px 0 6px">${esc(f.full_name)}</h1>
-    <p class="prose" style="margin:0">${esc(f.description || 'No description.')}</p>${signalBadges(f)}</div>
+    <p class="prose" style="margin:0">${esc(f.description || 'No description.')}</p>${signalBadges(f)}${lineageNotes(f)}</div>
   <div style="max-width:780px">
     ${markBar(name, true)}
     <p class="muted small" style="margin:0 0 16px">Keys 1 to 5 mark the selected find. ${esc(markWords(name))}.</p>

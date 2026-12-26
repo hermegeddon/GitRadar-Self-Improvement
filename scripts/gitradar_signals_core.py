@@ -12,9 +12,20 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 
 
-SCHEMA = """
+SCHEMA_VERSION = 2
+V2_COLUMNS = {
+    "github_repo_id": "INTEGER", "display_name": "TEXT", "fork_count": "INTEGER",
+    "description_text": "TEXT", "language": "TEXT", "topics_json": "TEXT",
+    "lineage_kind": "TEXT", "canonical_repo": "TEXT", "canonical_display_name": "TEXT",
+    "parent_repo": "TEXT", "parent_display_name": "TEXT", "parent_stars": "INTEGER",
+    "parent_pushed_at": "TEXT", "parent_is_archived": "INTEGER", "post_fork_commit_days": "INTEGER",
+    "lineage_checked_at": "TEXT", "lineage_error": "TEXT",
+}
+V2_DEFINITIONS = ",\n    ".join(f"{name} {kind}" for name, kind in V2_COLUMNS.items())
+SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS repo_signals (
     repo_norm                   TEXT PRIMARY KEY,
+    {V2_DEFINITIONS},
     -- Shared overview metadata (GraphQL overview provides key even for library rows)
     pushed_at                   TEXT,
     head_sha                    TEXT,
@@ -101,7 +112,11 @@ CREATE TABLE IF NOT EXISTS weekly_activity (
 # Explicit ownership also keeps future curation and model columns out of writes.
 FAMILIES = {
     "overview": "pushed_at head_sha default_branch repo_created_at stars is_fork is_archived "
-                "has_license license_spdx overview_checked_at overview_error",
+                "has_license license_spdx overview_checked_at overview_error "
+                "github_repo_id display_name fork_count description_text language topics_json",
+    "lineage": "lineage_kind canonical_repo canonical_display_name parent_repo parent_display_name "
+               "parent_stars parent_pushed_at parent_is_archived post_fork_commit_days "
+               "lineage_checked_at lineage_error",
     "vitality": "vitality_tier commit_days_total commit_days_14d commit_days_30d "
                 "last_commit_date first_commit_date history_truncated author_count "
                 "vitality_checked_at vitality_error",
@@ -147,11 +162,20 @@ def open_writer(db_path, *, allow_9p_for_tests=False):
     db.row_factory = sqlite3.Row
     try:
         db.execute("PRAGMA busy_timeout=5000")
-        if db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1):
+        if db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1, SCHEMA_VERSION):
             raise ValueError("unsupported signals schema version")
         if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
             raise ValueError("signals database requires WAL")
-        db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + "\nPRAGMA user_version=1;\nCOMMIT;")
+        db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA)
+        columns = {row[1] for row in db.execute("PRAGMA table_info(repo_signals)")}
+        for name, sql_type in V2_COLUMNS.items():
+            if name not in columns:
+                db.execute(f"ALTER TABLE repo_signals ADD COLUMN {name} {sql_type}")
+        for name in ("github_repo_id", "canonical_repo"):
+            db.execute(f"CREATE INDEX IF NOT EXISTS idx_{name} ON repo_signals({name}) "
+                       f"WHERE {name} IS NOT NULL")
+        db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+        db.commit()
         return db
     except Exception:
         db.close()
@@ -167,6 +191,13 @@ def upsert_family(db, repo, family, values):
     assignments = ", ".join(f"{key}=excluded.{key}" for key in values)
     db.execute(f"INSERT INTO repo_signals (repo_norm, {columns}) VALUES (?, {params}) "
                f"ON CONFLICT(repo_norm) DO UPDATE SET {assignments}", (repo, *values.values()))
+    if (family == "overview" and values.get("github_repo_id") is not None
+            and repo_name(values.get("display_name")) == repo and not values.get("overview_error")):
+        db.execute("""UPDATE repo_signals SET lineage_kind='renamed_or_transferred',
+                      canonical_repo=?, canonical_display_name=?
+                      WHERE github_repo_id=? AND repo_norm<>?
+                      AND (overview_checked_at IS NULL OR julianday(overview_checked_at) < julianday(?))""",
+                   (repo, values["display_name"], values["github_repo_id"], repo, values.get("overview_checked_at")))
 
 
 def record_weekly(db, generation, repos, now):
@@ -197,8 +228,16 @@ def _read_map(db_path, query):
         with closing(sqlite3.connect(uri, uri=True)) as db:
             db.execute("PRAGMA query_only=ON")
             db.execute("PRAGMA busy_timeout=100")
-            if db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1):
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version not in (1, SCHEMA_VERSION):
                 return {}
+            if version == 1 and query == SIGNAL_QUERY:
+                existing = {row[1] for row in db.execute("PRAGMA table_info(repo_signals)")}
+                projection = []
+                for column in SIGNAL_COLUMNS:
+                    default = "0.0" if column == "star_farm_penalty" else "NULL"
+                    projection.append(column if column in existing else f"{default} AS {column}")
+                query = "SELECT repo_norm, " + ", ".join(projection) + " FROM repo_signals"
             db.row_factory = sqlite3.Row
             return _query_map(db, query)
     except (OSError, sqlite3.Error):
@@ -217,10 +256,50 @@ def utc_time(value):
         return None
 
 
-SIGNAL_COLUMNS = ", ".join(" ".join(FAMILIES.values()).split())
-SIGNAL_QUERY = (f"SELECT repo_norm, {SIGNAL_COLUMNS}, saturated, execution_doubt, hook, "
-                "doubt, curated_description_sha256, curated_readme_pitch_sha256, curated_at "
-                "FROM repo_signals")
+SIGNAL_COLUMNS = " ".join(FAMILIES.values()).split() + [
+    "saturated", "execution_doubt", "hook", "doubt", "curated_description_sha256",
+    "curated_readme_pitch_sha256", "curated_at",
+]
+SIGNAL_QUERY = "SELECT repo_norm, " + ", ".join(SIGNAL_COLUMNS) + " FROM repo_signals"
+COLLAPSING_KINDS = {"renamed_or_transferred", "trivial_fork", "shadow_clone"}
+
+
+def _resolve_lineage_map(rows):
+    groups = {}
+    for name, row in rows.items():
+        if row.get("github_repo_id") is not None:
+            groups.setdefault(row["github_repo_id"], []).append(name)
+
+    def priority(name):
+        row = rows[name]
+        checked = utc_time(row.get("overview_checked_at")) or datetime.min.replace(tzinfo=timezone.utc)
+        return not row.get("overview_error"), checked, repo_name(row.get("display_name")) == name
+
+    for siblings in groups.values():
+        if len(siblings) < 2:
+            continue
+        winner = max(sorted(siblings), key=priority)
+        for name in siblings:
+            if name != winner:
+                rows[name].update(lineage_kind="renamed_or_transferred", canonical_repo=winner,
+                                  canonical_display_name=rows[winner].get("display_name") or winner)
+
+    # Snapshot edges so earlier resolutions cannot bypass the hop limit or hide cycles.
+    edges = {name: (repo_name(row.get("canonical_repo")), row.get("canonical_display_name"))
+             for name, row in rows.items() if row.get("lineage_kind") in COLLAPSING_KINDS}
+    for start in edges:
+        current, visited = start, {start}
+        for _ in range(3):
+            target, display = edges.get(current, (None, None))
+            if not target:
+                break
+            if target in visited:
+                rows[start].update(lineage_kind="canonical", canonical_repo=None, canonical_display_name=None)
+                break
+            visited.add(target)
+            rows[start].update(canonical_repo=target, canonical_display_name=display or target)
+            current = target
+    return rows
 
 
 def _with_age(rows, stale_after_days, as_of):
@@ -235,7 +314,7 @@ def _with_age(rows, stale_after_days, as_of):
 
 def read_repo_signals_map(db_path, *, stale_after_days=21, as_of=None):
     """Return raw signal rows plus days_since_last_commit and vitality_stale."""
-    return _with_age(_read_map(db_path, SIGNAL_QUERY), stale_after_days, as_of)
+    return _resolve_lineage_map(_with_age(_read_map(db_path, SIGNAL_QUERY), stale_after_days, as_of))
 
 
 def load_previous(db, *, stale_after_days, as_of):
@@ -360,13 +439,214 @@ def link_count(endpoint, status, link, body):
         return None
 
 
+GENERIC_REPO_NAMES = set("""
+skills agent agents mcp cli app web docs tools prompts dotfiles core sdk bot api server client plugin
+plugins framework library demo example examples template starter awesome config utils common shared
+studio ui chat voice memory search index notes wiki dashboard monitor proxy router gateway runner worker
+scheduler pipeline cli-tool ai llm rag eval evals test tests scripts
+""".split())
+STOPWORDS = GENERIC_REPO_NAMES | set("""
+and for the from with that this your you are into using built build based easy simple fast powerful
+open source free project tool code github like new use all can its more other self hosted support
+""".split())
+ATTRIBUTION = re.compile(
+    r"\b(fork of|forked from|mirror of|cloned from|adapted from|based on)\s+"
+    r"[\x60\[]?(?:https?://github\.com/)?([\w-]+/[\w.-]+)", re.I)
+CLONE_TEMPLATE = re.compile(r"\badapted from a trending project\b", re.I)
+
+
+def post_create_commit_days(commits, created_at, today):
+    created = utc_time(created_at)
+    if not created:
+        return 0
+    return len({when.date() for commit in commits if (when := utc_time(commit.get("committedDate")))
+                and created.date() < when.date() <= today})
+
+
+def is_bot_lure(row, today):
+    owner = utc_time(row.get("owner_created_at"))
+    return (not row.get("is_fork") and not row.get("tree_truncated")
+            and owner is not None and 0 <= (today - owner.date()).days < 30
+            and row.get("owner_followers") is not None and row["owner_followers"] < 5
+            and row.get("fork_count") == 0
+            and row.get("commit_count") is not None and row["commit_count"] <= 15
+            and (row.get("stars") or 0) >= 50)
+
+
+def searchable_basename(name):
+    owner, basename = name.split("/")
+    return len(basename) >= 4 and basename not in GENERIC_REPO_NAMES and owner != basename
+
+
+def attributions(name, description, pitch):
+    for phrase, value in ATTRIBUTION.findall(f"{description or ''}\n{(pitch or '')[:400]}"):
+        target = repo_name(value.rstrip("."))
+        if not target or target == name:
+            continue
+        if phrase.lower() in ("adapted from", "based on") and target.split("/")[1] != name.split("/")[1]:
+            continue
+        yield target
+
+
+def topics_list(raw):
+    try:
+        topics = json.loads(raw) if isinstance(raw, str) else raw
+    except (ValueError, RecursionError):
+        return []
+    return [t for t in topics if isinstance(t, str)] if isinstance(topics, list) else []
+
+
+def upstream_fields(data):
+    """Normalize a GraphQL reference for comparison with stored overviews."""
+    if not isinstance(data, dict) or not repo_name(data.get("nameWithOwner")):
+        return None
+    if (type(data.get("stargazerCount", 0)) is not int
+            or type(data.get("isArchived", False)) is not bool
+            or not isinstance(data.get("description") or "", str)):
+        return None
+    branch = data.get("defaultBranchRef") or {}
+    try:
+        language = (data.get("primaryLanguage") or {}).get("name")
+        if language is not None and not isinstance(language, str):
+            return None
+        topics = [node["topic"]["name"] for node in (data.get("repositoryTopics") or {}).get("nodes", [])]
+        return {
+            "display_name": data["nameWithOwner"], "github_repo_id": data.get("databaseId"),
+            "repo_created_at": data.get("createdAt"), "pushed_at": data.get("pushedAt"),
+            "stars": data.get("stargazerCount") or 0, "is_archived": data.get("isArchived", False),
+            "head_sha": (branch.get("target") or {}).get("oid"),
+            "description_text": data.get("description"), "topics_json": json.dumps(topics),
+            "language": language,
+        }
+    except (KeyError, TypeError, AttributeError):
+        return None
+
+
+def _domain_tokens(row, basename):
+    text = " ".join([row.get("description_text") or "", *topics_list(row.get("topics_json"))])
+    return set(re.findall(r"[a-z0-9]{3,}", text.lower())) - STOPWORDS - set(re.findall(r"\w+", basename))
+
+
+def _affinity(row, upstream, basename):
+    if row.get("head_sha") and row["head_sha"] == upstream.get("head_sha"):
+        return True
+    desc = normalize_text(row.get("description_text")).lower()
+    other = normalize_text(upstream.get("description_text")).lower()
+    if desc and other and SequenceMatcher(None, desc, other, autojunk=False).ratio() >= 0.45:
+        return True
+    language = row.get("language")
+    if language is not None and (not language or language.lower() != (upstream.get("language") or "").lower()):
+        return False
+    shared = _domain_tokens(row, basename) & _domain_tokens(upstream, basename)
+    compound = len(basename) >= 8 or "-" in basename or any(c.isdigit() for c in basename)
+    return len(shared) >= (1 if compound else 2)
+
+
+def _matched_upstream(name, row, candidates, pitch, template):
+    eligible = {}
+    if isinstance(candidates, dict):
+        candidates = candidates.values()
+    for candidate in candidates:
+        if "nameWithOwner" in candidate:
+            candidate = upstream_fields(candidate)
+        if not candidate or candidate.get("overview_error"):
+            continue
+        norm = repo_name(candidate.get("display_name") or candidate.get("repo_norm"))
+        if not norm or norm == name:
+            continue
+        if row.get("github_repo_id") is not None and row["github_repo_id"] == candidate.get("github_repo_id"):
+            continue
+        eligible[norm] = candidate
+
+    for target in attributions(name, row.get("description_text"), pitch):
+        if target in eligible:
+            return eligible[target]
+    created = utc_time(row.get("repo_created_at"))
+    if not created or not searchable_basename(name):
+        return None
+    basename = name.split("/")[1]
+    threshold = max(500, 10 * max(1, row.get("stars") or 0))
+    def dominance(key):
+        return -(eligible[key].get("stars") or 0), key
+
+    for norm in sorted(eligible, key=dominance):
+        candidate = eligible[norm]
+        older = utc_time(candidate.get("repo_created_at"))
+        if (norm.split("/")[1] == basename and (candidate.get("stars") or 0) >= threshold
+                and older and (created - older).days >= 30 and (template or _affinity(row, candidate, basename))):
+            return candidate
+    return None
+
+
+def _lineage(kind, parent=None):
+    # A successful refresh must also clear obsolete parent and canonical metadata.
+    parent = parent or {}
+    display = parent.get("display_name") or parent.get("repo_norm")
+    name = repo_name(display)
+    collapse = kind in COLLAPSING_KINDS
+    return {
+        "lineage_kind": kind, "canonical_repo": name if collapse else None,
+        "canonical_display_name": display if collapse else None,
+        "parent_repo": name, "parent_display_name": display, "parent_stars": parent.get("stars"),
+        "parent_pushed_at": parent.get("pushed_at"),
+        "parent_is_archived": int(bool(parent.get("is_archived"))) if name else None,
+    }
+
+
+def classify_lineage(repo_norm, row, raw_overview, upstream_candidates, pitch_text, today):
+    display = row.get("display_name") or raw_overview.get("nameWithOwner")
+    actual = repo_name(display)
+    if actual and actual != repo_norm:
+        return dict(_lineage("renamed_or_transferred"), canonical_repo=actual, canonical_display_name=display)
+
+    stars = row.get("stars") or 0
+    days = row.get("post_fork_commit_days") or 0
+    maintained = row.get("vitality_tier") in ("active", "maintained")
+    independent = days >= 5 and maintained
+    distributed = (row.get("fork_count") or 0) >= 3 or stars >= 100
+    head = row.get("head_sha")
+    if row.get("is_fork"):
+        raw_parent = raw_overview.get("parent")
+        parent = upstream_fields(raw_parent)
+        if not parent:
+            return _lineage("canonical")
+        ancestor = upstream_fields(raw_parent.get("parent"))
+        target = parent
+        if ancestor and (parent["is_archived"] or ancestor["stars"] > parent["stars"]):
+            target = ancestor
+
+        last, pushed = utc_time(row.get("last_commit_date")), utc_time(target["pushed_at"])
+        quiet = last and pushed and (last.date() - pushed.date()).days >= 180
+        revival = (target["is_archived"] or quiet) and days >= 2 and maintained
+        peer = stars >= max(50, 0.5 * max(1, target["stars"])) and days >= 2
+        distinct = repo_norm.split("/")[1] != repo_name(target["display_name"]).split("/")[1]
+        diverged = head and head not in (parent["head_sha"], target["head_sha"])
+        if not row.get("is_archived") and diverged and (revival or peer or independent and (distributed or distinct)):
+            return _lineage("meaningful_fork", target)
+        return _lineage("trivial_fork", target)
+
+    template = CLONE_TEMPLATE.search(f"{row.get('description_text') or ''}\n{pitch_text or ''}")
+    upstream = _matched_upstream(repo_norm, row, upstream_candidates, pitch_text, template)
+    few_commits = row.get("commit_count") is not None and row["commit_count"] <= 30
+    suspicious = template or (not row.get("fork_count") and stars >= 50 and few_commits)
+    if is_bot_lure(row, today) or upstream and suspicious:
+        return _lineage("suspected_impersonator", upstream)
+    if not upstream:
+        return _lineage("canonical")
+    if not row.get("is_archived") and head and head != upstream.get("head_sha") and independent and distributed:
+        return _lineage("meaningful_fork", upstream)
+    return _lineage("shadow_clone", upstream)
+
+
 def credibility(row, today):
     """A young owner is under 30 days old. Flag over 100 stars per commit."""
+    suspect = row.get("lineage_kind") == "suspected_impersonator" or is_bot_lure(row, today)
+    partial = json.dumps(["suspected_impersonator"]) if suspect else None
     keys = ("stars", "is_archived", "is_fork", "has_license", "test_count", "tree_truncated")
     if row.get("overview_error") or any(row.get(k) is None for k in keys):
-        return None, 0.0
+        return partial, 0.0
     if row.get("vitality_error") and not row.get("vitality_tier"):
-        return None, 0.0
+        return partial, 0.0
 
     stars, commits = row["stars"], row.get("commit_count")
     no_tests = not row["tree_truncated"] and row["test_count"] == 0
@@ -375,12 +655,13 @@ def credibility(row, today):
     penalty = 25.0 if extreme else 0.0
     owner = utc_time(row.get("owner_created_at"))
     if commits is None or owner is None or row["tree_truncated"]:
-        return None, penalty
+        return partial, penalty
     evidence = {
         "no_license": not row["has_license"], "no_tests_detected": no_tests,
         "is_fork": row["is_fork"], "archived": row["is_archived"],
         "new_owner_account": 0 <= (today - owner.date()).days < 30,
         "high_star_commit_ratio": stars > 100 * max(1, commits),
+        "suspected_impersonator": suspect,
     }
     return json.dumps([flag for flag, present in evidence.items() if present]), penalty
 
@@ -524,9 +805,15 @@ def practicality(paths, topics, description, pitch):
     return platform, cost
 
 
-OVERVIEW = """createdAt pushedAt stargazerCount isFork isArchived licenseInfo { spdxId }
+PARENT_REF = """databaseId nameWithOwner createdAt pushedAt stargazerCount forkCount isArchived
+    defaultBranchRef { name target { oid } }"""
+UPSTREAM_REF = """databaseId nameWithOwner createdAt pushedAt stargazerCount forkCount isArchived
+    description primaryLanguage { name } repositoryTopics(first: 10) { nodes { topic { name } } }
+    defaultBranchRef { target { oid } }"""
+OVERVIEW = """databaseId nameWithOwner forkCount parent { %s parent { %s } }
+    createdAt pushedAt stargazerCount isFork isArchived licenseInfo { spdxId }
     defaultBranchRef { name target { oid } } description primaryLanguage { name }
-    repositoryTopics(first: 20) { nodes { topic { name } } }"""
+    repositoryTopics(first: 20) { nodes { topic { name } } }""" % (PARENT_REF, PARENT_REF)
 BATCH_SIZE = 20
 
 
@@ -552,6 +839,33 @@ class GraphQL:
             owner, repo = name.split("/")
             queries.append(f"r{i}: repository(owner: {json.dumps(owner)}, name: {json.dumps(repo)})"
                            f" {{ {fields} }}")
+        return self._aliases(selections, queries, "r", can_split)
+
+    def upstream_searches(self, basenames):
+        names = list(dict.fromkeys(basenames))
+        results = {}
+        for start in range(0, len(names), 10):
+            batch = names[start:start + 10]
+            if self.failures >= 3:
+                results.update(dict.fromkeys(batch, FetchError("GraphQL circuit open")))
+                continue
+            queries = []
+            for i, name in enumerate(batch):
+                query = json.dumps(f"{name} in:name fork:false stars:>=500")
+                queries.append(f"s{i}: search(query: {query}, type: REPOSITORY, first: 5) "
+                               f"{{ nodes {{ ... on Repository {{ {UPSTREAM_REF} }} }} }}")
+            for name, result in self._aliases(batch, queries, "s", False).items():
+                if isinstance(result, FetchError):
+                    results[name] = result
+                elif not isinstance(result.get("nodes"), list):
+                    results[name] = FetchError("invalid upstream search")
+                else:
+                    results[name] = [node for node in result["nodes"] if isinstance(node, dict)
+                                     and (norm := repo_name(node.get("nameWithOwner")))
+                                     and norm.split("/")[1] == name]
+        return results
+
+    def _aliases(self, selections, queries, prefix, can_split):
         try:
             response = self.request("query { " + " ".join(queries) + " }")
             if not isinstance(response, dict) or not isinstance(response.get("data"), dict):
@@ -573,7 +887,7 @@ class GraphQL:
                 failed.add(path[0])
         results = {}
         for i, name in enumerate(selections):
-            alias = f"r{i}"
+            alias = f"{prefix}{i}"
             data = response["data"].get(alias)
             if alias in failed or not isinstance(data, dict):
                 data = FetchError("GraphQL repository unavailable")

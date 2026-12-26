@@ -1,6 +1,8 @@
 """Daily local curation with optional, public-only research."""
 import gitradar_research as sources
 from gitradar_research import Research
+from gitradar_signals_core import (COLLAPSING_KINDS, read_repo_signals_map, repo_name,
+                                   resolve_library_repo, topics_list)
 import datetime
 import fcntl
 import hashlib
@@ -46,6 +48,66 @@ def ranking_mark(record):
     if record.get('want'):
         return 'investigate'
     return None
+
+
+def existing_library_repos(wiki, signals_map):
+    known = set()
+    for path in (wiki / 'repos').glob('*.md'):
+        if path.is_symlink():
+            raise ValueError('unexpected symlink in library')
+        with path.open(encoding='utf-8') as page:
+            if page.readline().strip() != '---':
+                continue
+            fields = {}
+            for line in page:
+                if line.strip() == '---':
+                    break
+                key, _, value = line.partition(':')
+                fields[key] = value.strip().strip('"\'')
+            else:
+                continue
+        name = resolve_library_repo(fields)
+        if name:
+            known.add(name)
+            canonical = repo_name(signals_map.get(name, {}).get('canonical_repo'))
+            if canonical:
+                known.add(canonical)
+    return known
+
+
+def canonicalize_candidates(rows, signals_map, existing_library_repos):
+    candidates = []
+    for row in rows:
+        name = row['full_name'].lower()
+        signal = signals_map.get(name, {})
+        kind = signal.get('lineage_kind')
+        if kind == 'suspected_impersonator':
+            continue
+        key = repo_name(signal.get('canonical_repo'))
+        if kind not in COLLAPSING_KINDS or not key or key == name:
+            candidates.append(row)
+            continue
+        upstream = signals_map.get(key, {})
+        if key in existing_library_repos or upstream.get('lineage_kind') == 'suspected_impersonator':
+            continue
+        renamed = kind == 'renamed_or_transferred'
+        if not renamed and (not upstream.get('description_text') or not upstream.get('language')):
+            continue
+        display = signal.get('canonical_display_name') or upstream.get('display_name')
+        fallback = row if renamed else {}
+        stars = upstream.get('stars')
+        topics = upstream.get('topics_json')
+        candidates.append(dict(
+            row, full_name=display if repo_name(display) == key else key,
+            description=upstream.get('description_text') or fallback.get('description'),
+            stars=stars if stars is not None else fallback.get('stars', 0),
+            language=upstream.get('language') or fallback.get('language'),
+            topics=topics_list(topics) if topics is not None else fallback.get('topics', []),
+            archived=bool(upstream.get('is_archived') or row.get('archived')),
+            html_url=f'https://github.com/{key}',
+        ))
+    return candidates
+
 
 
 def rank(rows, marks, known, interests):
@@ -601,10 +663,14 @@ def main():
     marks = read_marks(data/'outcomes.json')
     settings = json.loads((data/'radar-settings.json').read_text())
     rows = (r for r in json.loads(discoveries)['repos'] if r['full_name'] in names)
-    ranked = rank(rows, marks, set(), settings['scoring']['relevance_words']['high'])
     wiki = data/'library'
     if json.loads((ROOT/'config/settings.json').read_text())['index']['library_dir'] != '../data/library/repos':
         raise ValueError('library path mismatch')
+    db_path = settings.get('signals', {}).get('db_path') or 'repo-signals.sqlite'
+    signals_map = read_repo_signals_map(data / db_path)
+    known = existing_library_repos(wiki, signals_map)
+    candidates = canonicalize_candidates(rows, signals_map, known)
+    ranked = rank(candidates, marks, known, settings['scoring']['relevance_words']['high'])
     ingest(wiki, day, m['generation'], ranked)
 
 

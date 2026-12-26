@@ -120,7 +120,7 @@ function repoDetail(r, p, twin) {
   return `<div class="page"><div class="page-head"><div class="titles"><h1>${esc(name)}</h1><p class="sub">${esc(r.description || (p && p.desc) || 'No description.')}</p></div>
       <div class="actions"><button class="btn" data-act="ask-repo" data-name="${attr(id)}">${icon('agent')}Ask agent</button>
         ${r.url || !p || p.repo ? `<a class="btn ghost" href="${attr(r.url || 'https://github.com/' + name)}" target="_blank" rel="noopener">${icon('external')}${r.noRepo ? 'Open project' : 'Open on GitHub'}</a>` : ''}</div></div>
-    ${signalBadges(p || r)}
+    ${signalBadges(r)}${lineageNotes(r)}
     ${twin ? `<div class="note warn" style="margin-bottom:16px">${icon('warn')}<div class="grow"><strong>Possible duplicate.</strong> <a href="#/library/page/${encodeURIComponent(twin.slug)}">${esc(twin.file)}</a> points at the same GitHub address.</div><button class="btn sm" data-act="lib-merge" data-a="${attr(p.slug)}" data-b="${attr(twin.slug)}">${icon('merge')}Merge pages</button></div>` : ''}
     ${!p ? `<div class="note" style="margin-bottom:16px">${icon('info')}<div class="grow">This repo is not in your library yet. Each morning's finds get a library page from the librarian; this one came from ${r.findDays.length ? 'the daily finds of ' + r.findDays.map(fday).join(', ') : 'an idea check'}.</div></div>` : ''}
     <div style="display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:32px">

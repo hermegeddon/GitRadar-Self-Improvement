@@ -64,7 +64,7 @@ class StoreTests(unittest.TestCase):
 
     def test_wal_reader_sees_commit_and_computes_age_without_mutating_tier(self):
         db = self.writer()
-        for pragma, expected in (("journal_mode", "wal"), ("user_version", 1), ("busy_timeout", 5000)):
+        for pragma, expected in (("journal_mode", "wal"), ("user_version", 2), ("busy_timeout", 5000)):
             self.assertEqual(db.execute("PRAGMA " + pragma).fetchone()[0], expected)
         with db:
             core.upsert_family(db, "a/b", "vitality", {
@@ -131,6 +131,131 @@ class StoreTests(unittest.TestCase):
         with self.assertRaises(sqlite3.OperationalError):
             core.load_previous(db, stale_after_days=21, as_of=TODAY)
         self.assertEqual(core.read_repo_signals_map(self.path), {})
+
+
+    def test_v1_migration_preserves_curated_slots_and_is_repeatable(self):
+        db = sqlite3.connect(self.path)
+        db.executescript(core.SCHEMA.replace(core.V2_DEFINITIONS + ",", "") + """
+            PRAGMA user_version=1;
+            INSERT INTO repo_signals (repo_norm, stars, curated_description_sha256,
+                curated_readme_pitch_sha256, curated_at, hook) VALUES ('a/b', 12, 'a', 'b', 'when', 'text');
+        """)
+        db.close()
+        for _ in range(2):
+            db = self.writer()
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(sum(row["partial"] for row in db.execute("PRAGMA index_list(repo_signals)")), 2)
+            db.close()
+            row = core.read_repo_signals_map(self.path)["a/b"]
+            self.assertEqual([row[k] for k in ("stars", "curated_description_sha256",
+                                              "curated_readme_pitch_sha256", "curated_at", "hook")],
+                             [12, "a", "b", "when", "text"])
+            self.assertTrue(all(row[k] is None for k in core.V2_COLUMNS))
+
+    def test_id_collision_prefers_new_clean_identity_and_resolves_without_writing(self):
+        db = self.writer()
+        with db:
+            for name, day in [("old/name", "01"), ("new/name", "02")]:
+                core.upsert_family(db, name, "overview", dict(
+                    github_repo_id=7, display_name=name.title(), overview_checked_at="2026-04-" + day))
+            self.assertEqual(db.execute("SELECT canonical_repo FROM repo_signals WHERE repo_norm='old/name'")
+                             .fetchone()[0], "new/name")
+            db.execute("UPDATE repo_signals SET canonical_repo=NULL, lineage_kind=NULL")
+            db.execute("""INSERT INTO repo_signals (repo_norm, github_repo_id, overview_checked_at, overview_error)
+                          VALUES ('error/name', 7, '2026-05-01', 'unavailable')""")
+        rows = core.read_repo_signals_map(self.path)
+        for alias in ("old/name", "error/name"):
+            self.assertEqual(rows[alias]["canonical_display_name"], "New/Name")
+            self.assertEqual(rows[alias]["lineage_kind"], "renamed_or_transferred")
+        self.assertEqual(db.execute("SELECT count(canonical_repo) FROM repo_signals").fetchone()[0], 0)
+
+    def test_collision_ties_prefer_matching_display_then_lexical_name(self):
+        rows = {name: dict(github_repo_id=1, display_name=display, overview_checked_at="2026-01-01")
+                for name, display in [("c/a", "C/A"), ("a/a", "Old/A"), ("b/a", "B/A")]}
+        core._resolve_lineage_map(rows)
+        self.assertEqual(rows["a/a"]["canonical_repo"], "b/a")
+        self.assertEqual(rows["c/a"]["canonical_repo"], "b/a")
+
+    def test_three_hops_and_cycle(self):
+        rows = {name: dict(lineage_kind="shadow_clone", canonical_repo=target) for name, target in
+                [("a/a", "b/b"), ("b/b", "c/c"), ("c/c", "d/d"), ("d/d", "e/e"),
+                 ("x/x", "y/y"), ("y/y", "x/x")]}
+        core._resolve_lineage_map(rows)
+        self.assertEqual(rows["a/a"]["canonical_repo"], "d/d")
+        self.assertEqual(rows["b/b"]["canonical_repo"], "e/e")
+        for name in ("x/x", "y/y"):
+            self.assertEqual(rows[name]["lineage_kind"], "canonical")
+            self.assertIsNone(rows[name]["canonical_repo"])
+
+
+class LineageTests(unittest.TestCase):
+    def test_post_creation_days_and_fork_rules(self):
+        commits = [{"committedDate": day} for day in
+                   ("2025-01-01", "2026-05-01", "2026-05-02", "2026-05-03T01:00:00+02:00", "2030-01-01")]
+        days = core.post_create_commit_days(commits, "2026-05-01", TODAY)
+        self.assertEqual(days, 1)
+        self.assertEqual(core.post_create_commit_days(commits, "bad", TODAY), 0)
+        parent = dict(nameWithOwner="Source/Repo", isArchived=True, stargazerCount=900,
+                      defaultBranchRef={"target": {"oid": "base"}})
+        fork = dict(is_fork=True, head_sha="new", stars=10, post_fork_commit_days=days, vitality_tier="active")
+
+        def classify(**changes):
+            return core.classify_lineage("other/repo", dict(fork, **changes), {"parent": parent}, [], "", TODAY)
+
+        self.assertEqual(classify()["lineage_kind"], "trivial_fork")
+        self.assertEqual(classify(post_fork_commit_days=2)["lineage_kind"], "meaningful_fork")
+        self.assertEqual(classify(post_fork_commit_days=5, head_sha="base")["lineage_kind"], "trivial_fork")
+        parent.update(isArchived=False)
+        self.assertEqual(classify(post_fork_commit_days=5, fork_count=3)["lineage_kind"], "meaningful_fork")
+        self.assertEqual(classify(post_fork_commit_days=2, stars=450)["lineage_kind"], "meaningful_fork")
+        parent["parent"] = dict(nameWithOwner="Original/Repo", stargazerCount=1000)
+        self.assertEqual(classify()["canonical_repo"], "original/repo")
+
+    def test_search_batches_exact_names_and_alias_errors(self):
+        request = Mock(return_value={"data": {"s0": {"nodes": [{"nameWithOwner": "Test/Prism"},
+                                                                {"nameWithOwner": "Test/PrismPlus"}, None]},
+                                               "s1": {"nodes": []}}, "errors": [{"path": ["s1"]}]})
+        graph = core.GraphQL(request)
+        results = graph.upstream_searches(["prism", "prism", *[f"name{i}" for i in range(10)]])
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual(request.call_args_list[0].args[0].count("search("), 10)
+        self.assertEqual(results["prism"], [{"nameWithOwner": "Test/Prism"}])
+        self.assertIsInstance(results["name0"], core.FetchError)
+        graph.failures = 3
+        self.assertIsInstance(graph.upstream_searches(["prism"])["prism"], core.FetchError)
+        self.assertEqual(request.call_count, 2)
+
+    def test_dominance_requires_affinity_and_direct_attribution_requires_a_verified_repo(self):
+        row = dict(repo_created_at="2026-01-01", github_repo_id=1, stars=25, language="Rust")
+        for name, target, text, original, expected in [
+            ("yyexee/crawl4ai", "unclecode/crawl4ai", "Spider crawler", "Headless crawler", "shadow_clone"),
+            ("apisanddebug09/vllm", "vllm-project/vllm", "Inference serving", "GPU serving inference", "shadow_clone"),
+            ("alice/prism", "PrismJS/prism", "Rust storage engine", "Highlight syntax in JS", "canonical"),
+            ("alice/service", "fastapi/fastapi", "based on fastapi/fastapi", "API", "canonical"),
+            ("alice/service", "fastapi/fastapi", "mirror of fastapi/fastapi", "API", "shadow_clone"),
+        ]:
+            upstream = dict(nameWithOwner=target, databaseId=2, stargazerCount=5000, createdAt="2020-01-01",
+                            description=original, primaryLanguage={"name": "JS" if name == "alice/prism" else "Rust"})
+            result = core.classify_lineage(name, dict(row, description_text=text), {}, [upstream], "", TODAY)
+            self.assertEqual(result["lineage_kind"], expected, name)
+            self.assertEqual(result["canonical_repo"], target.lower() if expected == "shadow_clone" else None)
+
+    def test_quarantine_keeps_parent_for_diagnostics_and_rename_takes_precedence(self):
+        row = dict(is_fork=False, tree_truncated=False, owner_created_at=TODAY.isoformat(), owner_followers=4,
+                   fork_count=0, commit_count=15, stars=50, repo_created_at="2026-01-01")
+        upstream = dict(nameWithOwner="Source/Toolbox", stargazerCount=9000, createdAt="2020-01-01")
+        for candidates, pitch, changes in [([], "", {}), ([upstream], "fork of source/toolbox", {}),
+                                           ([upstream], "adapted from a trending project", {"owner_followers": 50}),
+                                           ([upstream], "mirror of source/toolbox", {"commit_count": 30})]:
+            current = dict(row, **changes)
+            result = core.classify_lineage("copy/toolbox", current, {}, candidates, pitch, TODAY)
+            self.assertEqual(result["lineage_kind"], "suspected_impersonator")
+            self.assertIsNone(result["canonical_repo"])
+            self.assertEqual(result["parent_repo"], "source/toolbox" if candidates else None)
+            self.assertIn("suspected_impersonator", json.loads(core.credibility(dict(current, **result), TODAY)[0]))
+        moved = core.classify_lineage("old/name", row, {"nameWithOwner": "New/Name"}, [], "", TODAY)
+        self.assertEqual((moved["lineage_kind"], moved["canonical_repo"]), ("renamed_or_transferred", "new/name"))
+
 
 
 class VitalityTests(unittest.TestCase):

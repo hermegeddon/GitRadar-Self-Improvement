@@ -120,6 +120,43 @@ class StudioCase(unittest.TestCase):
 
 
 class DataTests(StudioCase):
+    def test_synthetic_card_scores_date_only_metadata(self):
+        score_card = self.module.canonical_scorer(self.radar, {"scoring.engine": "stack"})
+        scores = score_card(dict(created="2026-01-01", pushed="2026-01-03", language="Python",
+                                 stars=900, topics=["analysis"], description="A data tool", license="MIT"))
+        self.assertGreater(scores["score"], 0)
+        self.assertIn(scores["classification"], scores["why"])
+
+    def test_lineage_preserves_rank_and_only_aliases_moves_without_mutating_marks(self):
+        from pathlib import Path
+        from contextlib import closing
+        from gitradar_signals_core import open_writer
+
+        listing = Path(self.runs, "2026-12-10", "github-radar-repos-daily.txt")
+        listing.write_text("".join(f"[REPO] owner/repo{i} | score:90\n" for i in (1, 5, 2, 3, 4, 1)))
+        with closing(open_writer(Path(self.data, "repo-signals.sqlite"))) as db:
+            db.executemany("""INSERT INTO repo_signals (repo_norm, lineage_kind, canonical_repo)
+                              VALUES (?, ?, ?)""", [
+                ("owner/repo1", "trivial_fork", "owner/repo4"),
+                ("owner/repo2", "shadow_clone", "owner/repo4"),
+                ("owner/repo3", "renamed_or_transferred", "owner/repo4"),
+                ("owner/repo5", "suspected_impersonator", None),
+                ("past/name", "renamed_or_transferred", "owner/repo4"),
+            ])
+            db.commit()
+        self.radar.set_outcome_note("owner/repo1", "fork note")
+        files = [listing, Path(self.data, "discoveries-daily.json"), Path(self.radar.OUTCOMES_FILE)]
+        before = [path.read_bytes() for path in files]
+        data = self.studio.data()
+        cards = data["finds"][data["today"]]
+        self.assertEqual([card["full_name"] for card in cards], ["owner/repo4", "owner/repo5"])
+        self.assertEqual(cards[0]["description"], "tool number 4 for agents")
+        self.assertEqual([r["full_name"] for r in cards[0]["replaced_repos"]],
+                         ["owner/repo1", "owner/repo2", "owner/repo3"])
+        self.assertEqual(data["renamedAliases"], {"owner/repo4": ["owner/repo3", "past/name"]})
+        self.assertNotIn("owner/repo4", data["marks"])
+        self.assertEqual(before, [path.read_bytes() for path in files])
+
     def test_template_slots_in_a_note_and_studio_state_stay_literal(self):
         note = "keep /*JS*/ /*CSS*/ /*DATA*/ /*FONTS*/"
         self.radar.set_outcome_note("owner/repo1", note)

@@ -36,7 +36,6 @@ import threading
 import uuid
 import time
 import unicodedata
-import fcntl
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -225,6 +224,7 @@ SETTING_SPECS = {
     "signals.db_path": Setting(_is_optional_path, None, "a file path, null or empty string", True),
     "signals.daily_top": _bounded_count(60, 0, 500),
     "signals.library_cap": _bounded_count(40, 0, 500),
+    "signals.queue_cap": _bounded_count(40, 0, 500),
     "signals.vitality_window_days": _bounded_count(400, 30, 3650),
     "signals.vitality_max_pages": _bounded_count(5, 1, 50),
     "signals.stale_after_days": _bounded_count(21, 1, 365),
@@ -605,6 +605,9 @@ class StateLock:
         self._dir = directory or DATA_DIR
 
     def __enter__(self):
+        # Read-only consumers of settings do not need POSIX file locking.
+        import fcntl
+
         depth = getattr(_LOCK_STATE, "depth", 0)
         if depth == 0:
             os.makedirs(self._dir, exist_ok=True)
@@ -615,6 +618,8 @@ class StateLock:
         return self
 
     def __exit__(self, *exc_info):
+        import fcntl
+
         depth = getattr(_LOCK_STATE, "depth", 1) - 1
         _LOCK_STATE.depth = depth
         if depth <= 0:

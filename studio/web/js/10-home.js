@@ -43,7 +43,7 @@ VIEWS.home = {
         <div>
           <section class="section"><div class="section-head"><h2>${labelCount('Review queue', queue.length)}</h2>${tip('marks')}<span class="grow"></span><a class="btn ghost sm" href="#/today?view=queue">Open queue</a></div>
             ${queue.length ? `<div class="rows">${queue.slice(0, 5).map(f => findRow(f, {queue: true})).join('')}</div>`
-              : `<p class="muted">Every discovery has a Verdict or is already known. The next run is tomorrow at ${esc(S.settings.runAt)}.</p>`}</section>
+              : `<p class="muted">No discoveries are waiting in this view. The next run is tomorrow at ${esc(S.settings.runAt)}.</p>`}</section>
           <section class="section"><div class="section-head"><h2>${labelCount('Ideas needing attention', needing.length)}</h2><span class="grow"></span><a class="btn ghost sm" href="#/ideas">All ideas</a></div>
             ${attention.length ? `<div class="rows">${attention.map(ideaAttentionRow).join('')}</div>`
               : `<p class="muted">${EMPTY} Every idea has had a check and has a step done.</p>`}</section>

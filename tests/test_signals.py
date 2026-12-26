@@ -37,6 +37,20 @@ def response(body, headers=None, status=200):
 
 
 class TransportTests(unittest.TestCase):
+    def test_optional_overview_reference_types_and_quarantine_flags(self):
+        data = dict(createdAt="2026-01-01", pushedAt=None, stargazerCount=50, isFork=False,
+                    isArchived=False, defaultBranchRef=None, licenseInfo=None)
+        for key, value in [("nameWithOwner", 1), ("databaseId", False), ("forkCount", "0"), ("parent", [])]:
+            with self.subTest(key=key), self.assertRaises(cli.FetchError):
+                cli.overview_fields(dict(data, **{key: value}))
+        now = datetime.now(timezone.utc)
+        overview = cli.overview_fields(dict(data, nameWithOwner="Young/Copy", databaseId=42, forkCount=0))
+        changes = dict(overview=overview, tree=dict(tree_truncated=False, commit_count=15, test_count=1),
+                       owner=dict(owner_created_at=now.isoformat(), owner_followers=2), scores={})
+        cli.finish_lineage("young/copy", changes, {}, data, ([], False), "", [], now)
+        self.assertEqual(changes["lineage"]["lineage_kind"], "suspected_impersonator")
+        self.assertIn("suspected_impersonator", json.loads(changes["scores"]["caution_flags_json"]))
+
     def test_token_precedence_and_no_search_or_anonymous_fallback(self):
         with patch.dict(os.environ, {"GITHUB_TOKEN": "example"}, clear=True), patch.object(cli.subprocess, "run") as gh:
             self.assertEqual(cli.github_token(), "example")
@@ -237,6 +251,73 @@ class EnrichmentTests(unittest.TestCase):
 
     def rows(self):
         return cli.signals.read_repo_signals_map(self.db)
+
+    def test_queue_priority_backfill_without_generation_and_daily_cap(self):
+        day = self.output / self.today.isoformat()
+        day.mkdir(parents=True)
+        listing = day / "gitradar-repos-daily.txt"
+        listing.write_text("[REPO] org/regular | score:90\n[REPO] org/mirror | score:89\n"
+                           "  Description: Mirror of a project\n[REPO] org/toolbox | score:88\n"
+                           "[REPO] org/settled | score:87\n[REPO] org/known | score:86\n")
+        older = self.output / (self.today - timedelta(days=1)).isoformat()
+        older.mkdir()
+        (older / listing.name).write_text("[REPO] other/toolbox | score:70\n")
+        radar = cli.load_radar(str(self.settings), "daily")
+        marks = {"org/settled": {"verdict": "useful"}, "org/known": {"known": True}}
+        self.assertEqual(list(cli.queue_targets(radar, {}, marks, 20)),
+                         ["org/toolbox", "other/toolbox", "org/mirror", "org/regular"])
+        self.invoke("--backfill-queue", "--dry-run")
+        self.assertFalse(list(self.data.glob("signals*")))
+        self.invoke("--backfill-queue", "--queue-limit", "2")
+        self.assertEqual(set(self.rows()), {"org/toolbox", "other/toolbox"})
+        before = {p: p.read_bytes() for p in self.data.iterdir()}
+        self.invoke("--backfill-queue", "--dry-run")
+        self.assertEqual(before, {p: p.read_bytes() for p in self.data.iterdir()})
+        original = self.publish([{"full_name": "org/today"}])
+        settings = json.loads(self.settings.read_text())
+        settings["signals"]["queue_cap"] = 1
+        self.settings.write_text(json.dumps(settings))
+        self.invoke()
+        self.assertEqual(set(self.rows()), {"org/toolbox", "other/toolbox", "org/mirror", "org/today"})
+        for path, content in original.items():
+            self.assertEqual(path.read_bytes(), content)
+
+    def test_search_and_explicit_reference_share_one_hop_followup(self):
+        self.publish([{"full_name": "copy/widget"}, {"full_name": "copy/other"}])
+        requests = []
+
+        def graphql(query):
+            requests.append(query)
+            upstream = dict(nameWithOwner="Source/Widget", databaseId=9, stargazerCount=10000,
+                            createdAt="2018-01-01", description="Shared design")
+            if "search(" in query:
+                return {"data": {"s0": {"nodes": [upstream]}, "s1": {"nodes": []}}}
+            result = {}
+            for alias, owner, repo in re.findall(r'(r\d+): repository\(owner: "([^"]+)", name: "([^"]+)"\)', query):
+                if "licenseInfo" not in query:
+                    result[alias] = dict(upstream, nameWithOwner="Source/Second", databaseId=10)
+                    continue
+                name = f"{owner}/{repo}"
+                result[alias] = dict(createdAt="2020-01-01", pushedAt=self.push, stargazerCount=10,
+                                     nameWithOwner=name, databaseId={"copy/widget": 1, "copy/other": 2,
+                                                                    "source/widget": 9}.get(name, 10),
+                                     forkCount=1, isFork=owner == "source", isArchived=False, licenseInfo=None,
+                                     defaultBranchRef={"name": "main", "target": {"oid": "abc123"}},
+                                     parent={"nameWithOwner": "Root/Third"},
+                                     description="mirror of Source/Second" if repo == "other" else "Shared design")
+            return {"data": result}
+
+        with (patch.object(cli.GitHub, "graphql", side_effect=graphql),
+              patch.object(cli.signals.GraphQL, "histories", return_value={})):
+            self.invoke("--top", "2")
+        rows = self.rows()
+        self.assertEqual(set(rows), {"copy/widget", "copy/other", "source/widget", "source/second"})
+        self.assertEqual(rows["copy/widget"]["lineage_kind"], "shadow_clone")
+        self.assertEqual(rows["copy/other"]["parent_repo"], "source/second")
+        self.assertEqual(rows["source/second"]["lineage_kind"], "trivial_fork")
+        self.assertEqual(sum("search(" in q for q in requests), 1)
+        self.assertEqual(sum("licenseInfo" in q for q in requests), 2)
+        self.assertTrue(any("second" in q and "licenseInfo" not in q for q in requests))
 
     def test_cached_path_evidence_wins_over_text_even_after_readme_error(self):
         self.publish([{"full_name": "a/b"}])

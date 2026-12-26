@@ -22,6 +22,7 @@ The file is checked before the run does anything. An unknown key (the message su
 | `signals.db_path` | not set: repo-signals.sqlite in paths.data_dir | SQLite file for repository signals. |
 | `signals.daily_top` | `60` | Number of top daily results to check for signals, from 0 to 500. Zero disables these checks. |
 | `signals.library_cap` | `40` | Maximum library repos with missing or stale signals to refresh per run, from 0 to 500. Zero disables library refreshes. |
+| `signals.queue_cap` | `40` | Maximum unreviewed repos from historical daily lists with missing or stale signals to backfill per daily `gitradar-signals.py enrich` run, from 0 to 500. Zero disables historical queue backfill. |
 | `signals.vitality_window_days` | `400` | Days of commit history to examine for vitality, from 30 to 3650. |
 | `signals.vitality_max_pages` | `5` | Maximum pages of 100 commits to read per repo, from 1 to 50. |
 | `signals.stale_after_days` | `21` | Age in days when vitality needs a refresh, from 1 to 365. |

@@ -240,7 +240,7 @@ class FolderSettingTests(SettingsCase):
         if cwd:
             os.chdir(cwd)
             self.addCleanup(os.chdir, previous)
-        env = {"HOME": home} if home else {}
+        env = {"HOME": home, "USERPROFILE": home} if home else {}
         with mock.patch.dict(os.environ, env):
             module = self.load("--settings", settings_path)
         real = module._real_state_paths

@@ -11,6 +11,26 @@ def repo(n):
 
 
 class Librarian(unittest.TestCase):
+    def test_canonical_candidates_veto_impersonators_and_never_relabel_fork_text(self):
+        signals = {'org/r0': {'lineage_kind': 'suspected_impersonator'},
+                   'org/r1': {'lineage_kind': 'trivial_fork', 'canonical_repo': 'source/tool'},
+                   'org/r2': {'lineage_kind': 'shadow_clone', 'canonical_repo': 'other/tool'},
+                   'org/r3': {'lineage_kind': 'renamed_or_transferred', 'canonical_repo': 'new/name'}}
+        rows = [repo(n) for n in range(4)]
+        self.assertEqual([r['full_name'] for r in lib.canonicalize_candidates(rows, signals, set())], ['new/name'])
+        signals['source/tool'] = dict(display_name='Source/Tool', description_text='Upstream', stars=44,
+                                      language='Rust', topics_json='["storage"]')
+        result = lib.canonicalize_candidates(rows, signals, set())
+        self.assertEqual([result[0][key] for key in ('full_name', 'description', 'stars', 'language', 'topics')],
+                         ['Source/Tool', 'Upstream', 44, 'Rust', ['storage']])
+        with tempfile.TemporaryDirectory() as folder:
+            wiki = Path(folder)
+            (wiki / 'repos').mkdir()
+            (wiki / 'repos' / 'page.md').write_text('---\nrepo_full_name: Org/R1\n---\n')
+            known = lib.existing_library_repos(wiki, signals)
+            self.assertEqual(known, {'org/r1', 'source/tool'})
+            self.assertEqual(lib.canonicalize_candidates(rows[:3], signals, known), [])
+
     def test_mark_precedence_in_both_timestamp_orders(self):
         cases = [
             ('irrelevant', 'tried', None), ('irrelevant', 'investigate', None),

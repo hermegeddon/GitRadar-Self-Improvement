@@ -46,7 +46,7 @@ if _SCRIPT_DIR not in sys.path:
 
 from gitradar_display import DisplayData, cache_path, install_summary
 from gitradar_local_installs import scan_local_installs, write_installs_cache
-from gitradar_signals_core import resolve_library_repo
+from gitradar_signals_core import repo_name, resolve_library_repo
 
 
 RUN_HISTORY_DAYS = 40
@@ -270,6 +270,60 @@ def projected_scores(radar, folder, prefix, day, radar_settings=None):
 def todays_finds(data_dir):
     """The latest daily run's best finds, from the radar's own discoveries file."""
     return _snapshot_finds(read_json(os.path.join(data_dir, "discoveries-daily.json"), {}) or {})
+
+
+def canonical_scorer(radar, settings):
+    if settings.get("scoring.engine") != "stack":
+        return None
+    try:
+        scorer = radar._load_score_module()
+        path = settings.get("scoring.stack_path")
+        stack = scorer.load_stack(path, strict=True) if path else scorer.load_stack()
+        ceiling = scorer.stack_ceiling(stack)
+    except (OSError, ValueError, KeyError, AttributeError, TypeError):
+        return None
+
+    def score_card(card):
+        try:
+            created = card["created"] + "T00:00:00Z" if card["created"] else ""
+            repo = dict(card, created_at=created, pushed_at=card["pushed"])
+            score = round(scorer.scale_score(scorer.raw_score(repo, stack), ceiling), 2)
+            label = scorer.classify_repo(score)
+            why = f"{radar.CLASSIFICATION_REASONS[label]} (score {score:.2f}, {label})"
+            return dict(score=score, classification=label, why=why)
+        except (KeyError, TypeError, ValueError, ArithmeticError, AttributeError):
+            return {}
+
+    return score_card
+
+
+def canonicalize_finds(finds, display, scorer_fn):
+    native = {}
+    aliases = {}
+    for day in sorted(finds, reverse=True):
+        for row in finds[day]:
+            native.setdefault(row["full_name"].lower(), row)
+    for name, row in display.signals.items():
+        canonical = repo_name(row.get("canonical_repo"))
+        if (row.get("lineage_kind") == "renamed_or_transferred" and canonical
+                and repo_name(name) and name.lower() != canonical):
+            aliases.setdefault(canonical, set()).add(name.lower())
+
+    for day, rows in finds.items():
+        cards = {}
+        for row in rows:
+            card = display.canonical_row(row, native, scorer_fn)
+            key = card["full_name"].lower()
+            if key not in cards:
+                cards[key] = dict(card)
+                continue
+            for item in card.get("replaced_repos", []):
+                replaced = cards[key].setdefault("replaced_repos", [])
+                if not any(old["full_name"].lower() == item["full_name"].lower() for old in replaced):
+                    replaced.append(item)
+        finds[day] = list(cards.values())
+    return {name: sorted(old) for name, old in aliases.items()}
+
 
 
 def _snapshot_finds(doc):
@@ -729,6 +783,7 @@ class Studio:
         for rows in finds.values():
             for row in rows:
                 row.update(display.fields(row["full_name"]))
+        aliases = canonicalize_finds(finds, display, canonical_scorer(self.radar, radar_settings))
         finds_today = finds.setdefault(today, [])
         finds = dict(sorted(finds.items(), reverse=True))
         start = date.fromisoformat(today) - timedelta(days=RUN_HISTORY_DAYS - 1)
@@ -800,6 +855,7 @@ class Studio:
                 "duplicates": library["duplicates"], "ideas": ideas, "check": check,
                 "interests": interests, "settings": config, "score": score, "todayListed": len(listed_texts),
                 "realMarks": self.mark_summary(), "marks": self.marks(),
+                "renamedAliases": aliases,
                 "hideWords": list(settings.get("studio.hide_words") or []),
                 "editable": {"radar": bool(self.settings.get("studio.radar_settings_path")) and self.radar_settings() is not None,
                              "own": bool(self.radar.SETTINGS_PATH)},

@@ -1495,6 +1495,13 @@ def display_badges(display, name):
         badges["vitality_stale"] = True
     if fields["weekly_activity"]:
         badges["weekly_activity"] = fields["weekly_activity"]["activity_kind"] or "unknown"
+    kind = fields["lineage_kind"]
+    if kind in ("meaningful_fork", "renamed_or_transferred", "trivial_fork", "shadow_clone", "suspected_impersonator"):
+        badges["lineage_kind"] = kind
+    if fields["canonical_repo"] and fields["canonical_repo"] != name.lower():
+        badges["canonical_repo"] = fields["canonical_repo"]
+    if kind == "meaningful_fork" and fields["parent_repo"]:
+        badges["parent_repo"] = fields["parent_repo"]
     return badges
 
 

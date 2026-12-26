@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+from collections import Counter
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -103,7 +104,55 @@ def library_priority(previous, name):
     return bool(row.get("overview_error")), checked is not None, checked or "", name
 
 
-def select_targets(radar, rows, previous, top):
+def queue_targets(radar, previous, outcomes_marks, limit, library_basenames=(), *, exclude=()):
+    if not limit:
+        return {}
+    rows = {}
+    counts = Counter()
+    filename = radar.SETTINGS["output.file_prefix"] + "-repos-daily.txt"
+    for day in sorted(Path(radar.OUTPUT_DIR).glob("????-??-??"), reverse=True):
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day.name):
+            continue
+        try:
+            lines = (day / filename).read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeError):
+            continue
+        current = None
+        for line in lines:
+            if line.startswith("[REPO]"):
+                current = None
+                match = re.match(r"^\[REPO\] (\S+) \|", line)
+                name = signals.repo_name(match[1]) if match else None
+                marks = outcomes_marks.get(name, {})
+                if not name or marks.get("verdict") is not None or marks.get("known") is True:
+                    continue
+                counts[name.split("/")[1]] += 1
+                old = previous.get(name, {})
+                if (old.get("lineage_kind") is not None and not old.get("vitality_stale")
+                        and old.get("overview_error") is None):
+                    continue
+                if name not in exclude and name not in rows:
+                    current = rows[name] = {"full_name": match[1], "description": ""}
+            elif current is not None and line.lstrip().startswith("Description:"):
+                current["description"] = line.partition(":")[2].strip()
+                current = None
+
+    known = set(library_basenames)
+    known.update(name.split("/")[1] for name in previous.keys() | outcomes_marks.keys() if signals.repo_name(name))
+
+    def priority(name):
+        basename = name.split("/")[1]
+        if (len(basename) >= 4 and basename not in signals.GENERIC_REPO_NAMES
+                and (counts[basename] >= 2 or basename in known)):
+            return 0
+        if re.search(r"\b(fork|mirror|clone|adapted from)\b", rows[name]["description"], re.I):
+            return 1
+        return 2
+
+    return {name: rows[name] for name in sorted(rows, key=priority)[:limit]}
+
+
+def select_targets(radar, rows, previous, top, *, queue_limit=None):
     weekly = radar.MODE == "weekly"
     selected = {}
     for row in rows:
@@ -121,13 +170,17 @@ def select_targets(radar, rows, previous, top):
     snapshot = set(selected) if weekly else set()
     folder = radar.SETTINGS["index.library_dir"]
     cap = radar.SETTINGS["signals.library_cap"]
-    if folder and cap:
+    library_basenames = set()
+    if folder:
         candidates = set()
         for page in Path(folder).glob("*.md"):
             if page.name == "index.md" or page.is_symlink():
                 continue
             name = library_repo(page)
-            if not name or name in selected:
+            if not name:
+                continue
+            library_basenames.add(name.split("/")[1])
+            if name in selected or queue_limit is not None:
                 continue
             if not previous.get(name, {}).get("vitality_stale", True):
                 continue
@@ -135,6 +188,11 @@ def select_targets(radar, rows, previous, top):
         ordered = sorted(candidates, key=lambda name: library_priority(previous, name))
         for name in ordered[:cap]:
             selected[name] = {}
+    if not weekly or queue_limit is not None:
+        limit = queue_limit if queue_limit is not None else radar.SETTINGS["signals.queue_cap"]
+        if limit:
+            marks = radar.resolve_all_marks(radar.load_outcomes())
+            selected.update(queue_targets(radar, previous, marks, limit, library_basenames, exclude=selected))
     return selected, snapshot
 
 
@@ -307,6 +365,19 @@ def raw_text(body, fields):
 
 
 def overview_fields(data):
+    reference = data
+    for _ in range(3):
+        if not isinstance(reference, dict):
+            raise FetchError("invalid parent")
+        if (("databaseId" in reference and type(reference["databaseId"]) is not int)
+                or ("nameWithOwner" in reference and not signals.repo_name(reference["nameWithOwner"]))
+                or ("forkCount" in reference and type(reference["forkCount"]) is not int)
+                or ("isArchived" in reference and type(reference["isArchived"]) is not bool)
+                or ("stargazerCount" in reference and type(reference["stargazerCount"]) is not int)):
+            raise FetchError("invalid repository reference")
+        reference = reference.get("parent")
+        if reference is None:
+            break
     branch = data["defaultBranchRef"]
     spdx = (data["licenseInfo"] or {}).get("spdxId")
     if (not signals.utc_time(data["createdAt"]) or type(data["stargazerCount"]) is not int
@@ -317,7 +388,11 @@ def overview_fields(data):
             or (spdx is not None and not isinstance(spdx, str))
             or (data.get("description") is not None and not isinstance(data["description"], str))):
         raise FetchError("invalid overview")
+    metadata = metadata_for_scores(data, {})
     return {
+        "github_repo_id": data.get("databaseId"), "display_name": data.get("nameWithOwner"),
+        "fork_count": data.get("forkCount"), "description_text": metadata["description"],
+        "language": metadata["language"], "topics_json": json.dumps(metadata["topics"]),
         "repo_created_at": data["createdAt"], "pushed_at": data["pushedAt"],
         "head_sha": branch["target"]["oid"] if branch else None,
         "default_branch": branch["name"] if branch else None,
@@ -402,7 +477,7 @@ def reuse_tree(old, overview, pitch_fields):
 def enrich_repo(api, name, source, old, data, overview, history, stack, since, now):
     changes = {"overview": overview}
     if overview["overview_error"]:
-        return changes
+        return changes, None
 
     timestamp = now.isoformat()
     metadata = metadata_for_scores(data, source)
@@ -431,20 +506,61 @@ def enrich_repo(api, name, source, old, data, overview, history, stack, since, n
     changes["vitality"] = measure("vitality", timestamp,
                                   lambda: history_fields(history, row, since, now.date()))
     changes["owner"] = measure("owner", timestamp, lambda: api.owner(name))
-    row.update(changes["vitality"])
-    row.update(changes["owner"])
+    changes["scores"] = scores
+    return changes, pitch
+
+
+def add_candidates(index, nodes):
+    for node in nodes:
+        row = signals.upstream_fields(node)
+        if row:
+            name = signals.repo_name(row["display_name"])
+            index.setdefault(name.split("/")[1], {})[name] = row
+
+
+def batch_upstreams(graph, overviews, index):
+    basenames = {}
+    for name, overview in overviews.items():
+        if overview.get("overview_error"):
+            continue
+        basename = name.split("/")[1]
+        actual = signals.repo_name(overview.get("display_name"))
+        if actual == name or (actual is None and overview.get("github_repo_id") is not None):
+            index.setdefault(basename, {})[name] = overview
+            if not overview["is_fork"] and signals.searchable_basename(name):
+                basenames[basename] = None
+    searches = graph.upstream_searches(list(basenames)) if basenames else {}
+    for results in searches.values():
+        if not isinstance(results, FetchError):
+            add_candidates(index, results)
+    return searches
+
+
+def finish_lineage(name, changes, old, data, history, pitch, candidates, now):
+    row = dict(old)
+    for fields in changes.values():
+        row.update(fields)
+    if not row.get("vitality_error"):
+        row["post_fork_commit_days"] = signals.post_create_commit_days(history[0], row["repo_created_at"], now.date())
+    lineage = signals.classify_lineage(name, row, data, candidates, pitch, now.date())
+    lineage.update(post_fork_commit_days=row.get("post_fork_commit_days"),
+                   lineage_checked_at=now.isoformat(), lineage_error=None)
+    changes["lineage"] = lineage
+    row.update(lineage)
     flags, penalty = signals.credibility(row, now.date())
     row["star_farm_penalty"] = penalty
-    scores.update(caution_flags_json=flags, star_farm_penalty=penalty,
-                  readiness_score=signals.readiness_score(row))
-    changes["scores"] = scores
-    return changes
+    changes["scores"].update(caution_flags_json=flags, star_farm_penalty=penalty,
+                             readiness_score=signals.readiness_score(row))
 
 
-def enrich(db, api, targets, previous, settings, stack, now, generation, snapshot):
+def enrich(db, api, targets, previous, settings, stack, now, generation, snapshot, *, allow_followup=True):
     graph = signals.GraphQL(api.graphql)
     since = now - timedelta(days=settings["signals.vitality_window_days"])
     names = list(targets)
+    index, followup = {}, {}
+    for name, row in previous.items():
+        if signals.repo_name(name) and not row.get("overview_error") and row.get("overview_checked_at"):
+            index.setdefault(name.split("/")[1], {})[name] = row
     failed = 0
     for start in range(0, len(names), signals.BATCH_SIZE):
         batch = names[start:start + signals.BATCH_SIZE]
@@ -457,16 +573,58 @@ def enrich(db, api, targets, previous, settings, stack, now, generation, snapsho
                 overviews[name] = measure("overview", now.isoformat(), lambda: overview_fields(result))
         heads = {name: row["head_sha"] for name, row in overviews.items() if row.get("head_sha")}
         histories = graph.histories(heads, since.isoformat(), settings["signals.vitality_max_pages"])
-        for name in batch:
-            changes = enrich_repo(api, name, targets[name], previous.get(name, {}), data[name],
-                                  overviews[name], histories.get(name, ([], False)), stack, since, now)
-            failed += any(values.get(family + "_error") for family, values in changes.items())
+        searches = batch_upstreams(graph, overviews, index)
+
+        def save(name, changes, pitch, refs):
+            if not changes["overview"].get("overview_error"):
+                basename = name.split("/")[1]
+                candidates = dict(index.get(basename, {}))
+                for ref in refs:
+                    match = index.get(ref.split("/")[1], {}).get(ref)
+                    if match:
+                        candidates[ref] = match
+                finish_lineage(name, changes, previous.get(name, {}), data[name],
+                               histories.get(name, ([], False)), pitch, candidates.values(), now)
+                lineage = changes["lineage"]
+                if isinstance(searches.get(basename), FetchError) and lineage["lineage_kind"] == "canonical":
+                    lineage["lineage_error"] = "upstream search unavailable"
+                canonical = lineage["canonical_repo"]
+                known = previous.get(canonical, {})
+                if (allow_followup and canonical and canonical not in targets and len(followup) < 40
+                        and (known.get("overview_error") or known.get("display_name") is None)):
+                    followup[canonical] = {}
             with db:
                 db.execute("BEGIN IMMEDIATE")
                 for family, values in changes.items():
                     signals.upsert_family(db, name, family, values)
                 if name in snapshot:
                     signals.record_weekly(db, generation, [name], now.isoformat())
+            return any(values.get(family + "_error") for family, values in changes.items())
+
+        # Commit completed repos immediately. Only unresolved attributions need a second batch.
+        pending, missing = [], {}
+        for name in batch:
+            overview = overviews[name]
+            changes, pitch = enrich_repo(api, name, targets[name], previous.get(name, {}), data[name],
+                                         overview, histories.get(name, ([], False)), stack, since, now)
+            refs = []
+            if overview.get("is_fork") == 0 and signals.repo_name(overview.get("display_name")) in (None, name):
+                refs = list(signals.attributions(name, overview["description_text"], pitch))
+            unresolved = [ref for ref in refs if ref not in index.get(ref.split("/")[1], {})]
+            if unresolved:
+                missing.update(dict.fromkeys(unresolved))
+                pending.append((name, changes, pitch, refs))
+            else:
+                failed += save(name, changes, pitch, refs)
+        references = list(missing)
+        for offset in range(0, len(references), signals.BATCH_SIZE):
+            chunk = references[offset:offset + signals.BATCH_SIZE]
+            add_candidates(index, graph.batch(dict.fromkeys(chunk, signals.UPSTREAM_REF)).values())
+        for item in pending:
+            failed += save(*item)
+    if followup:
+        failed += enrich(db, api, followup, previous, settings, stack, now, generation,
+                         snapshot=set(), allow_followup=False)
     return failed
 
 
@@ -482,7 +640,8 @@ def run(args):
     except (ValueError, OSError, radar.SettingsError) as exc:
         raise SettingsError(f"scoring.stack_path: {exc}") from exc
 
-    verified = committed(radar, args.from_latest)
+    queue_limit = args.queue_limit if args.backfill_queue else None
+    verified = ([], "queue-backfill") if args.backfill_queue else committed(radar, args.from_latest)
     if verified is None:
         print(f"No verified committed {args.mode} generation available, skipping signals.")
         return 0
@@ -491,13 +650,13 @@ def run(args):
     now = datetime.now(timezone.utc)
     # Even opening a WAL database in read-only mode can create -shm files.
     if args.dry_run:
-        targets, _ = select_targets(radar, rows, {}, top)
+        targets, _ = select_targets(radar, rows, {}, top, queue_limit=queue_limit)
         print(f"Dry run for {generation}, up to {len(targets)} targets before freshness checks.")
         return 0
 
     with closing(signals.open_writer(radar.SIGNALS_DB_FILE)) as db:
         previous = signals.load_previous(db, stale_after_days=settings["signals.stale_after_days"], as_of=now)
-        targets, snapshot = select_targets(radar, rows, previous, top)
+        targets, snapshot = select_targets(radar, rows, previous, top, queue_limit=queue_limit)
         if not targets:
             print("No eligible repositories.")
             return 0
@@ -520,8 +679,12 @@ def main(argv=None):
     parser.add_argument("--mode", choices=["daily", "weekly"], default="daily")
     parser.add_argument("--top", type=int)
     parser.add_argument("--from-latest", action="store_true")
+    parser.add_argument("--backfill-queue", action="store_true")
+    parser.add_argument("--queue-limit", type=int, default=200)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
+    if not 0 <= args.queue_limit <= 5000:
+        parser.error("--queue-limit must be between 0 and 5000")
     if args.top is not None and not 0 <= args.top <= 500:
         parser.error("--top must be between 0 and 500")
     try:

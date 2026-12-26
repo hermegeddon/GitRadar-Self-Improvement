@@ -5,13 +5,16 @@ import math
 import os
 
 from gitradar_local_installs import match_repo_install_status, read_installs_cache
-from gitradar_signals_core import read_latest_weekly_activity, read_repo_signals_map
+from gitradar_signals_core import (COLLAPSING_KINDS, read_latest_weekly_activity,
+                                   read_repo_signals_map, repo_name, topics_list)
 
 
 SIGNAL_FIELDS = (
     "vitality_tier", "vitality_stale", "days_since_last_commit", "last_commit_date",
     "commit_days_14d", "relevance_score", "readiness_score", "star_farm_penalty",
     "platform_fit", "buy_in", "activity_kind", "activity_changed_at", "pitch_similarity",
+    "lineage_kind", "canonical_repo", "canonical_display_name", "parent_repo", "parent_display_name",
+    "parent_stars", "fork_count", "post_fork_commit_days",
 )
 
 
@@ -60,6 +63,37 @@ class DisplayData:
             "install_status": match["status"],
             "install_source": match["source_kind"],
         }
+
+    def canonical_row(self, row, native_lookup=None, scorer_fn=None):
+        kind = row.get("lineage_kind")
+        key = repo_name(row.get("canonical_repo"))
+        if kind not in COLLAPSING_KINDS or not key or key == row["full_name"].lower():
+            return row
+
+        native = (native_lookup or {}).get(key)
+        signal = {k: display_value(v) for k, v in self.signals.get(key, {}).items()}
+        names = (signal.get("display_name"), row.get("canonical_display_name"), key)
+        name = next(value for value in names if repo_name(value) == key)
+        metadata = {
+            "description": signal.get("description_text") or "", "stars": signal.get("stars"),
+            "forks": signal.get("fork_count"), "language": signal.get("language"),
+            "topics": topics_list(signal.get("topics_json")), "license": signal.get("license_spdx"),
+            "created": (signal.get("repo_created_at") or "")[:10], "pushed": (signal.get("pushed_at") or "")[:10],
+        }
+        if native:
+            card = dict(native)
+            card.update({k: v for k, v in metadata.items() if v not in (None, "", [])})
+        else:
+            if not signal and kind == "renamed_or_transferred":
+                metadata["description"] = row.get("description") or ""
+            card = dict(metadata, full_name=name, html_url=f"https://github.com/{name}",
+                        issues=None, score=None, classification=None, why=None)
+            if signal and scorer_fn:
+                card.update(scorer_fn(card))
+        card.update(self.fields(card["full_name"]))
+        card["replaced_repos"] = [{"full_name": row["full_name"], "lineage_kind": kind}]
+        return card
+
 
     def pages(self, pages):
         # The markdown cache outlives this snapshot. Never attach a reading to a cached page.
