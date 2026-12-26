@@ -218,6 +218,15 @@ class StoreTests(unittest.TestCase):
             self.assertIsNone(row["canonical_repo"])
             self.assertIsNone(row["canonical_display_name"])
 
+    def test_first_non_rename_edge_supplies_the_kind_at_the_final_target(self):
+        rows = {"old/tool": dict(lineage_kind="renamed_or_transferred", canonical_repo="copy/tool"),
+                "copy/tool": dict(lineage_kind="shadow_clone", canonical_repo="fork/tool"),
+                "fork/tool": dict(lineage_kind="trivial_fork", canonical_repo="source/tool")}
+        core._resolve_lineage_map(rows)
+        for name in ("old/tool", "copy/tool"):
+            self.assertEqual(rows[name]["lineage_kind"], "shadow_clone")
+            self.assertEqual(rows[name]["canonical_repo"], "source/tool")
+
     def test_three_hops_and_cycle(self):
         rows = {name: dict(lineage_kind="shadow_clone", canonical_repo=target) for name, target in
                 [("a/a", "b/b"), ("b/b", "c/c"), ("c/c", "d/d"), ("d/d", "e/e"),
@@ -266,6 +275,13 @@ class LineageTests(unittest.TestCase):
         graph.failures = 3
         self.assertIsInstance(graph.upstream_searches(["prism"])["prism"], core.FetchError)
         self.assertEqual(request.call_count, 2)
+
+    def test_negated_attributions_do_not_hide_later_positive_matches(self):
+        for prefix in ("This is not the", "no longer a", "isn’t a", "aren’t", "wasn't a", "neither a", "never a"):
+            with self.subTest(prefix=prefix):
+                text = f"{prefix} fork of first/tool. Mirror of second/tool"
+                self.assertEqual(list(core.attributions("me/tool", text, "")), ["second/tool"])
+                self.assertEqual(list(core.attributions("me/tool", "", text)), ["second/tool"])
 
     def test_dominance_requires_affinity_and_direct_attribution_requires_a_verified_repo(self):
         row = dict(repo_created_at="2026-01-01", github_repo_id=1, stars=25, language="Rust")
@@ -326,6 +342,19 @@ class VitalityTests(unittest.TestCase):
         self.assertEqual(result["last_commit_date"], "2026-05-10")
         self.assertEqual(result["commit_days_total"], 1)
         self.assertEqual(result["author_count"], 1)
+
+    def test_only_missing_repositories_receive_permanent_status(self):
+        request = Mock(return_value={
+            "data": {"r0": None, "r1": None, "r2": None, "r3": None, "r4": {"ok": True}},
+            "errors": [{"path": ["r0"], "type": "NOT_FOUND"}, {"path": ["r2"], "type": "INTERNAL"},
+                       {"path": ["r3"], "type": "NOT_FOUND"}, {"path": ["r3"], "type": "SERVICE_UNAVAILABLE"}],
+        })
+        results = core.GraphQL(request).batch(dict.fromkeys([f"a/r{i}" for i in range(6)], "nameWithOwner"))
+        self.assertEqual(results["a/r4"], {"ok": True})
+        for i in (0, 1, 2, 3, 5):
+            error = results[f"a/r{i}"]
+            self.assertEqual(str(error), "GraphQL repository unavailable")
+            self.assertEqual(error.status, "not_found" if i in (0, 1) else None)
 
     def test_graphql_split_partial_alias_and_circuit_breaker(self):
         for status in (502, "timeout"):

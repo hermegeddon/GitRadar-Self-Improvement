@@ -327,7 +327,7 @@ def _resolve_lineage_map(rows):
             if current not in edges:
                 break
             edge_kind, current, display = edges[current]
-            if edge_kind != "renamed_or_transferred":
+            if kind == "renamed_or_transferred" and edge_kind != "renamed_or_transferred":
                 kind = edge_kind
         row.update(lineage_kind=kind, canonical_repo=current, canonical_display_name=display)
     return rows
@@ -512,7 +512,8 @@ def searchable_basename(name):
 def attributions(name, description, pitch):
     text = f"{description or ''}\n{(pitch or '')[:400]}"
     for match in ATTRIBUTION.finditer(text):
-        if re.search(r"\b(?:not|never|isn't|aren't|wasn't)\s+(?:a\s+|an\s+)?$", text[:match.start()], re.I):
+        if re.search(r"\b(?:not|never|no\s+longer|neither|isn['\u2019]t|aren['\u2019]t|wasn['\u2019]t)"
+                     r"\s+(?:a\s+|an\s+|the\s+)?$", text[:match.start()], re.I):
             continue
         phrase, value = match.groups()
         target = repo_name(value.rstrip("."))
@@ -915,17 +916,24 @@ class GraphQL:
             self.failures += 1
             return dict.fromkeys(selections, error)
 
-        failed = set()
+        errors = {}
+        unscoped_error = False
         for error in response.get("errors") or []:
             path = error.get("path") if isinstance(error, dict) else None
             if isinstance(path, list) and path and isinstance(path[0], str):
-                failed.add(path[0])
+                errors.setdefault(path[0], []).append(error.get("type"))
+            else:
+                unscoped_error = True
         results = {}
         for i, name in enumerate(selections):
             alias = f"{prefix}{i}"
             data = response["data"].get(alias)
-            if alias in failed or not isinstance(data, dict):
-                data = FetchError("GraphQL repository unavailable")
+            if alias in errors or not isinstance(data, dict):
+                # A missing response key or a transient field error is not a deleted repository.
+                null_node = alias in response["data"] and data is None
+                missing = (prefix == "r" and not unscoped_error and (alias in errors or null_node)
+                           and all(kind == "NOT_FOUND" for kind in errors.get(alias, [])))
+                data = FetchError("GraphQL repository unavailable", status="not_found" if missing else None)
             results[name] = data
         if all(isinstance(v, FetchError) for v in results.values()):
             self.failures += 1

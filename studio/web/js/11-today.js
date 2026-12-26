@@ -10,22 +10,42 @@ function changeMarks(names, axis, value, label) {
   const selected = TODAY_UI.sel;
   let successor;
   const backToRow = c => { if (c.name === selected && TODAY_UI.sel === successor) TODAY_UI.sel = selected; };
+  function restoreAliases(aliases) {
+    for (const {alias, name, before, revision} of aliases) {
+      if (AXIS_REV.get(alias + '|' + axis) === revision && axisOf(S.marks, alias, axis) === BLANK_MARKS[axis]) {
+        setLocalAxis(alias, axis, before, {name});
+      }
+    }
+  }
   doAction(label, () => {
     const stamp = axis === 'note' ? {} : {at: new Date().toISOString()};
     changes.forEach(c => {
       // Undo restores each value under the name that owned it before the edit.
       c.ownBefore = axisOf(S.marks, c.key, axis);
       c.aliases = [];
+      const saved = axisOf(SYNCED_MARKS, c.key, axis);
+      const deferredAliases = [];
       if (value === BLANK_MARKS[axis] || axis === 'verdict' || axis === 'note') {
         for (const alias of D.renamedAliases?.[c.key] || []) {
           const before = axisOf(S.marks, alias, axis);
-          if (before === BLANK_MARKS[axis]) continue;
+          if (before === BLANK_MARKS[axis]) {
+            // A pending edit may already have cleared this alias locally. Only a failed save
+            // needs to recover that value. Undo belongs to the edit that cleared it.
+            const original = axisOf(SYNCED_MARKS, alias, axis);
+            if (c.ownBefore !== saved && original !== BLANK_MARKS[axis]) {
+              deferredAliases.push({alias, name: SYNCED_MARKS[alias].name || alias, before: original,
+                revision: AXIS_REV.get(alias + '|' + axis)});
+            }
+            continue;
+          }
           const name = S.marks[alias]?.name || alias;
           const revision = setLocalAxis(alias, axis, BLANK_MARKS[axis], {name});
           c.aliases.push({alias, name, before, revision});
         }
       }
       c.revision = setLocalAxis(c.key, axis, value, {name: c.name, ...stamp}, unsaved => {
+        restoreAliases(c.aliases);
+        if (axisOf(SYNCED_MARKS, c.key, axis) === saved) restoreAliases(deferredAliases);
         if (axis === 'note' && !NOTE_DRAFTS.has(c.key)) NOTE_DRAFTS.set(c.key, unsaved);
         backToRow(c);
       });
@@ -37,11 +57,7 @@ function changeMarks(names, axis, value, label) {
       && axisOf(S.marks, c.key, axis) === value);
     current.forEach(c => {
       setLocalAxis(c.key, axis, c.ownBefore, {name: c.name});
-      for (const {alias, name, before, revision} of c.aliases) {
-        if (AXIS_REV.get(alias + '|' + axis) === revision && axisOf(S.marks, alias, axis) === BLANK_MARKS[axis]) {
-          setLocalAxis(alias, axis, before, {name});
-        }
-      }
+      restoreAliases(c.aliases);
       backToRow(c);
     });
     return current.length > 0;

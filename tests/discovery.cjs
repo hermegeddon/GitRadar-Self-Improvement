@@ -42,6 +42,7 @@ function app(finds = history, {api, marks = {}, library = [], renamedAliases = {
       submit(id, dataset, value) { SUB[id]({dataset, querySelector: () => ({value})}); },
       go(place, ...parts) { ROUTE = {place, parts, q: new URLSearchParams()}; html = VIEWS[place].render(ROUTE); },
       marks(name) { return marksOf(name); }, toasts, undoLast, agentContext,
+      SYNCED_MARKS, NOTE_DRAFTS,
       get href() { return href; }, get html() { return html; }, get sel() { return TODAY_UI.sel; },
       get modal() { return modal; },
       chooseCollection(value, checked) { boxes = [{value, checked}]; ACT['col-save'](); },
@@ -520,5 +521,52 @@ const five = {[latest]: ['a/1', 'b/2', 'c/3', 'd/4', 'e/5'].map((name, i) => row
   sent[4].resolve({record: record('a/1', {want: true}), summary: {}});
   await settle();
   assert.equal(b.marks('a/1').want, true);
+  // The server will accept alias clears, but the canonical write is refused.
+  const attempts = [];
+  const old = {verdict: 'irrelevant', note: 'private original'};
+  const renamed = app({[latest]: [row('new/tool')]}, {
+    marks: {'old/tool': old}, renamedAliases: {'new/tool': ['old/tool']},
+    async api(method, path, body) {
+      assert.equal(path, '/api/mark');
+      attempts.push({...body});
+      if (body.name === 'new/tool') throw new Error('refused');
+      return {record: record(body.name, {}), summary: {}};
+    },
+  });
+  renamed.open('view=all');
+  renamed.key('1');
+  await settle();
+  renamed.submit('repo-note', {name: 'new/tool'}, 'private replacement');
+  await settle();
+  assert.deepEqual(attempts, [{name: 'new/tool', verdict: 'useful'}, {name: 'new/tool', note: 'private replacement'}]);
+  for (const store of [renamed.S.marks, renamed.SYNCED_MARKS]) {
+    assert.equal(store['old/tool'].verdict, old.verdict);
+    assert.equal(store['old/tool'].note, old.note);
+    assert.equal(store['new/tool'], undefined);
+  }
+  assert.equal(renamed.NOTE_DRAFTS.get('new/tool'), 'private replacement');
+
+  // A second edit can replace the first edit's failure handler while its request is pending.
+  renamed.submit('repo-note', {name: 'new/tool'}, 'first draft');
+  renamed.submit('repo-note', {name: 'new/tool'}, 'latest draft');
+  await settle();
+  assert.deepEqual(attempts.slice(2), [{name: 'new/tool', note: 'first draft'}, {name: 'new/tool', note: 'latest draft'}]);
+  assert.equal(renamed.S.marks['old/tool'].note, old.note);
+  assert.equal(renamed.SYNCED_MARKS['old/tool'].note, old.note);
+  assert.equal(renamed.NOTE_DRAFTS.get('new/tool'), 'latest draft');
+
+  const saved = app({[latest]: [row('new/tool')]}, {
+    api, marks: {'old/tool': old}, renamedAliases: {'new/tool': ['old/tool']},
+  });
+  saved.open('view=all');
+  saved.key('1');
+  const write = sent.at(-1);
+  assert.deepEqual({...write.body}, {name: 'new/tool', verdict: 'useful'});
+  write.resolve({record: record('new/tool', {verdict: 'useful'}), summary: {}});
+  await settle();
+  assert.deepEqual({...sent.at(-1).body}, {name: 'old/tool', verdict: null});
+  sent.at(-1).resolve({record: record('old/tool', {note: old.note}), summary: {}});
+  await settle();
+  assert.equal(saved.marks('new/tool').note, old.note);
   console.log('Discovery views passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });

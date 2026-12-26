@@ -174,6 +174,11 @@ class EnrichmentTests(unittest.TestCase):
         self.push = "2026-01-01T00:00:00Z"
         self.readme = b"Offline tool"
         self.description = "Tool"
+        self.overview_extra = {}
+        self.upstreams = []
+        self.reference_error = None
+        self.commits_error = None
+        self.owner_created = "2020-01-01T00:00:00Z"
         self.paths = ["install.ps1"]
         self.topics = []
         self.calls = []
@@ -216,6 +221,10 @@ class EnrichmentTests(unittest.TestCase):
         self.calls.append(path)
         if path == "/graphql":
             query = json.loads(request.data)["query"]
+            if "search(" in query:
+                return response({"data": {"s0": {"nodes": self.upstreams}}})
+            if self.reference_error and cli.signals.UPSTREAM_REF in query:
+                return response({"data": {"r0": None}, "errors": [{"type": self.reference_error, "path": ["r0"]}]})
             data = {}
             errors = []
             for alias, repo in re.findall(r'(r\d+): repository\(owner: "[^"]+", name: "([^"]+)"\)', query):
@@ -234,15 +243,18 @@ class EnrichmentTests(unittest.TestCase):
                                        stargazerCount=self.stars, isFork=False, isArchived=False,
                                        licenseInfo={"spdxId": "MIT"}, description=self.description,
                                        repositoryTopics={"nodes": [{"topic": {"name": t}} for t in self.topics]})
+                    data[alias].update(self.overview_extra)
             return response({"data": data, "errors": errors})
         if path.endswith("/git/trees/abc123?recursive=1"):
             return response({"truncated": False, "tree": [{"type": "blob", "path": p} for p in self.paths]})
         if path.endswith("/commits?per_page=1"):
+            if self.commits_error:
+                raise HTTPError(path, self.commits_error, "private", {}, None)
             return response([{}], {"Link": '<https://api.github.com/items?page=3>; rel="last"'})
         if path.endswith("/contributors?per_page=1&anon=1"):
             return response([{}])
         if path.startswith("/users/"):
-            return response({"created_at": "2020-01-01T00:00:00Z", "followers": 4})
+            return response({"created_at": self.owner_created, "followers": 4})
         if path.endswith("/readme?ref=abc123"):
             if isinstance(self.readme, int):
                 raise HTTPError(path, self.readme, "private", {}, None)
@@ -251,6 +263,113 @@ class EnrichmentTests(unittest.TestCase):
 
     def rows(self):
         return cli.signals.read_repo_signals_map(self.db)
+
+    def publish_widgetry(self, *, stars, forks, matching_source=True):
+        self.stars = stars
+        self.overview_extra = dict(databaseId=1, nameWithOwner="lure/widgetry", forkCount=forks)
+        if matching_source:
+            self.upstreams = [dict(databaseId=2, nameWithOwner="source/widgetry", createdAt="2018-01-01",
+                                   stargazerCount=5000, description=self.description)]
+        self.publish([{"full_name": "lure/widgetry"}])
+        listing = self.output / self.today.isoformat() / "gitradar-repos-daily.txt"
+        listing.write_text("[REPO] lure/widgetry | score:90\n")
+
+    def assert_quarantined(self, error=None):
+        row = self.rows()["lure/widgetry"]
+        self.assertEqual(row["lineage_kind"], "suspected_impersonator")
+        self.assertIsNone(row["canonical_repo"])
+        self.assertIn("suspected_impersonator", json.loads(row["caution_flags_json"]))
+        self.assertEqual(row["lineage_error"], error)
+        return row
+
+    def test_readme_outage_cannot_replace_quarantined_template_with_shadow_clone(self):
+        self.publish_widgetry(stars=40, forks=2)
+        self.readme = b"Adapted from a trending project"
+        self.invoke()
+        first = self.assert_quarantined()
+        self.assertEqual(first["parent_repo"], "source/widgetry")
+        self.readme = 503
+        self.invoke()
+        second = self.assert_quarantined("README unavailable for lineage")
+        self.assertEqual(second["lineage_checked_at"], first["lineage_checked_at"])
+        self.assertNotIn("source/widgetry", self.rows())
+
+    def check_commit_count_outage(self):
+        self.invoke()
+        first = self.assert_quarantined()
+        self.assertEqual(first["commit_count"], 3)
+        self.push = "2026-01-03T00:00:00Z"
+        self.commits_error = 502
+        self.calls.clear()
+        self.invoke()
+        self.assertIn("/repos/lure/widgetry/commits?per_page=1", self.calls)
+        failed = self.assert_quarantined("commit count unavailable")
+        self.assertEqual(failed["commit_count"], first["commit_count"])
+        self.assertEqual(failed["lineage_checked_at"], first["lineage_checked_at"])
+
+        # A cached tree with a retained count must still retry the missing measurement.
+        self.calls.clear()
+        self.commits_error = None
+        self.invoke("--backfill-queue")
+        self.assertIn("/repos/lure/widgetry/commits?per_page=1", self.calls)
+        self.assertFalse(any("/git/trees/" in path for path in self.calls))
+        self.assert_quarantined()
+
+    def test_commits_502_preserves_young_owner_quarantine(self):
+        self.publish_widgetry(stars=60, forks=0, matching_source=False)
+        self.owner_created = self.today.isoformat()
+        self.check_commit_count_outage()
+
+    def test_commits_502_preserves_upstream_matched_quarantine(self):
+        self.publish_widgetry(stars=60, forks=0)
+        self.check_commit_count_outage()
+
+    def test_missing_count_on_cached_tree_keeps_retry_diagnostic(self):
+        self.publish_widgetry(stars=60, forks=0, matching_source=False)
+        self.commits_error = 502
+        self.invoke()
+        self.calls.clear()
+        self.invoke("--backfill-queue")
+        self.assertIn("/repos/lure/widgetry/commits?per_page=1", self.calls)
+        self.assertFalse(any("/git/trees/" in path for path in self.calls))
+        self.assertEqual(self.rows()["lure/widgetry"]["lineage_error"], "commit count unavailable")
+
+    def test_missing_upstream_reference_does_not_requeue(self):
+        self.publish_widgetry(stars=40, forks=2, matching_source=False)
+        self.description = "fork of deleted/thing"
+        self.reference_error = "NOT_FOUND"
+        self.invoke()
+        row = self.rows()["lure/widgetry"]
+        self.assertEqual(row["lineage_kind"], "canonical")
+        self.assertIsNone(row["lineage_error"])
+        self.calls.clear()
+        self.invoke("--backfill-queue")
+        self.assertEqual(self.calls, [])
+
+    def test_internal_reference_error_keeps_quarantine(self):
+        self.publish_widgetry(stars=60, forks=0)
+        self.invoke()
+        self.assert_quarantined()
+        self.upstreams = []
+        self.description = "fork of source/widgetry"
+        self.reference_error = "INTERNAL"
+        self.invoke()
+        self.assert_quarantined("upstream reference unavailable")
+
+    def test_lineage_only_retries_follow_all_unmeasured_priorities(self):
+        day = self.output / self.today.isoformat()
+        day.mkdir(parents=True)
+        (day / "gitradar-repos-daily.txt").write_text(
+            "[REPO] retry/widget | score:99\n  Description: clone\n"
+            "[REPO] solo/plain | score:90\n[REPO] solo/related | score:80\n  Description: mirror\n"
+            "[REPO] other/widget | score:70\n")
+        radar = cli.load_radar(str(self.settings), "daily")
+        previous = {"retry/widget": dict(lineage_kind="canonical", vitality_stale=False,
+                                         lineage_error="upstream search unavailable")}
+        self.assertEqual(list(cli.queue_targets(radar, previous, {}, 4)),
+                         ["other/widget", "solo/related", "solo/plain", "retry/widget"])
+        previous["retry/widget"]["vitality_stale"] = True
+        self.assertEqual(list(cli.queue_targets(radar, previous, {}, 1)), ["retry/widget"])
 
     def test_queue_priority_requires_another_repo_with_the_same_basename(self):
         for offset, names in enumerate([["solo/repeated", "solo/hasrow", "a/dupe-tool", "b/dupe-tool"],
@@ -385,7 +504,7 @@ class EnrichmentTests(unittest.TestCase):
         with closing(sqlite3.connect(self.db)) as db:
             stored = db.execute("SELECT lineage_kind, canonical_repo FROM repo_signals WHERE repo_norm='copy/widget'")
             self.assertEqual(stored.fetchone(), ("shadow_clone", "source/widget"))
-        self.assertEqual(rows["copy/widget"]["lineage_kind"], "trivial_fork")
+        self.assertEqual(rows["copy/widget"]["lineage_kind"], "shadow_clone")
         self.assertEqual(rows["copy/widget"]["canonical_repo"], "root/third")
         self.assertEqual(rows["copy/other"]["parent_repo"], "source/second")
         self.assertEqual(rows["source/second"]["lineage_kind"], "trivial_fork")

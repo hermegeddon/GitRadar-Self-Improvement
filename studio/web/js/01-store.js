@@ -90,8 +90,16 @@ function reconcile(key, sentAxis, sent, record) {
   }
 }
 function nextUnsaved() {
+  // Keep a saved alias until its replacement on the same axis has been accepted.
+  const deferred = new Set();
+  for (const [canonical, aliases] of Object.entries(D.renamedAliases || {})) {
+    for (const axis of AXES) {
+      if (axisOf(S.marks, canonical, axis) === axisOf(SYNCED_MARKS, canonical, axis)) continue;
+      for (const alias of aliases) deferred.add(alias + '|' + axis);
+    }
+  }
   for (const key of new Set([...Object.keys(S.marks), ...Object.keys(SYNCED_MARKS)])) {
-    const axis = AXES.find(a => axisOf(S.marks, key, a) !== axisOf(SYNCED_MARKS, key, a));
+    const axis = AXES.find(a => !deferred.has(key + '|' + a) && axisOf(S.marks, key, a) !== axisOf(SYNCED_MARKS, key, a));
     if (axis) return {key, axis};
   }
   return null;

@@ -109,6 +109,7 @@ def queue_targets(radar, previous, outcomes_marks, limit, library_repos=(), *, e
         return {}
     rows = {}
     seen_by_base = defaultdict(set)
+    retries = set()
     filename = radar.SETTINGS["output.file_prefix"] + "-repos-daily.txt"
     for day in sorted(Path(radar.OUTPUT_DIR).glob("????-??-??"), reverse=True):
         if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day.name):
@@ -129,8 +130,10 @@ def queue_targets(radar, previous, outcomes_marks, limit, library_repos=(), *, e
                 seen_by_base[name.split("/")[1]].add(name)
                 old = previous.get(name, {})
                 if (old.get("lineage_kind") is not None and not old.get("vitality_stale")
-                        and old.get("overview_error") is None and old.get("lineage_error") is None):
-                    continue
+                        and old.get("overview_error") is None):
+                    if old.get("lineage_error") is None:
+                        continue
+                    retries.add(name)
                 if name not in exclude and name not in rows:
                     current = rows[name] = {"full_name": match[1], "description": ""}
             elif current is not None and line.lstrip().startswith("Description:"):
@@ -144,6 +147,8 @@ def queue_targets(radar, previous, outcomes_marks, limit, library_repos=(), *, e
             known_by_base[name.split("/")[1]].add(name)
 
     def priority(name):
+        if name in retries:
+            return 3
         basename = name.split("/")[1]
         if (len(basename) >= 4 and basename not in signals.GENERIC_REPO_NAMES
                 and (len(seen_by_base[basename]) >= 2 or known_by_base[basename] - {name})):
@@ -498,7 +503,8 @@ def enrich_repo(api, name, source, old, data, overview, history, stack, since, n
     if reuse_tree(old, overview, changes["pitch"]):
         counts = {}
         for column, endpoint in (("commit_count", "commits"), ("contributor_count", "contributors")):
-            if old.get(column) is None:
+            # The retained count can predate the cached tree after a failed measurement.
+            if old.get(column) is None or (column == "commit_count" and old.get("lineage_error")):
                 counts[column] = api.count(name, endpoint)
         if counts:
             changes["tree"] = counts
@@ -549,7 +555,9 @@ def finish_lineage(name, changes, old, data, history, pitch, candidates, now, *,
     lineage = signals.classify_lineage(name, dict(row, post_fork_commit_days=days), data, candidates, pitch, now.date())
     if not evidence_error and row.get("is_fork") == 0 and changes.get("pitch", {}).get("pitch_error"):
         evidence_error = "README unavailable for lineage"
-    if lineage["lineage_kind"] != "canonical":
+    kind = lineage["lineage_kind"]
+    was_quarantined = old.get("lineage_kind") == "suspected_impersonator"
+    if kind in ("suspected_impersonator", "renamed_or_transferred") or (not was_quarantined and kind != "canonical"):
         evidence_error = None
     if evidence_error and old.get("lineage_kind") is not None:
         # Keep the previous measurement in both the database and the row used for credibility.
@@ -600,8 +608,15 @@ def enrich(db, api, targets, previous, settings, stack, now, generation, snapsho
                     error = "upstream search unavailable"
                 elif ref_errors.intersection(refs):
                     error = "upstream reference unavailable"
+                tree = changes.get("tree", {})
+                count_failed = "commit_count" in tree and tree["commit_count"] is None
+                if count_failed and changes["overview"]["is_fork"] == 0:
+                    error = error or "commit count unavailable"
                 finish_lineage(name, changes, previous.get(name, {}), data[name],
                                histories.get(name, ([], False)), pitch, candidates.values(), now, evidence_error=error)
+                # Classify with the actual measurement, but never erase a known count on failure.
+                if count_failed and previous.get(name, {}).get("commit_count") is not None:
+                    tree["commit_count"] = previous[name]["commit_count"]
                 canonical = changes["lineage"].get("canonical_repo")
                 known = previous.get(canonical, {})
                 if (allow_followup and canonical and canonical not in targets and len(followup) < 40
@@ -634,7 +649,8 @@ def enrich(db, api, targets, previous, settings, stack, now, generation, snapsho
         for offset in range(0, len(references), signals.BATCH_SIZE):
             chunk = references[offset:offset + signals.BATCH_SIZE]
             results = graph.batch(dict.fromkeys(chunk, signals.UPSTREAM_REF))
-            ref_errors.update(ref for ref, result in results.items() if isinstance(result, FetchError))
+            ref_errors.update(ref for ref, result in results.items()
+                              if isinstance(result, FetchError) and result.status != "not_found")
             add_candidates(index, results.values())
         for item in pending:
             failed += save(*item)
