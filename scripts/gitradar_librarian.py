@@ -69,14 +69,46 @@ def existing_library_repos(wiki, signals_map):
         name = resolve_library_repo(fields)
         if name:
             known.add(name)
-            canonical = repo_name(signals_map.get(name, {}).get('canonical_repo'))
-            if canonical:
+            signal = signals_map.get(name, {})
+            canonical = repo_name(signal.get('canonical_repo'))
+            if canonical and signal.get('lineage_kind') == 'renamed_or_transferred':
                 known.add(canonical)
     return known
 
 
-def canonicalize_candidates(rows, signals_map, existing_library_repos):
+def effective_marks(marks, signals_map):
+    """Apply the same canonical-first, per-axis precedence as Studio."""
+    merged = dict(marks)
+    for alias in sorted(marks):
+        signal = signals_map.get(alias, {})
+        key = repo_name(signal.get('canonical_repo'))
+        if signal.get('lineage_kind') != 'renamed_or_transferred' or not key or key == alias:
+            continue
+        current = dict(merged.get(key, {}))
+        for axis in ('verdict', 'known', 'tried', 'want'):
+            if not current.get(axis) and marks[alias].get(axis):
+                current[axis] = marks[alias][axis]
+        merged[key] = current
+    return merged
+
+
+def score_upstreams(rows, settings_path=None):
+    """Use discovery's configured scoring engine once for all cross-repo replacements."""
+    script = Path(__file__).with_name('gitradar-discover.py')
+    original = sys.argv
+    try:
+        sys.argv = [str(script)]
+        if settings_path:
+            sys.argv.extend(['--settings', str(settings_path)])
+        radar = runpy.run_path(str(script))
+    finally:
+        sys.argv = original
+    radar['score_all'](rows)
+
+
+def canonicalize_candidates(rows, signals_map, existing_library_repos, *, settings_path=None):
     candidates = []
+    replacements = []
     for row in rows:
         name = row['full_name'].lower()
         signal = signals_map.get(name, {})
@@ -97,15 +129,24 @@ def canonicalize_candidates(rows, signals_map, existing_library_repos):
         fallback = row if renamed else {}
         stars = upstream.get('stars')
         topics = upstream.get('topics_json')
-        candidates.append(dict(
-            row, full_name=display if repo_name(display) == key else key,
+        archived = upstream.get('is_archived')
+        candidate = dict(
+            fallback, full_name=display if repo_name(display) == key else key,
             description=upstream.get('description_text') or fallback.get('description'),
             stars=stars if stars is not None else fallback.get('stars', 0),
             language=upstream.get('language') or fallback.get('language'),
             topics=topics_list(topics) if topics is not None else fallback.get('topics', []),
-            archived=bool(upstream.get('is_archived') or row.get('archived')),
+            archived=bool(archived) if archived is not None else bool(fallback.get('archived')),
+            private=row.get('private', False),
             html_url=f'https://github.com/{key}',
-        ))
+        )
+        if not renamed:
+            candidate.update(created_at=upstream.get('repo_created_at') or '',
+                             pushed_at=upstream.get('pushed_at') or '', license=upstream.get('license_spdx'))
+            replacements.append(candidate)
+        candidates.append(candidate)
+    if replacements:
+        score_upstreams(replacements, settings_path)
     return candidates
 
 
@@ -669,8 +710,8 @@ def main():
     db_path = settings.get('signals', {}).get('db_path') or 'repo-signals.sqlite'
     signals_map = read_repo_signals_map(data / db_path)
     known = existing_library_repos(wiki, signals_map)
-    candidates = canonicalize_candidates(rows, signals_map, known)
-    ranked = rank(candidates, marks, known, settings['scoring']['relevance_words']['high'])
+    candidates = canonicalize_candidates(rows, signals_map, known, settings_path=data/'radar-settings.json')
+    ranked = rank(candidates, effective_marks(marks, signals_map), known, settings['scoring']['relevance_words']['high'])
     ingest(wiki, day, m['generation'], ranked)
 
 

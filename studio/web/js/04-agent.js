@@ -83,7 +83,7 @@ function agentContext(s) {
   if (s.kind === 'repos') return Object.assign(base, {repos: s.ids.map(x => pick(repoOrPage(x) || {full_name: x}))});
   if (s.kind === 'idea') return Object.assign(base, {idea: ideaFacts(idea(s.id))});
   if (s.kind === 'collection') { const c = collection(s.id); return Object.assign(base, {collection: c && {name: c.name, items: c.items.map(it => it.kind === 'repo' ? pick(repoOrPage(it.id) || {full_name: it.id}) : {idea: (idea(it.id) || {}).title})}}); }
-  const finds = (D.finds[D.today] || []);
+  const finds = (D.finds[D.today] || []).filter(f => !isQuarantined(f));
   const wide = {finds: finds.slice(0, 40).map(f => ({name: f.full_name, description: f.description, marks: marks(f.full_name)})),
     ideas: ideasOrdered().map(i => ({title: i.title, status: ideaStatus(i), checked: ideaChecked(i)})),
     interests: S.interests, score: D.score, latestCheck: D.check && {idea: D.check.idea, found: D.check.found}};

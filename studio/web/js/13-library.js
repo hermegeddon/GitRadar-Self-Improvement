@@ -4,7 +4,7 @@ function libList(dupsOnly) {
   let list = livePages();
   if (dupsOnly) { const s = new Set(dupPairs().flat()); list = list.filter(p => s.has(p.slug)); }
   const q = LIB_UI.q.toLowerCase();
-  list = list.filter(p => matchesSignals(p, LIB_UI.signals) && (!q || (p.title + ' ' + p.desc + ' ' + p.why + ' ' + pageTags(p).join(' ')).toLowerCase().includes(q))
+  list = list.filter(p => matchesSignals(p, LIB_UI.signals, 'library') && (!q || (p.title + ' ' + p.desc + ' ' + p.why + ' ' + pageTags(p).join(' ')).toLowerCase().includes(q))
     && (!LIB_UI.kind || p.classification === LIB_UI.kind) && (!LIB_UI.status || pageStatus(p) === LIB_UI.status)
     && (!LIB_UI.lang || (p.language || 'unknown') === LIB_UI.lang) && (!LIB_UI.tag || pageTags(p).includes(LIB_UI.tag)));
   const by = {alive: mostAlive, updated: (a, b) => (b.updated || '').localeCompare(a.updated || ''), stars: (a, b) => (b.stars || -1) - (a.stars || -1), name: (a, b) => a.title.localeCompare(b.title)}[LIB_UI.sort];

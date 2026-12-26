@@ -28,8 +28,61 @@ class Librarian(unittest.TestCase):
             (wiki / 'repos').mkdir()
             (wiki / 'repos' / 'page.md').write_text('---\nrepo_full_name: Org/R1\n---\n')
             known = lib.existing_library_repos(wiki, signals)
-            self.assertEqual(known, {'org/r1', 'source/tool'})
-            self.assertEqual(lib.canonicalize_candidates(rows[:3], signals, known), [])
+            self.assertEqual(known, {'org/r1'})
+            self.assertEqual(lib.canonicalize_candidates(rows[:3], signals, known), result[:1])
+            self.assertEqual(lib.canonicalize_candidates(rows[:3], signals, {'source/tool'}), [])
+
+    def test_library_pages_and_marks_follow_only_real_renames(self):
+        from gitradar_signals_core import _resolve_lineage_map
+
+        with tempfile.TemporaryDirectory() as folder:
+            wiki = Path(folder)
+            (wiki / 'repos').mkdir()
+            (wiki / 'repos' / 'page.md').write_text('---\ntitle: Spam/Tool\n---\n')
+            for kind in ('trivial_fork', 'shadow_clone'):
+                signals = _resolve_lineage_map({
+                    'spam/tool': dict(lineage_kind='renamed_or_transferred', canonical_repo='spam-org/tool'),
+                    'spam-org/tool': dict(lineage_kind=kind, canonical_repo='legit/tool'),
+                })
+                known = lib.existing_library_repos(wiki, signals)
+                self.assertEqual(known, {'spam/tool'})
+                spam = dict(repo(1), full_name='Spam/Tool')
+                original = dict(repo(2), full_name='Legit/Tool')
+                self.assertEqual(lib.canonicalize_candidates([spam], signals, known), [])
+                marks = lib.effective_marks({'spam/tool': {'verdict': 'irrelevant'}}, signals)
+                self.assertNotIn('legit/tool', marks)
+                self.assertEqual(lib.rank([original], marks, known, ['memory'])[0]['full_name'], 'Legit/Tool')
+            signals = {'spam/tool': dict(lineage_kind='renamed_or_transferred', canonical_repo='new/tool')}
+            self.assertEqual(lib.existing_library_repos(wiki, signals), {'spam/tool', 'new/tool'})
+
+    def test_renamed_marks_merge_per_axis_without_mutating_records(self):
+        signals = {'old/tool': dict(lineage_kind='renamed_or_transferred', canonical_repo='new/tool'),
+                   'fake/tool': dict(lineage_kind='suspected_impersonator', canonical_repo='new/tool')}
+        candidates = lib.canonicalize_candidates([dict(repo(1), full_name='Old/Tool')], signals, set())
+        for old in ({'verdict': 'irrelevant'}, {'known': True}):
+            marks = {'old/tool': old, 'new/tool': {'tried': True}}
+            self.assertEqual(lib.rank(candidates, lib.effective_marks(marks, signals), set(), ['agent']), [])
+            self.assertEqual(marks['new/tool'], {'tried': True})
+        marks = {'old/tool': {'verdict': 'useful', 'want': True}, 'new/tool': {'tried': True},
+                 'fake/tool': {'known': True}}
+        merged = lib.effective_marks(marks, signals)
+        self.assertEqual(merged['new/tool'], {'verdict': 'useful', 'want': True, 'tried': True})
+        self.assertEqual(lib.rank(candidates, merged, set(), [])[0]['mark'], 'useful')
+        marks['new/tool']['verdict'] = 'irrelevant'
+        self.assertEqual(lib.effective_marks(marks, signals)['new/tool']['verdict'], 'irrelevant')
+
+    def test_archived_low_score_fork_cannot_suppress_active_upstream(self):
+        fork = dict(repo(1), archived=True, score=0, classification='NOISE')
+        signals = {'org/r1': dict(lineage_kind='trivial_fork', canonical_repo='source/tool'),
+                   'source/tool': dict(description_text='Local agent memory tools for web developers.',
+                                       language='Python', topics_json='["react"]', stars=10000,
+                                       is_archived=0, license_spdx='MIT')}
+        candidate, = lib.canonicalize_candidates([fork], signals, set())
+        self.assertFalse(candidate['archived'])
+        self.assertGreaterEqual(candidate['score'], 80)
+        self.assertEqual(candidate['classification'], 'ADOPT')
+        self.assertEqual(lib.rank([candidate], {}, set(), ['memory'])[0]['full_name'], 'source/tool')
+        self.assertEqual(fork['score'], 0)
 
     def test_mark_precedence_in_both_timestamp_orders(self):
         cases = [

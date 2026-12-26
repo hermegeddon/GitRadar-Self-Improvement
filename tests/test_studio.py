@@ -120,6 +120,58 @@ class StudioCase(unittest.TestCase):
 
 
 class DataTests(StudioCase):
+    def test_old_alias_refreshed_after_current_identity_still_produces_one_card(self):
+        from contextlib import closing
+        from datetime import datetime, timezone
+        from pathlib import Path
+        from unittest.mock import Mock
+        from test_signals import cli
+
+        current, old = "huhdept/winrust", "lemxy/winrust"
+        listing = Path(self.runs, "2026-12-10", "github-radar-repos-daily.txt")
+        listing.write_text(f"[REPO] {old} | score:90\n[REPO] {current} | score:89\n")
+        db_path = Path(self.data, "repo-signals.sqlite")
+        overview = dict(databaseId=1461522454, nameWithOwner="HuhDept/WinRust", createdAt="2020-01-01",
+                        pushedAt=None, stargazerCount=20, forkCount=1, isFork=False, isArchived=False,
+                        defaultBranchRef=None, licenseInfo=None)
+        api = Mock()
+        api.graphql.side_effect = lambda query: {"data": {"s0": {"nodes": []}}} if "search(" in query else {
+            "data": {"r0": overview}}
+        api.readme.return_value = "Tool"
+        api.tree.return_value = ([], {"commit_count": 30, "tree_truncated": False, "test_count": 1})
+        api.owner.return_value = {"owner_created_at": "2020-01-01", "owner_followers": 10}
+        with closing(cli.signals.open_writer(db_path)) as db:
+            for day, name in enumerate((current, old), 1):
+                now = datetime(2026, 12, day, tzinfo=timezone.utc)
+                previous = cli.signals.load_previous(db, stale_after_days=21, as_of=now)
+                errors = cli.enrich(db, api, {name: {}}, previous, self.radar.SETTINGS, {}, now, "test", set())
+                self.assertEqual(errors, 0)
+        rows = cli.signals.read_repo_signals_map(db_path)
+        self.assertEqual(rows[old]["canonical_repo"], current)
+        self.assertEqual(rows[current]["lineage_kind"], "canonical")
+        data = self.studio.data()
+        self.assertEqual([f["full_name"].lower() for f in data["finds"][data["today"]]], [current])
+        self.assertEqual(data["renamedAliases"], {current: [old]})
+
+    def test_renamed_cross_repo_chains_do_not_supply_aliases_or_descriptions(self):
+        from contextlib import closing
+        from pathlib import Path
+        from gitradar_signals_core import open_writer
+
+        listing = Path(self.runs, "2026-12-10", "github-radar-repos-daily.txt")
+        listing.write_text("[REPO] spam/tool | score:90\n  Description: misleading text\n")
+        with closing(open_writer(Path(self.data, "repo-signals.sqlite"))) as db:
+            for kind in ("trivial_fork", "shadow_clone"):
+                db.executemany("""INSERT OR REPLACE INTO repo_signals (repo_norm, lineage_kind, canonical_repo)
+                                  VALUES (?, ?, ?)""", [("spam/tool", "renamed_or_transferred", "spam-org/tool"),
+                                                       ("spam-org/tool", kind, "legit/tool")])
+                db.commit()
+                data = self.studio.data()
+                card, = data["finds"][data["today"]]
+                self.assertEqual((card["full_name"], card["description"]), ("legit/tool", ""))
+                self.assertEqual(card["replaced_repos"][0]["lineage_kind"], kind)
+                self.assertEqual(data["renamedAliases"], {})
+
     def test_synthetic_card_scores_date_only_metadata(self):
         score_card = self.module.canonical_scorer(self.radar, {"scoring.engine": "stack"})
         scores = score_card(dict(created="2026-01-01", pushed="2026-01-03", language="Python",

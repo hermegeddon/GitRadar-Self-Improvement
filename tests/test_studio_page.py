@@ -185,6 +185,42 @@ class PageTests(StudioCase):
         self.assertIn("owner/repo1", text)
         self.assertIn("Impersonates original/tool", text)
         self.assertIn("Quarantined impersonator", self.page("library/page/owner-repo1"))
+        library = self.page("library")
+        self.assertIn("Quarantined impersonator", library)
+        self.assertNotIn("Show quarantined", library)
+
+    def test_rename_axis_clear_and_undo_write_to_the_original_owner(self):
+        from contextlib import closing
+        from gitradar_signals_core import open_writer
+
+        with closing(open_writer(Path(self.data, "repo-signals.sqlite"))) as db:
+            db.execute("""INSERT INTO repo_signals (repo_norm, lineage_kind, canonical_repo)
+                          VALUES ('old/one', 'renamed_or_transferred', 'owner/repo1')""")
+            db.commit()
+        self.radar.set_outcome_state("old/one", "investigate", True)
+        self.radar.set_outcome_state("old/one", "already-known", True)
+        self.radar.set_outcome_note("old/one", "Inherited note")
+        tab = self.browser.open(f"http://127.0.0.1:{self.port}/#/today?view=all")
+        self.assertNotIn(BROKEN, self.browser.drawn(tab))
+        self.assertEqual(self.browser.evaluate(tab, "document.querySelector('#repo-note').value"), "Inherited note")
+        self.assertEqual(self.selected(tab), "owner/repo1")
+        self.press(tab, "4")
+        tried = (None, False, True, False)
+        self.assertEqual(self.wait_for(lambda: self.record("owner/repo1"), tried), tried)
+        effective = self.browser.evaluate(tab, "marksOf('owner/repo1')")
+        self.assertTrue(effective["want"] and effective["known"] and effective["tried"])
+        self.assertEqual(effective["note"], "Inherited note")
+        self.assertEqual(self.browser.evaluate(tab, "wantedRows(true).length"), 1)
+        self.assertEqual(self.browser.evaluate(tab, "discoveries('queue').length"), 0)
+        self.press(tab, "5")
+        cleared = (None, True, False, False)
+        self.assertEqual(self.wait_for(lambda: self.record("old/one"), cleared), cleared)
+        self.assertEqual(self.browser.evaluate(tab, "discoveries('queue').length"), 1)
+        self.press(tab, "u")
+        restored = (None, True, False, True)
+        self.assertEqual(self.wait_for(lambda: self.record("old/one"), restored), restored)
+        self.assertEqual(self.record("owner/repo1"), tried)
+        self.assertEqual(self.browser.evaluate(tab, "discoveries('queue').length"), 0)
 
     def test_signal_controls_on_discoveries_and_library(self):
         seed_display(Path(self.data))

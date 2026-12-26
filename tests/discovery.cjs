@@ -61,6 +61,9 @@ const names = a => Array.from(a.html.matchAll(/data-act="today-sel" data-name="(
   const renamedAliases = {'source/tool': ['old/tool']};
   const library = [{slug: 'source-tool', title: 'source/tool', repo: 'source/tool', lineage_kind: null, tags: []}];
   const a = app(finds, {marks, library, renamedAliases});
+  a.S.settings.agentScopeOnly = false;
+  assert.deepEqual(Array.from(a.agentContext({kind: 'all'}).finds, f => f.name), ['source/tool']);
+  assert.equal(a.agentContext({kind: 'repo', id: 'fake/tool'}).repo.name, 'fake/tool');
   a.open('view=queue');
   assert.deepEqual(names(a), ['source/tool']);
   assert.equal(a.marks('source/tool').note, 'old');
@@ -82,6 +85,51 @@ const names = a => Array.from(a.html.matchAll(/data-act="today-sel" data-name="(
   a.key('1');
   assert.equal(a.marks('source/tool').verdict, 'useful');
   assert.equal(a.marks('old/tool').verdict, null);
+}
+{
+  const renamedAliases = {'new/tool': ['old/tool', 'older/tool'], 'new/away': ['old/away']};
+  const marks = {'old/tool': {known: true, want: true, note: 'keep me'}, 'older/tool': {known: true},
+    'old/away': {want: true}, 'new/away': {want: true}};
+  const a = app({[latest]: [row('new/tool')]}, {renamedAliases, marks});
+  a.open('view=want');
+  assert.deepEqual(names(a), ['new/tool', 'new/away']);
+  a.key('4');
+  assert.deepEqual(names(a), ['new/away']);
+  a.CHG['today-tried']({checked: true});
+  assert.deepEqual(names(a), ['new/tool', 'new/away']);
+  const current = a.marks('new/tool');
+  assert.deepEqual([current.want, current.known, current.tried, current.note], [true, true, true, 'keep me']);
+  a.open('view=queue');
+  assert.deepEqual(names(a), []);
+  a.open('view=all');
+  a.key('5');
+  assert.equal(a.marks('old/tool').known, false);
+  assert.equal(a.marks('older/tool').known, false);
+  a.open('view=queue');
+  assert.deepEqual(names(a), ['new/tool']);
+  a.undoLast();
+  assert.deepEqual(names(a), []);
+  assert.equal(a.S.marks['new/tool'].known, false);
+  assert.equal(a.marks('old/tool').known, true);
+  assert.equal(a.marks('older/tool').known, true);
+  a.open('view=all');
+  a.submit('repo-note', {name: 'new/tool'}, '');
+  assert.equal(a.marks('new/tool').note, '');
+  assert.equal(a.marks('old/tool').note, '');
+  a.undoLast();
+  assert.equal(a.marks('old/tool').note, 'keep me');
+}
+{
+  const a = app({[latest]: [row('new/tool')]}, {renamedAliases: {'new/tool': ['old/tool']},
+    marks: {'old/tool': {verdict: 'irrelevant', want: true}}});
+  a.open('view=all');
+  a.key('1');
+  assert.equal(a.marks('new/tool').verdict, 'useful');
+  assert.equal(a.marks('old/tool').verdict, null);
+  a.undoLast();
+  assert.equal(a.marks('old/tool').verdict, 'irrelevant');
+  assert.equal(a.marks('new/tool').want, true);
+  assert.equal(a.S.marks['new/tool'], undefined);
 }
 {
   const library = [

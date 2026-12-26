@@ -67,6 +67,19 @@ class DisplayDataTests(unittest.TestCase):
             self.assertIsNone(row["lineage_kind"])
             self.assertEqual(path.read_bytes(), before)
 
+    def test_error_only_upstream_preserves_rename_metadata_without_rescoring(self):
+        with tempfile.TemporaryDirectory() as root:
+            display = DisplayData({}, root)
+            display.signals["new/tool"] = {"overview_error": "unavailable"}
+            row = dict(full_name="Old/Tool", lineage_kind="renamed_or_transferred", canonical_repo="new/tool",
+                       description="Original", score=96, classification="ADOPT", why="Good match")
+            card = display.canonical_row(row, scorer_fn=lambda _: self.fail("scored missing metadata"))
+            for key in ("description", "score", "classification", "why"):
+                self.assertEqual(card[key], row[key])
+            clone = display.canonical_row(dict(row, lineage_kind="shadow_clone"))
+            self.assertEqual(clone["description"], "")
+            self.assertIsNone(clone["score"])
+
     def test_synthetic_card_and_missing_upstream_do_not_borrow_clone_metadata(self):
         with tempfile.TemporaryDirectory() as root:
             display = DisplayData({}, root)
@@ -75,7 +88,8 @@ class DisplayDataTests(unittest.TestCase):
             self.assertEqual(display.canonical_row(row)["description"], "")
             renamed = dict(row, lineage_kind="renamed_or_transferred")
             self.assertEqual(display.canonical_row(renamed)["description"], "Copy")
-            display.signals["source/repo"] = dict(description_text="Original", topics_json="broken", fork_count=5)
+            display.signals["source/repo"] = dict(display_name="Source/Repo", description_text="Original",
+                                                  topics_json="broken", fork_count=5)
             card = display.canonical_row(row, scorer_fn=lambda repo: {"score": 42})
             self.assertEqual((card["description"], card["topics"], card["forks"], card["score"]),
                              ("Original", [], 5, 42))

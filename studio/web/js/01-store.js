@@ -195,6 +195,7 @@ function logEvent(text, ideaId) { S.log.unshift({at: new Date().toISOString(), t
 /* ---- repos: one record per GitHub repo, joined from finds and library pages ---- */
 const REPOS = new Map();
 function repoKey(name) { return String(name || '').toLowerCase(); }
+function isQuarantined(row) { return row.lineage_kind === 'suspected_impersonator'; }
 function mergeReplacements(target, row) {
   if (!row.replaced_repos?.length) return;
   const items = new Map((target.replaced_repos || []).map(item => [repoKey(item.full_name), item]));
@@ -294,11 +295,17 @@ function repoHref(name) {
 }
 function marksOf(name) {
   const key = repoKey(name);
-  if (S.marks[key]) return S.marks[key];
-  for (const alias of D.renamedAliases?.[key] || []) {
-    if (S.marks[alias]) return S.marks[alias];
+  const aliases = D.renamedAliases?.[key];
+  if (!aliases?.length) return S.marks[key] || BLANK_MARKS;
+  const merged = {...BLANK_MARKS, name, ...S.marks[key]};
+  for (const alias of aliases) {
+    const record = S.marks[alias];
+    if (!record) continue;
+    for (const axis of AXES) {
+      if (merged[axis] === BLANK_MARKS[axis] && record[axis] !== undefined) merged[axis] = record[axis];
+    }
   }
-  return BLANK_MARKS;
+  return merged;
 }
 function isMarked(name, mark) { return marksOf(name)[mark.axis] === mark.value; }
 function activeMarks(name) { return MARKS.filter(m => isMarked(name, m)); }

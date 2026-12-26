@@ -279,26 +279,57 @@ def _resolve_lineage_map(rows):
         if len(siblings) < 2:
             continue
         winner = max(sorted(siblings), key=priority)
+        display = rows[winner].get("display_name")
+        target = repo_name(display) or winner
+        if repo_name(display) != target:
+            display = rows.get(target, {}).get("display_name") or target
+        current = rows.get(target, {})
+        if (current.get("lineage_kind") == "renamed_or_transferred"
+                and repo_name(current.get("canonical_repo")) in siblings):
+            current.update(lineage_kind="canonical", canonical_repo=None, canonical_display_name=None)
         for name in siblings:
-            if name != winner:
-                rows[name].update(lineage_kind="renamed_or_transferred", canonical_repo=winner,
-                                  canonical_display_name=rows[winner].get("display_name") or winner)
+            if name != target:
+                rows[name].update(lineage_kind="renamed_or_transferred", canonical_repo=target,
+                                  canonical_display_name=display)
 
-    # Snapshot edges so earlier resolutions cannot bypass the hop limit or hide cycles.
-    edges = {name: (repo_name(row.get("canonical_repo")), row.get("canonical_display_name"))
-             for name, row in rows.items() if row.get("lineage_kind") in COLLAPSING_KINDS}
+    # Freeze the graph before resolving any path. Only display replacements have a three-hop limit.
+    edges = {name: (row["lineage_kind"], target, row.get("canonical_display_name") or target)
+             for name, row in rows.items() if row.get("lineage_kind") in COLLAPSING_KINDS
+             and (target := repo_name(row.get("canonical_repo")))}
+    quarantined = {name: row for name, row in rows.items() if row.get("lineage_kind") == "suspected_impersonator"}
+    terminals = {}
     for start in edges:
-        current, visited = start, {start}
+        current = start
+        path = set()
+        while current in edges and current not in terminals:
+            if current in path:
+                current = None
+                break
+            path.add(current)
+            current = edges[current][1]
+        terminal = terminals.get(current, current)
+        terminals.update(dict.fromkeys(path, terminal))
+
+        row = rows[start]
+        if terminal is None:
+            row.update(lineage_kind="canonical", canonical_repo=None, canonical_display_name=None)
+            continue
+        if terminal in quarantined:
+            row.update(lineage_kind="suspected_impersonator", canonical_repo=None, canonical_display_name=None)
+            for key, value in quarantined[terminal].items():
+                if key.startswith("parent_") and row.get(key) is None:
+                    row[key] = value
+            continue
+
+        current = start
+        kind = row["lineage_kind"]
         for _ in range(3):
-            target, display = edges.get(current, (None, None))
-            if not target:
+            if current not in edges:
                 break
-            if target in visited:
-                rows[start].update(lineage_kind="canonical", canonical_repo=None, canonical_display_name=None)
-                break
-            visited.add(target)
-            rows[start].update(canonical_repo=target, canonical_display_name=display or target)
-            current = target
+            edge_kind, current, display = edges[current]
+            if edge_kind != "renamed_or_transferred":
+                kind = edge_kind
+        row.update(lineage_kind=kind, canonical_repo=current, canonical_display_name=display)
     return rows
 
 
@@ -479,7 +510,11 @@ def searchable_basename(name):
 
 
 def attributions(name, description, pitch):
-    for phrase, value in ATTRIBUTION.findall(f"{description or ''}\n{(pitch or '')[:400]}"):
+    text = f"{description or ''}\n{(pitch or '')[:400]}"
+    for match in ATTRIBUTION.finditer(text):
+        if re.search(r"\b(?:not|never|isn't|aren't|wasn't)\s+(?:a\s+|an\s+)?$", text[:match.start()], re.I):
+            continue
+        phrase, value = match.groups()
         target = repo_name(value.rstrip("."))
         if not target or target == name:
             continue

@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 import urllib.request
-from collections import Counter
+from collections import defaultdict
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -104,11 +104,11 @@ def library_priority(previous, name):
     return bool(row.get("overview_error")), checked is not None, checked or "", name
 
 
-def queue_targets(radar, previous, outcomes_marks, limit, library_basenames=(), *, exclude=()):
+def queue_targets(radar, previous, outcomes_marks, limit, library_repos=(), *, exclude=()):
     if not limit:
         return {}
     rows = {}
-    counts = Counter()
+    seen_by_base = defaultdict(set)
     filename = radar.SETTINGS["output.file_prefix"] + "-repos-daily.txt"
     for day in sorted(Path(radar.OUTPUT_DIR).glob("????-??-??"), reverse=True):
         if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day.name):
@@ -126,10 +126,10 @@ def queue_targets(radar, previous, outcomes_marks, limit, library_basenames=(), 
                 marks = outcomes_marks.get(name, {})
                 if not name or marks.get("verdict") is not None or marks.get("known") is True:
                     continue
-                counts[name.split("/")[1]] += 1
+                seen_by_base[name.split("/")[1]].add(name)
                 old = previous.get(name, {})
                 if (old.get("lineage_kind") is not None and not old.get("vitality_stale")
-                        and old.get("overview_error") is None):
+                        and old.get("overview_error") is None and old.get("lineage_error") is None):
                     continue
                 if name not in exclude and name not in rows:
                     current = rows[name] = {"full_name": match[1], "description": ""}
@@ -137,13 +137,16 @@ def queue_targets(radar, previous, outcomes_marks, limit, library_basenames=(), 
                 current["description"] = line.partition(":")[2].strip()
                 current = None
 
-    known = set(library_basenames)
-    known.update(name.split("/")[1] for name in previous.keys() | outcomes_marks.keys() if signals.repo_name(name))
+    known_by_base = defaultdict(set)
+    for value in set(library_repos) | previous.keys() | outcomes_marks.keys():
+        name = signals.repo_name(value)
+        if name:
+            known_by_base[name.split("/")[1]].add(name)
 
     def priority(name):
         basename = name.split("/")[1]
         if (len(basename) >= 4 and basename not in signals.GENERIC_REPO_NAMES
-                and (counts[basename] >= 2 or basename in known)):
+                and (len(seen_by_base[basename]) >= 2 or known_by_base[basename] - {name})):
             return 0
         if re.search(r"\b(fork|mirror|clone|adapted from)\b", rows[name]["description"], re.I):
             return 1
@@ -170,7 +173,7 @@ def select_targets(radar, rows, previous, top, *, queue_limit=None):
     snapshot = set(selected) if weekly else set()
     folder = radar.SETTINGS["index.library_dir"]
     cap = radar.SETTINGS["signals.library_cap"]
-    library_basenames = set()
+    library_repos = set()
     if folder:
         candidates = set()
         for page in Path(folder).glob("*.md"):
@@ -179,7 +182,7 @@ def select_targets(radar, rows, previous, top, *, queue_limit=None):
             name = library_repo(page)
             if not name:
                 continue
-            library_basenames.add(name.split("/")[1])
+            library_repos.add(name)
             if name in selected or queue_limit is not None:
                 continue
             if not previous.get(name, {}).get("vitality_stale", True):
@@ -192,7 +195,7 @@ def select_targets(radar, rows, previous, top, *, queue_limit=None):
         limit = queue_limit if queue_limit is not None else radar.SETTINGS["signals.queue_cap"]
         if limit:
             marks = radar.resolve_all_marks(radar.load_outcomes())
-            selected.update(queue_targets(radar, previous, marks, limit, library_basenames, exclude=selected))
+            selected.update(queue_targets(radar, previous, marks, limit, library_repos, exclude=selected))
     return selected, snapshot
 
 
@@ -536,15 +539,23 @@ def batch_upstreams(graph, overviews, index):
     return searches
 
 
-def finish_lineage(name, changes, old, data, history, pitch, candidates, now):
+def finish_lineage(name, changes, old, data, history, pitch, candidates, now, *, evidence_error=None):
     row = dict(old)
     for fields in changes.values():
         row.update(fields)
+    days = row.get("post_fork_commit_days")
     if not row.get("vitality_error"):
-        row["post_fork_commit_days"] = signals.post_create_commit_days(history[0], row["repo_created_at"], now.date())
-    lineage = signals.classify_lineage(name, row, data, candidates, pitch, now.date())
-    lineage.update(post_fork_commit_days=row.get("post_fork_commit_days"),
-                   lineage_checked_at=now.isoformat(), lineage_error=None)
+        days = signals.post_create_commit_days(history[0], row["repo_created_at"], now.date())
+    lineage = signals.classify_lineage(name, dict(row, post_fork_commit_days=days), data, candidates, pitch, now.date())
+    if not evidence_error and row.get("is_fork") == 0 and changes.get("pitch", {}).get("pitch_error"):
+        evidence_error = "README unavailable for lineage"
+    if lineage["lineage_kind"] != "canonical":
+        evidence_error = None
+    if evidence_error and old.get("lineage_kind") is not None:
+        # Keep the previous measurement in both the database and the row used for credibility.
+        lineage = {"lineage_error": evidence_error}
+    else:
+        lineage.update(post_fork_commit_days=days, lineage_checked_at=now.isoformat(), lineage_error=evidence_error)
     changes["lineage"] = lineage
     row.update(lineage)
     flags, penalty = signals.credibility(row, now.date())
@@ -574,6 +585,7 @@ def enrich(db, api, targets, previous, settings, stack, now, generation, snapsho
         heads = {name: row["head_sha"] for name, row in overviews.items() if row.get("head_sha")}
         histories = graph.histories(heads, since.isoformat(), settings["signals.vitality_max_pages"])
         searches = batch_upstreams(graph, overviews, index)
+        ref_errors = set()
 
         def save(name, changes, pitch, refs):
             if not changes["overview"].get("overview_error"):
@@ -583,12 +595,14 @@ def enrich(db, api, targets, previous, settings, stack, now, generation, snapsho
                     match = index.get(ref.split("/")[1], {}).get(ref)
                     if match:
                         candidates[ref] = match
+                error = None
+                if isinstance(searches.get(basename), FetchError):
+                    error = "upstream search unavailable"
+                elif ref_errors.intersection(refs):
+                    error = "upstream reference unavailable"
                 finish_lineage(name, changes, previous.get(name, {}), data[name],
-                               histories.get(name, ([], False)), pitch, candidates.values(), now)
-                lineage = changes["lineage"]
-                if isinstance(searches.get(basename), FetchError) and lineage["lineage_kind"] == "canonical":
-                    lineage["lineage_error"] = "upstream search unavailable"
-                canonical = lineage["canonical_repo"]
+                               histories.get(name, ([], False)), pitch, candidates.values(), now, evidence_error=error)
+                canonical = changes["lineage"].get("canonical_repo")
                 known = previous.get(canonical, {})
                 if (allow_followup and canonical and canonical not in targets and len(followup) < 40
                         and (known.get("overview_error") or known.get("display_name") is None)):
@@ -619,7 +633,9 @@ def enrich(db, api, targets, previous, settings, stack, now, generation, snapsho
         references = list(missing)
         for offset in range(0, len(references), signals.BATCH_SIZE):
             chunk = references[offset:offset + signals.BATCH_SIZE]
-            add_candidates(index, graph.batch(dict.fromkeys(chunk, signals.UPSTREAM_REF)).values())
+            results = graph.batch(dict.fromkeys(chunk, signals.UPSTREAM_REF))
+            ref_errors.update(ref for ref, result in results.items() if isinstance(result, FetchError))
+            add_candidates(index, results.values())
         for item in pending:
             failed += save(*item)
     if followup:

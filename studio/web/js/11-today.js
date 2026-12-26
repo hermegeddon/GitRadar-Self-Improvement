@@ -2,7 +2,7 @@
 const TODAY_UI = {signals: {}, sel: null, checked: new Set(), filter: 'all', withTried: false, kind: '', lang: '', day: null, page: [], query: '', route: null};
 /* Undo and a failed save can only take back the latest edit of each repo's axis. */
 function changeMarks(names, axis, value, label) {
-  const changes = names.map(name => ({name, key: repoKey(name), before: axisOf(S.marks, repoKey(name), axis)}))
+  const changes = names.map(name => ({name, key: repoKey(name), before: marksOf(name)[axis]}))
     .filter(c => c.before !== value);
   if (!changes.length) { toast('No change: that is already set', null); render(); return; }
 
@@ -13,6 +13,18 @@ function changeMarks(names, axis, value, label) {
   doAction(label, () => {
     const stamp = axis === 'note' ? {} : {at: new Date().toISOString()};
     changes.forEach(c => {
+      // Undo restores each value under the name that owned it before the edit.
+      c.ownBefore = axisOf(S.marks, c.key, axis);
+      c.aliases = [];
+      if (value === BLANK_MARKS[axis] || axis === 'verdict' || axis === 'note') {
+        for (const alias of D.renamedAliases?.[c.key] || []) {
+          const before = axisOf(S.marks, alias, axis);
+          if (before === BLANK_MARKS[axis]) continue;
+          const name = S.marks[alias]?.name || alias;
+          const revision = setLocalAxis(alias, axis, BLANK_MARKS[axis], {name});
+          c.aliases.push({alias, name, before, revision});
+        }
+      }
       c.revision = setLocalAxis(c.key, axis, value, {name: c.name, ...stamp}, unsaved => {
         if (axis === 'note' && !NOTE_DRAFTS.has(c.key)) NOTE_DRAFTS.set(c.key, unsaved);
         backToRow(c);
@@ -24,7 +36,12 @@ function changeMarks(names, axis, value, label) {
     const current = changes.filter(c => AXIS_REV.get(c.key + '|' + axis) === c.revision
       && axisOf(S.marks, c.key, axis) === value);
     current.forEach(c => {
-      setLocalAxis(c.key, axis, c.before, {name: c.name});
+      setLocalAxis(c.key, axis, c.ownBefore, {name: c.name});
+      for (const {alias, name, before, revision} of c.aliases) {
+        if (AXIS_REV.get(alias + '|' + axis) === revision && axisOf(S.marks, alias, axis) === BLANK_MARKS[axis]) {
+          setLocalAxis(alias, axis, before, {name});
+        }
+      }
       backToRow(c);
     });
     return current.length > 0;
@@ -104,15 +121,23 @@ function discoveryRows(days) {
 }
 const discoveryHistory = discoveryRows([...scanDays].reverse());
 const discoveryKeys = new Set(discoveryHistory.map(f => repoKey(f.full_name)));
+const aliasToCanonical = new Map();
 for (const [name, aliases] of Object.entries(D.renamedAliases || {})) {
-  if (discoveryKeys.has(name)) aliases.forEach(alias => discoveryKeys.add(alias));
+  for (const alias of aliases) aliasToCanonical.set(alias, name);
 }
 /* Everything wanted, including repos marked from the library or the command line that no scan listed. */
 function wantedRows(withTried) {
-  const elsewhere = Object.entries(S.marks).filter(([key]) => !discoveryKeys.has(key)).map(([key, m]) => repo(key) || {full_name: m.name});
-  return discoveryHistory.concat(elsewhere).filter(f => { const m = marksOf(f.full_name); return m.want && (withTried || !m.tried); });
+  const elsewhere = new Map();
+  for (const key of Object.keys(S.marks)) {
+    const name = aliasToCanonical.get(key) || key;
+    if (discoveryKeys.has(name) || elsewhere.has(name)) continue;
+    elsewhere.set(name, repo(name) || {full_name: S.marks[name]?.name || name});
+  }
+  return discoveryHistory.concat([...elsewhere.values()]).filter(f => {
+    const m = marksOf(f.full_name);
+    return m.want && (withTried || !m.tried);
+  });
 }
-function isQuarantined(row) { return row.lineage_kind === 'suspected_impersonator'; }
 function showingQuarantined(filters = TODAY_UI.signals) {
   return !!(filters.quarantined || filters.flags === 'suspected_impersonator' || filters.lineage === 'suspected_impersonator');
 }

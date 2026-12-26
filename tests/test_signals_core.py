@@ -176,6 +176,48 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(rows["a/a"]["canonical_repo"], "b/a")
         self.assertEqual(rows["c/a"]["canonical_repo"], "b/a")
 
+    def test_newer_old_name_repairs_only_a_stale_sibling_redirect(self):
+        for redirect, expected in [("old/tool", None), ("another/tool", "another/tool")]:
+            rows = {
+                "new/tool": dict(github_repo_id=1, display_name="New/Tool", overview_checked_at="2026-01-01",
+                                 lineage_kind="renamed_or_transferred", canonical_repo=redirect),
+                "old/tool": dict(github_repo_id=1, display_name="New/Tool", overview_checked_at="2026-01-02"),
+            }
+            core._resolve_lineage_map(rows)
+            self.assertEqual(rows["new/tool"]["canonical_repo"], expected)
+            self.assertEqual(rows["old/tool"]["canonical_repo"], expected or "new/tool")
+
+    def test_renamed_fork_or_clone_never_becomes_an_upstream_alias(self):
+        for kind in ("trivial_fork", "shadow_clone"):
+            rows = {"spam/tool": dict(lineage_kind="renamed_or_transferred", canonical_repo="spam-org/tool"),
+                    "spam-org/tool": dict(lineage_kind=kind, canonical_repo="legit/tool")}
+            core._resolve_lineage_map(rows)
+            self.assertEqual(rows["spam/tool"]["canonical_repo"], "legit/tool")
+            self.assertEqual(rows["spam/tool"]["lineage_kind"], kind)
+
+    def test_renamed_impersonator_inherits_quarantine_and_missing_parent_fields(self):
+        rows = {"old/tool": dict(lineage_kind="renamed_or_transferred", canonical_repo="copy/tool",
+                                 parent_stars=0),
+                "copy/tool": dict(lineage_kind="suspected_impersonator", parent_repo="source/tool",
+                                  parent_display_name="Source/Tool", parent_stars=800)}
+        core._resolve_lineage_map(rows)
+        old = rows["old/tool"]
+        self.assertEqual(old["lineage_kind"], "suspected_impersonator")
+        self.assertIsNone(old["canonical_repo"])
+        self.assertIsNone(old["canonical_display_name"])
+        self.assertEqual((old["parent_repo"], old["parent_display_name"], old["parent_stars"]),
+                         ("source/tool", "Source/Tool", 0))
+
+    def test_cycle_longer_than_display_limit_resets_every_entry(self):
+        rows = {name: dict(lineage_kind="renamed_or_transferred", canonical_repo=target)
+                for name, target in [("e/e", "a/a"), ("a/a", "b/b"), ("b/b", "c/c"),
+                                     ("c/c", "d/d"), ("d/d", "a/a")]}
+        core._resolve_lineage_map(rows)
+        for row in rows.values():
+            self.assertEqual(row["lineage_kind"], "canonical")
+            self.assertIsNone(row["canonical_repo"])
+            self.assertIsNone(row["canonical_display_name"])
+
     def test_three_hops_and_cycle(self):
         rows = {name: dict(lineage_kind="shadow_clone", canonical_repo=target) for name, target in
                 [("a/a", "b/b"), ("b/b", "c/c"), ("c/c", "d/d"), ("d/d", "e/e"),
@@ -231,6 +273,7 @@ class LineageTests(unittest.TestCase):
             ("yyexee/crawl4ai", "unclecode/crawl4ai", "Spider crawler", "Headless crawler", "shadow_clone"),
             ("apisanddebug09/vllm", "vllm-project/vllm", "Inference serving", "GPU serving inference", "shadow_clone"),
             ("alice/prism", "PrismJS/prism", "Rust storage engine", "Highlight syntax in JS", "canonical"),
+            ("alice/prism", "PrismJS/prism", "Not a fork of PrismJS/prism", "Highlight syntax in JS", "canonical"),
             ("alice/service", "fastapi/fastapi", "based on fastapi/fastapi", "API", "canonical"),
             ("alice/service", "fastapi/fastapi", "mirror of fastapi/fastapi", "API", "shadow_clone"),
         ]:

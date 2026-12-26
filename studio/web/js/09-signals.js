@@ -12,8 +12,8 @@ function mostAlive(a, b) {
     || (b.score ?? -1) - (a.score ?? -1)
     || name(a).localeCompare(name(b)) || (a.slug || '').localeCompare(b.slug || '');
 }
-function matchesSignals(row, filters) {
-  if (!showingQuarantined(filters) && isQuarantined(row)) return false;
+function matchesSignals(row, filters, view = 'today') {
+  if (view !== 'library' && !showingQuarantined(filters) && isQuarantined(row)) return false;
   if (filters.lineage === 'replaced') {
     if (!row.replaced_repos?.length) return false;
   } else if (filters.lineage && row.lineage_kind !== filters.lineage) return false;
@@ -88,7 +88,7 @@ function signalControls(view, rows, filters) {
     ${select('buy', 'Buy-in', ['self-contained', 'paid-api', 'hardware', 'external-service', 'unknown'])}
     ${select('flags', 'Cautions', cautionChoices)}
     ${select('lineage', 'Lineage', ['canonical', 'meaningful_fork', 'replaced', 'suspected_impersonator'])}
-    <label class="actions small"><input type="checkbox" data-change="signals" data-view="${view}" data-k="quarantined" ${filters.quarantined ? 'checked' : ''}> Show quarantined${qCount ? ` (${qCount})` : ''}</label>
+    ${view === 'today' ? `<label class="actions small"><input type="checkbox" data-change="signals" data-view="${view}" data-k="quarantined" ${filters.quarantined ? 'checked' : ''}> Show quarantined${qCount ? ` (${qCount})` : ''}</label>` : ''}
     ${select('week', 'Weekly activity', ['any', 'substantive_update', 'minor_or_code_push', 'new'])}
     ${view === 'today' ? select('order', 'Order', ['alive'], 'Scan order') : ''}
     <label class="actions small"><input type="checkbox" data-change="signals" data-view="${view}" data-k="hide" ${filters.hide ? 'checked' : ''}> Hide installed</label>

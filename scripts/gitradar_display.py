@@ -72,6 +72,7 @@ class DisplayData:
 
         native = (native_lookup or {}).get(key)
         signal = {k: display_value(v) for k, v in self.signals.get(key, {}).items()}
+        usable = bool(signal.get("display_name") and not signal.get("overview_error"))
         names = (signal.get("display_name"), row.get("canonical_display_name"), key)
         name = next(value for value in names if repo_name(value) == key)
         metadata = {
@@ -84,11 +85,12 @@ class DisplayData:
             card = dict(native)
             card.update({k: v for k, v in metadata.items() if v not in (None, "", [])})
         else:
-            if not signal and kind == "renamed_or_transferred":
-                metadata["description"] = row.get("description") or ""
             card = dict(metadata, full_name=name, html_url=f"https://github.com/{name}",
                         issues=None, score=None, classification=None, why=None)
-            if signal and scorer_fn:
+            if not usable and kind == "renamed_or_transferred":
+                card.update(description=row.get("description") or "", score=row.get("score"),
+                            classification=row.get("classification"), why=row.get("why"))
+            if usable and scorer_fn:
                 card.update(scorer_fn(card))
         card.update(self.fields(card["full_name"]))
         card["replaced_repos"] = [{"full_name": row["full_name"], "lineage_kind": kind}]

@@ -252,6 +252,76 @@ class EnrichmentTests(unittest.TestCase):
     def rows(self):
         return cli.signals.read_repo_signals_map(self.db)
 
+    def test_queue_priority_requires_another_repo_with_the_same_basename(self):
+        for offset, names in enumerate([["solo/repeated", "solo/hasrow", "a/dupe-tool", "b/dupe-tool"],
+                                        ["Solo/Repeated"]]):
+            day = self.output / (self.today - timedelta(days=offset)).isoformat()
+            day.mkdir(parents=True)
+            (day / "gitradar-repos-daily.txt").write_text("".join(f"[REPO] {name} | score:90\n" for name in names))
+        radar = cli.load_radar(str(self.settings), "daily")
+        previous = {"solo/hasrow": {"vitality_stale": True}}
+        marks = {"solo/repeated": {"want": True}}
+        targets = cli.queue_targets(radar, previous, marks, 2, {"solo/hasrow"})
+        self.assertEqual(list(targets), ["a/dupe-tool", "b/dupe-tool"])
+        for sources in [({"other/hasrow": {}}, {}, ()), ({}, {"other/hasrow": {}}, ()), ({}, {}, {"other/hasrow"})]:
+            previous, marks, library = sources
+            self.assertEqual(list(cli.queue_targets(radar, previous, marks, 1, library)), ["solo/hasrow"])
+
+    def test_incomplete_evidence_preserves_quarantine_and_requeues_fresh_rows(self):
+        name = "copy/widget"
+        self.publish([{"full_name": name}])
+        listing = self.output / self.today.isoformat() / "gitradar-repos-daily.txt"
+        listing.write_text(f"[REPO] {name} | score:90\n")
+        radar = cli.load_radar(str(self.settings), "daily")
+        overview = dict(createdAt="2020-01-01", pushedAt=self.push, stargazerCount=60, nameWithOwner=name,
+                        databaseId=11, forkCount=2, isFork=False, isArchived=False, licenseInfo=None,
+                        defaultBranchRef={"name": "main", "target": {"oid": "abc123"}})
+
+        def batch(selections):
+            if name in selections:
+                return {name: overview}
+            self.assertEqual(selections, {"legit/tool": cli.signals.UPSTREAM_REF})
+            return {"legit/tool": cli.FetchError("GraphQL repository unavailable")}
+
+        def search(query):
+            self.assertIn("search(", query)
+            if failure == "search":
+                raise cli.FetchError("remote text", 502)
+            return {"data": {"s0": {"nodes": []}}}
+
+        with (patch.object(cli.signals.GraphQL, "batch", side_effect=batch),
+              patch.object(cli.signals.GraphQL, "histories", return_value={}),
+              patch.object(cli.GitHub, "graphql", side_effect=search)):
+            failure = "search"
+            self.invoke()
+            first = self.rows()[name]
+            self.assertEqual(first["lineage_kind"], "canonical")
+            self.assertEqual(first["lineage_error"], "upstream search unavailable")
+            with closing(cli.signals.open_writer(self.db)) as db:
+                cli.signals.upsert_family(db, name, "lineage", dict(
+                    lineage_kind="suspected_impersonator", parent_repo="legit/tool", post_fork_commit_days=3,
+                    lineage_checked_at="2026-01-01", lineage_error=None))
+                db.commit()
+            for failure, diagnostic in [("search", "upstream search unavailable"),
+                                        ("ref", "upstream reference unavailable"),
+                                        ("readme", "README unavailable for lineage")]:
+                with self.subTest(failure=failure):
+                    overview["description"] = "mirror of legit/tool" if failure == "ref" else ""
+                    self.readme = 503 if failure == "readme" else b"tool"
+                    self.invoke()
+                    row = self.rows()[name]
+                    self.assertEqual(row["lineage_kind"], "suspected_impersonator")
+                    self.assertIn("suspected_impersonator", json.loads(row["caution_flags_json"]))
+                    self.assertEqual(row["lineage_error"], diagnostic)
+                    self.assertEqual((row["parent_repo"], row["post_fork_commit_days"], row["lineage_checked_at"]),
+                                     ("legit/tool", 3, "2026-01-01"))
+                    self.assertFalse(row["vitality_stale"])
+                    self.assertIn(name, cli.queue_targets(radar, self.rows(), {}, 1))
+            self.readme = b"tool"
+            self.invoke()
+            self.assertIsNone(self.rows()[name]["lineage_error"])
+            self.assertNotIn(name, cli.queue_targets(radar, self.rows(), {}, 1))
+
     def test_queue_priority_backfill_without_generation_and_daily_cap(self):
         day = self.output / self.today.isoformat()
         day.mkdir(parents=True)
@@ -312,7 +382,11 @@ class EnrichmentTests(unittest.TestCase):
             self.invoke("--top", "2")
         rows = self.rows()
         self.assertEqual(set(rows), {"copy/widget", "copy/other", "source/widget", "source/second"})
-        self.assertEqual(rows["copy/widget"]["lineage_kind"], "shadow_clone")
+        with closing(sqlite3.connect(self.db)) as db:
+            stored = db.execute("SELECT lineage_kind, canonical_repo FROM repo_signals WHERE repo_norm='copy/widget'")
+            self.assertEqual(stored.fetchone(), ("shadow_clone", "source/widget"))
+        self.assertEqual(rows["copy/widget"]["lineage_kind"], "trivial_fork")
+        self.assertEqual(rows["copy/widget"]["canonical_repo"], "root/third")
         self.assertEqual(rows["copy/other"]["parent_repo"], "source/second")
         self.assertEqual(rows["source/second"]["lineage_kind"], "trivial_fork")
         self.assertEqual(sum("search(" in q for q in requests), 1)
