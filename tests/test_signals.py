@@ -178,6 +178,7 @@ class EnrichmentTests(unittest.TestCase):
         self.upstreams = []
         self.reference_error = None
         self.commits_error = None
+        self.unavailable_paths = set()
         self.owner_created = "2020-01-01T00:00:00Z"
         self.paths = ["install.ps1"]
         self.topics = []
@@ -219,6 +220,8 @@ class EnrichmentTests(unittest.TestCase):
         self.assertEqual(request.get_header("Authorization"), "Bearer example")
         path = request.selector
         self.calls.append(path)
+        if path in self.unavailable_paths:
+            raise HTTPError(path, 502, "private", {}, None)
         if path == "/graphql":
             query = json.loads(request.data)["query"]
             if "search(" in query:
@@ -323,6 +326,55 @@ class EnrichmentTests(unittest.TestCase):
     def test_commits_502_preserves_upstream_matched_quarantine(self):
         self.publish_widgetry(stars=60, forks=0)
         self.check_commit_count_outage()
+
+    def check_first_metadata_outage(self, path, diagnostic):
+        self.publish_widgetry(stars=60, forks=0, matching_source=False)
+        self.owner_created = self.today.isoformat()
+        self.unavailable_paths.add(path)
+        self.invoke()
+        previous = self.rows()
+        row = previous["lure/widgetry"]
+        self.assertEqual(row["lineage_kind"], "canonical")
+        self.assertEqual(row["lineage_error"], diagnostic)
+        self.assertFalse(row["vitality_stale"])
+
+        # Priority 3 follows even an ordinary unmeasured repo listed later.
+        radar = cli.load_radar(str(self.settings), "daily")
+        listing = self.output / self.today.isoformat() / "gitradar-repos-daily.txt"
+        original = listing.read_text()
+        listing.write_text(original + "[REPO] solo/plain | score:10\n")
+        self.assertEqual(list(cli.queue_targets(radar, previous, {}, 2)), ["solo/plain", "lure/widgetry"])
+        listing.write_text(original)
+
+        self.unavailable_paths.clear()
+        self.calls.clear()
+        self.invoke("--backfill-queue")
+        self.assertIn(path, self.calls)
+        self.assert_quarantined()
+        self.assertNotIn("lure/widgetry", cli.queue_targets(radar, self.rows(), {}, 1))
+
+    def test_first_owner_502_retries_young_owner_check(self):
+        self.check_first_metadata_outage("/users/lure", "owner metadata unavailable")
+
+    def test_first_tree_502_retries_young_owner_check(self):
+        self.check_first_metadata_outage("/repos/lure/widgetry/git/trees/abc123?recursive=1",
+                                         "tree metadata unavailable")
+
+    def test_failed_refresh_uses_saved_owner_and_tree_for_lineage(self):
+        self.publish_widgetry(stars=60, forks=0, matching_source=False)
+        self.invoke()
+        first = self.rows()["lure/widgetry"]
+        self.push = "2026-01-03T00:00:00Z"
+        self.unavailable_paths.update({"/users/lure", "/repos/lure/widgetry/git/trees/abc123?recursive=1"})
+        self.invoke()
+        row = self.rows()["lure/widgetry"]
+        self.assertTrue(row["owner_error"])
+        self.assertTrue(row["tree_error"])
+        for column in ("owner_created_at", "tree_truncated", "commit_count"):
+            self.assertIsNotNone(first[column])
+            self.assertEqual(row[column], first[column])
+        self.assertEqual(row["lineage_kind"], "canonical")
+        self.assertIsNone(row["lineage_error"])
 
     def test_missing_count_on_cached_tree_keeps_retry_diagnostic(self):
         self.publish_widgetry(stars=60, forks=0, matching_source=False)

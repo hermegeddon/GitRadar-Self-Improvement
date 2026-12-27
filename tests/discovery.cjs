@@ -568,5 +568,48 @@ const five = {[latest]: ['a/1', 'b/2', 'c/3', 'd/4', 'e/5'].map((name, i) => row
   sent.at(-1).resolve({record: record('old/tool', {note: old.note}), summary: {}});
   await settle();
   assert.equal(saved.marks('new/tool').note, old.note);
+
+  // Undo must restore the original before clearing the only saved replacement.
+  for (const [axis, original, replacement, blank] of [
+    ['note', 'original note', 'new note', ''],
+    ['verdict', 'irrelevant', 'useful', null],
+  ]) {
+    for (const refuseRestore of [true, false]) {
+      const server = {'old/tool': original, 'new/tool': blank};
+      const writes = [];
+      const page = app({[latest]: [row('new/tool')]}, {
+        marks: {'old/tool': {[axis]: original}}, renamedAliases: {'new/tool': ['old/tool']},
+        async api(method, path, body) {
+          const value = body.verdict === 'notforme' ? 'irrelevant' : body[axis];
+          writes.push([body.name, value]);
+          if (refuseRestore && body.name === 'old/tool' && value !== blank) throw new Error('refused');
+          server[body.name] = value;
+          return {record: record(body.name, {[axis]: value}), summary: {}};
+        },
+      });
+      page.open('view=all');
+      if (axis === 'note') page.submit('repo-note', {name: 'new/tool'}, replacement);
+      else page.key('1');
+      await settle();
+      assert.deepEqual(writes, [['new/tool', replacement], ['old/tool', blank]]);
+      writes.length = 0;
+      page.undoLast();
+      await settle();
+      if (refuseRestore) {
+        assert.deepEqual(writes, [['old/tool', original]]);
+        assert.match(page.toasts.at(-1).text, /Could not save the (note|mark) on old\/tool: refused/);
+      } else {
+        assert.deepEqual(writes, [['old/tool', original], ['new/tool', blank]]);
+      }
+      assert.equal(server['new/tool'], refuseRestore ? replacement : blank);
+      assert.equal(server['old/tool'], refuseRestore ? blank : original);
+      for (const store of [page.S.marks, page.SYNCED_MARKS]) {
+        for (const name of Object.keys(server)) assert.equal(store[name]?.[axis] ?? blank, server[name]);
+      }
+      assert.equal(page.marks('new/tool')[axis], refuseRestore ? replacement : original);
+      page.undoLast();
+      assert.equal(page.toasts.at(-1).text, 'Nothing to undo');
+    }
+  }
   console.log('Discovery views passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });

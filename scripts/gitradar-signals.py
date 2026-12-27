@@ -553,8 +553,14 @@ def finish_lineage(name, changes, old, data, history, pitch, candidates, now, *,
     if not row.get("vitality_error"):
         days = signals.post_create_commit_days(history[0], row["repo_created_at"], now.date())
     lineage = signals.classify_lineage(name, dict(row, post_fork_commit_days=days), data, candidates, pitch, now.date())
-    if not evidence_error and row.get("is_fork") == 0 and changes.get("pitch", {}).get("pitch_error"):
-        evidence_error = "README unavailable for lineage"
+    if not evidence_error and row.get("is_fork") == 0:
+        if changes.get("pitch", {}).get("pitch_error"):
+            evidence_error = "README unavailable for lineage"
+        elif changes.get("owner", {}).get("owner_error") and row.get("owner_created_at") is None:
+            evidence_error = "owner metadata unavailable"
+        elif changes.get("tree", {}).get("tree_error") and (
+                row.get("tree_truncated") is None or row.get("commit_count") is None):
+            evidence_error = "tree metadata unavailable"
     kind = lineage["lineage_kind"]
     was_quarantined = old.get("lineage_kind") == "suspected_impersonator"
     if kind in ("suspected_impersonator", "renamed_or_transferred") or (not was_quarantined and kind != "canonical"):

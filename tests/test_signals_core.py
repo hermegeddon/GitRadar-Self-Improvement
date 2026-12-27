@@ -1,6 +1,7 @@
 """Offline signal contracts including native Windows SQLite and URI handling."""
 
 import json
+import re
 import sqlite3
 import sys
 import tempfile
@@ -268,13 +269,42 @@ class LineageTests(unittest.TestCase):
                                                "s1": {"nodes": []}}, "errors": [{"path": ["s1"]}]})
         graph = core.GraphQL(request)
         results = graph.upstream_searches(["prism", "prism", *[f"name{i}" for i in range(10)]])
-        self.assertEqual(request.call_count, 2)
-        self.assertEqual(request.call_args_list[0].args[0].count("search("), 10)
+        self.assertEqual([call.args[0].count("search(") for call in request.call_args_list], [4, 4, 3])
         self.assertEqual(results["prism"], [{"nameWithOwner": "Test/Prism"}])
         self.assertIsInstance(results["name0"], core.FetchError)
         graph.failures = 3
         self.assertIsInstance(graph.upstream_searches(["prism"])["prism"], core.FetchError)
-        self.assertEqual(request.call_count, 2)
+        self.assertEqual(request.call_count, 3)
+
+    def test_search_splits_isolate_one_failure_and_reindex_both_halves(self):
+        for status in (502, 503, 504, "timeout"):
+            with self.subTest(status=status):
+                batches = []
+                failures = []
+
+                def request(query):
+                    pairs = re.findall(r'(s\d+): search\(query: "(\w+) in:name', query)
+                    self.assertEqual([alias for alias, _ in pairs], [f"s{i}" for i in range(len(pairs))])
+                    names = [name for _, name in pairs]
+                    batches.append(names)
+                    failures.append(graph.failures)
+                    if len(names) > 1 or names == ["bad"]:
+                        raise core.FetchError("retry", status)
+                    return {"data": {"s0": {"nodes": [{"nameWithOwner": f"source/{names[0]}"}]}}}
+
+                graph = core.GraphQL(request)
+                results = graph.upstream_searches(["bad", "one", "two", "three"])
+                self.assertEqual(batches, [["bad", "one", "two", "three"], ["bad", "one"], ["bad"], ["one"],
+                                           ["two", "three"], ["two"], ["three"]])
+                self.assertEqual(failures, [0, 0, 0, 1, 0, 0, 0])
+                self.assertEqual(results["bad"].status, status)
+                for name in ("one", "two", "three"):
+                    self.assertEqual(results[name], [{"nameWithOwner": f"source/{name}"}])
+                self.assertEqual(graph.failures, 0)
+
+    def test_neither_nor_excludes_both_negated_attributions(self):
+        text = "neither a fork of first/tool nor a mirror of second/tool. Fork of third/tool"
+        self.assertEqual(list(core.attributions("me/tool", text, "")), ["third/tool"])
 
     def test_negated_attributions_do_not_hide_later_positive_matches(self):
         for prefix in ("This is not the", "no longer a", "isn’t a", "aren’t", "wasn't a", "neither a", "never a"):
@@ -357,7 +387,7 @@ class VitalityTests(unittest.TestCase):
             self.assertEqual(error.status, "not_found" if i in (0, 1) else None)
 
     def test_graphql_split_partial_alias_and_circuit_breaker(self):
-        for status in (502, "timeout"):
+        for status in (502, 503, 504, "timeout"):
             request = Mock(side_effect=[core.FetchError("retry", status),
                                         {"data": {"r0": {"ok": True}}},
                                         {"data": {"r0": {}, "r1": {"ok": True}},

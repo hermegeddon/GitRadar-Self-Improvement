@@ -10,10 +10,10 @@ function changeMarks(names, axis, value, label) {
   const selected = TODAY_UI.sel;
   let successor;
   const backToRow = c => { if (c.name === selected && TODAY_UI.sel === successor) TODAY_UI.sel = selected; };
-  function restoreAliases(aliases) {
+  function restoreAliases(aliases, onFail) {
     for (const {alias, name, before, revision} of aliases) {
       if (AXIS_REV.get(alias + '|' + axis) === revision && axisOf(S.marks, alias, axis) === BLANK_MARKS[axis]) {
-        setLocalAxis(alias, axis, before, {name});
+        setLocalAxis(alias, axis, before, {name}, onFail);
       }
     }
   }
@@ -56,8 +56,14 @@ function changeMarks(names, axis, value, label) {
     const current = changes.filter(c => AXIS_REV.get(c.key + '|' + axis) === c.revision
       && axisOf(S.marks, c.key, axis) === value);
     current.forEach(c => {
-      setLocalAxis(c.key, axis, c.ownBefore, {name: c.name});
-      restoreAliases(c.aliases);
+      c.revision = setLocalAxis(c.key, axis, c.ownBefore, {name: c.name});
+      restoreAliases(c.aliases, () => {
+        // A refused restore must cancel the pending clear without undoing a newer edit.
+        if (AXIS_REV.get(c.key + '|' + axis) === c.revision && axisOf(S.marks, c.key, axis) === c.ownBefore
+            && axisOf(SYNCED_MARKS, c.key, axis) === value) {
+          setLocalAxis(c.key, axis, value, {name: c.name});
+        }
+      });
       backToRow(c);
     });
     return current.length > 0;

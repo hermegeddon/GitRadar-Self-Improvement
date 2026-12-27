@@ -512,7 +512,7 @@ def searchable_basename(name):
 def attributions(name, description, pitch):
     text = f"{description or ''}\n{(pitch or '')[:400]}"
     for match in ATTRIBUTION.finditer(text):
-        if re.search(r"\b(?:not|never|no\s+longer|neither|isn['\u2019]t|aren['\u2019]t|wasn['\u2019]t)"
+        if re.search(r"\b(?:not|never|no\s+longer|neither|nor|isn['\u2019]t|aren['\u2019]t|wasn['\u2019]t)"
                      r"\s+(?:a\s+|an\s+|the\s+)?$", text[:match.start()], re.I):
             continue
         phrase, value = match.groups()
@@ -851,6 +851,7 @@ OVERVIEW = """databaseId nameWithOwner forkCount parent { %s parent { %s } }
     defaultBranchRef { name target { oid } } description primaryLanguage { name }
     repositoryTopics(first: 20) { nodes { topic { name } } }""" % (PARENT_REF, PARENT_REF)
 BATCH_SIZE = 20
+SEARCH_BATCH_SIZE = 4
 
 
 class FetchError(Exception):
@@ -867,30 +868,25 @@ class GraphQL:
         self.failures = 0
 
     def batch(self, selections, *, can_split=True):
-        """Return data or a FetchError per repo. Split a costly query just once."""
-        if self.failures >= 3:
-            return dict.fromkeys(selections, FetchError("GraphQL circuit open"))
+        """Return data or a FetchError per repo."""
         queries = []
-        for i, (name, fields) in enumerate(selections.items()):
+        for name, fields in selections.items():
             owner, repo = name.split("/")
-            queries.append(f"r{i}: repository(owner: {json.dumps(owner)}, name: {json.dumps(repo)})"
-                           f" {{ {fields} }}")
-        return self._aliases(selections, queries, "r", can_split)
+            body = f"repository(owner: {json.dumps(owner)}, name: {json.dumps(repo)}) {{ {fields} }}"
+            queries.append((name, body))
+        return self._aliases(queries, "r", can_split=can_split)
 
     def upstream_searches(self, basenames):
         names = list(dict.fromkeys(basenames))
         results = {}
-        for start in range(0, len(names), 10):
-            batch = names[start:start + 10]
-            if self.failures >= 3:
-                results.update(dict.fromkeys(batch, FetchError("GraphQL circuit open")))
-                continue
+        for start in range(0, len(names), SEARCH_BATCH_SIZE):
             queries = []
-            for i, name in enumerate(batch):
+            for name in names[start:start + SEARCH_BATCH_SIZE]:
                 query = json.dumps(f"{name} in:name fork:false stars:>=500")
-                queries.append(f"s{i}: search(query: {query}, type: REPOSITORY, first: 5) "
-                               f"{{ nodes {{ ... on Repository {{ {UPSTREAM_REF} }} }} }}")
-            for name, result in self._aliases(batch, queries, "s", False).items():
+                body = (f"search(query: {query}, type: REPOSITORY, first: 5) "
+                        f"{{ nodes {{ ... on Repository {{ {UPSTREAM_REF} }} }} }}")
+                queries.append((name, body))
+            for name, result in self._aliases(queries, "s", can_split=True).items():
                 if isinstance(result, FetchError):
                     results[name] = result
                 elif not isinstance(result.get("nodes"), list):
@@ -901,20 +897,24 @@ class GraphQL:
                                      and norm.split("/")[1] == name]
         return results
 
-    def _aliases(self, selections, queries, prefix, can_split):
+    def _aliases(self, selections, prefix, *, can_split):
+        names = [name for name, _ in selections]
+        if self.failures >= 3:
+            return dict.fromkeys(names, FetchError("GraphQL circuit open"))
+        # Each half has its own response namespace, starting at alias zero.
+        queries = [f"{prefix}{i}: {body}" for i, (_, body) in enumerate(selections)]
         try:
             response = self.request("query { " + " ".join(queries) + " }")
             if not isinstance(response, dict) or not isinstance(response.get("data"), dict):
                 raise FetchError("invalid GraphQL response")
         except FetchError as error:
-            if can_split and error.status in (502, "timeout") and len(selections) > 1:
-                pairs = list(selections.items())
-                half = len(pairs) // 2
-                left = self.batch(dict(pairs[:half]), can_split=False)
-                right = self.batch(dict(pairs[half:]), can_split=False)
+            if can_split and error.status in (502, 503, 504, "timeout") and len(selections) > 1:
+                half = len(selections) // 2
+                left = self._aliases(selections[:half], prefix, can_split=True)
+                right = self._aliases(selections[half:], prefix, can_split=True)
                 return {**left, **right}
             self.failures += 1
-            return dict.fromkeys(selections, error)
+            return dict.fromkeys(names, error)
 
         errors = {}
         unscoped_error = False
@@ -925,7 +925,7 @@ class GraphQL:
             else:
                 unscoped_error = True
         results = {}
-        for i, name in enumerate(selections):
+        for i, name in enumerate(names):
             alias = f"{prefix}{i}"
             data = response["data"].get(alias)
             if alias in errors or not isinstance(data, dict):
