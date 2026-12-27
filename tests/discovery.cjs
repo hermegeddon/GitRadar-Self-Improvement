@@ -47,7 +47,8 @@ function app(finds = history, {api, marks = {}, library = [], renamedAliases = {
       get modal() { return modal; },
       chooseCollection(value, checked) { boxes = [{value, checked}]; ACT['col-save'](); },
       repo, repoHref, repoItemKey, inCollections, collectionPage, searchAll, SEARCH_UI, LIB_UI,
-      openCompare, openCollectPicker, agentActs, peekHtml, ACT, CHG, INP, S, placeCount, VIEWS})`, ctx);
+      openCompare, openCollectPicker, agentActs, peekHtml, ACT, CHG, INP, S, placeCount, VIEWS,
+      window, effectiveEffects, setEffects, arrangement, queueCount})`, ctx);
 }
 const names = a => Array.from(a.html.matchAll(/data-act="today-sel" data-name="([^"]+)/g), m => m[1]);
 {
@@ -664,6 +665,30 @@ const five = {[latest]: ['a/1', 'b/2', 'c/3', 'd/4', 'e/5'].map((name, i) => row
       page.undoLast();
       assert.equal(page.toasts.at(-1).text, 'Nothing to undo');
     }
+  }
+  {
+    const a = app();
+    assert.equal(a.S.settings.effects, 'auto');
+    assert.equal(a.effectiveEffects(), 'full');
+    assert.match(a.VIEWS.settings.render({place: 'settings', parts: ['appearance'], q: new URLSearchParams()}), /Visual effects/);
+    assert.match(a.VIEWS.settings.render({place: 'settings', parts: ['appearance'], q: new URLSearchParams()}), /Auto \(Full here\)/);
+    a.window.parent = {};
+    assert.equal(a.effectiveEffects(), 'lite');
+    assert.match(a.VIEWS.settings.render({place: 'settings', parts: ['appearance'], q: new URLSearchParams()}), /Auto \(Lite here\)/);
+    a.setEffects('full');
+    assert.equal(a.S.settings.effects, 'full');
+    assert.equal(a.effectiveEffects(), 'full');
+    assert.equal(a.arrangement().settings.effects, 'full');
+    a.setEffects('bogus');
+    assert.equal(a.S.settings.effects, 'full');
+    a.setEffects('lite');
+    assert.equal(a.S.settings.effects, 'lite');
+    assert.equal(a.arrangement().settings.effects, 'lite');
+    a.setEffects('auto');
+    assert.equal(a.effectiveEffects(), 'lite');
+    delete a.window.parent;
+    assert.equal(a.effectiveEffects(), 'full');
+    assert.equal(a.placeCount('today'), a.queueCount());
   }
   console.log('Discovery views passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });

@@ -9,46 +9,30 @@
    Every effect is decoration over the same working tool: nothing here changes behaviour, every
    effect stops when the tab is hidden, and with "reduce motion" each shader draws one still frame.
    ========================================================================================== */
-const FX = (() => {
+var FX = (() => {
   const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
   const fx = {reduce};
+  const syncHooks = [];
+  fx.isLite = () => document.documentElement.dataset.effects === 'lite';
 
-  /* ---------- a full-screen shader behind the app, with a still fallback ---------- */
+  /* ---------- a full-screen shader behind the app, lazily mounted and pauseable in Lite mode ---------- */
   fx.shader = function shader({frag, uniforms = {}, fps = 30, scale = 0.5, id = 'fx-bg', update}) {
-    const canvas = document.createElement('canvas');
-    canvas.id = id; canvas.className = 'fx-canvas'; canvas.setAttribute('aria-hidden', 'true');
-    document.body.prepend(canvas);
-    const gl = canvas.getContext('webgl2', {alpha: true, antialias: false, premultipliedAlpha: true});
-    if (!gl) { canvas.classList.add('fx-fallback'); return null; }
-    const vs = `#version 300 es\nin vec2 p;void main(){gl_Position=vec4(p,0.,1.);}`;
-    const prog = gl.createProgram();
-    for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, frag]]) {
-      const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
-      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) { console.warn('fx shader', gl.getShaderInfoLog(s)); canvas.classList.add('fx-fallback'); return null; }
-      gl.attachShader(prog, s);
-    }
-    gl.linkProgram(prog); gl.useProgram(prog);
-    const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
-    const loc = gl.getAttribLocation(prog, 'p'); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
-    const U = name => gl.getUniformLocation(prog, name);
-    const state = {pointer: [0.5, 0.5], target: [0.5, 0.5], press: 0, t0: performance.now()};
-    addEventListener('pointermove', e => { state.target = [e.clientX / innerWidth, 1 - e.clientY / innerHeight]; }, {passive: true});
-    addEventListener('pointerdown', () => { state.press = 1; }, {passive: true});
-    function size() {
-      const w = Math.max(1, Math.floor(innerWidth * scale)), h = Math.max(1, Math.floor(innerHeight * scale));
-      if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; gl.viewport(0, 0, w, h); }
+    let canvas = null, gl = null, prog = null, raf = 0, last = 0, initialized = false, failed = false;
+    let state = null;
+    const uniformLocs = new Map();
+
+    function uniform(name) {
+      if (!uniformLocs.has(name)) uniformLocs.set(name, gl.getUniformLocation(prog, name));
+      return uniformLocs.get(name);
     }
     function set(name, v) {
-      const u = U(name); if (!u) return;
+      const u = uniform(name); if (!u) return;
       if (typeof v === 'number') gl.uniform1f(u, v);
       else if (v.length === 2) gl.uniform2fv(u, v); else if (v.length === 3) gl.uniform3fv(u, v); else gl.uniform4fv(u, v);
     }
-    let last = 0, raf = 0;
-    function frame(now) {
-      raf = requestAnimationFrame(frame);
-      if (document.hidden || now - last < 1000 / fps) return;
-      last = now; draw(now);
+    function size() {
+      const w = Math.max(1, Math.floor(innerWidth * scale)), h = Math.max(1, Math.floor(innerHeight * scale));
+      if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; gl.viewport(0, 0, w, h); }
     }
     function draw(now) {
       size();
@@ -62,17 +46,65 @@ const FX = (() => {
       if (update) update(set, now);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     }
-    addEventListener('resize', () => draw(performance.now()));
-    if (reduce) { requestAnimationFrame(t => draw(t + 4000)); } else raf = requestAnimationFrame(frame);
-    canvas.dataset.live = reduce ? 'still' : 'animated';
-    return {canvas, stop() { cancelAnimationFrame(raf); }};
+    function frame(now) {
+      if (fx.isLite()) { raf = 0; return; }
+      raf = requestAnimationFrame(frame);
+      if (document.hidden || now - last < 1000 / fps) return;
+      last = now; draw(now);
+    }
+    function init() {
+      initialized = true;
+      canvas = document.createElement('canvas');
+      canvas.id = id; canvas.className = 'fx-canvas'; canvas.setAttribute('aria-hidden', 'true');
+      document.body.prepend(canvas);
+      gl = canvas.getContext('webgl2', {alpha: true, antialias: false, premultipliedAlpha: true});
+      if (!gl) { canvas.classList.add('fx-fallback'); failed = true; return; }
+      const vs = `#version 300 es\nin vec2 p;void main(){gl_Position=vec4(p,0.,1.);}`;
+      prog = gl.createProgram();
+      for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, frag]]) {
+        const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+        if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) { console.warn('fx shader', gl.getShaderInfoLog(s)); canvas.classList.add('fx-fallback'); failed = true; return; }
+        gl.attachShader(prog, s);
+      }
+      gl.linkProgram(prog); gl.useProgram(prog);
+      const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+      const loc = gl.getAttribLocation(prog, 'p'); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+      state = {pointer: [0.5, 0.5], target: [0.5, 0.5], press: 0, t0: performance.now()};
+      addEventListener('pointermove', e => { if (!fx.isLite()) state.target = [e.clientX / innerWidth, 1 - e.clientY / innerHeight]; }, {passive: true});
+      addEventListener('pointerdown', () => { if (!fx.isLite()) state.press = 1; }, {passive: true});
+      addEventListener('resize', () => { if (!fx.isLite()) draw(performance.now()); });
+    }
+    function sync() {
+      if (fx.isLite()) {
+        if (raf) { cancelAnimationFrame(raf); raf = 0; }
+        if (canvas) canvas.style.display = 'none';
+        return;
+      }
+      if (!initialized && !failed) init();
+      if (failed || !canvas) return;
+      canvas.style.display = '';
+      if (reduce) {
+        canvas.dataset.live = 'still';
+        requestAnimationFrame(t => { if (!fx.isLite()) draw(t + 4000); });
+      } else if (!raf) {
+        canvas.dataset.live = 'animated';
+        raf = requestAnimationFrame(frame);
+      }
+    }
+    syncHooks.push(sync);
+    sync();
+    return {get canvas() { return canvas; }, stop() { if (raf) { cancelAnimationFrame(raf); raf = 0; } }};
   };
 
   /* ---------- watch the tool render, and decorate what appears ---------- */
   const decorators = [];
-  fx.on = function on(selector, apply) { decorators.push([selector, apply]); };
+  fx.on = function on(selector, apply, opts = {}) { decorators.push([selector, apply, !!opts.always]); };
   function scan(root) {
-    for (const [selector, apply] of decorators) {
+    if (!root) return;
+    const lite = fx.isLite();
+    for (const [selector, apply, always] of decorators) {
+      if (lite && !always) continue;
       const found = root.matches && root.matches(selector) ? [root] : [];
       for (const el of [...found, ...(root.querySelectorAll ? root.querySelectorAll(selector) : [])]) {
         if (el.__fx && el.__fx.has(selector)) continue;
@@ -80,6 +112,11 @@ const FX = (() => {
       }
     }
   }
+  fx.scan = scan;
+  fx.sync = function sync() {
+    for (const fn of syncHooks) fn();
+    if (!fx.isLite()) scan(document.body);
+  };
   fx.start = function startObserver() {
     scan(document.body);
     new MutationObserver(list => { for (const m of list) for (const n of m.addedNodes) if (n.nodeType === 1) scan(n); })
@@ -89,9 +126,22 @@ const FX = (() => {
   /* ---------- pointer-lit surfaces: SpotlightCard / BorderGlow ---------- */
   fx.spotlight = el => {
     el.classList.add('fx-spot');
+    let rect = null, raf = 0, mx = 0, my = 0;
+    el.addEventListener('pointerenter', () => { if (!fx.isLite()) rect = el.getBoundingClientRect(); }, {passive: true});
     el.addEventListener('pointermove', e => {
-      const r = el.getBoundingClientRect();
-      el.style.setProperty('--mx', (e.clientX - r.left) + 'px'); el.style.setProperty('--my', (e.clientY - r.top) + 'px');
+      if (fx.isLite()) return;
+      if (!rect) rect = el.getBoundingClientRect();
+      mx = e.clientX - rect.left; my = e.clientY - rect.top;
+      if (raf) return;
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        el.style.setProperty('--mx', mx.toFixed(1) + 'px');
+        el.style.setProperty('--my', my.toFixed(1) + 'px');
+      });
+    }, {passive: true});
+    el.addEventListener('pointerleave', () => {
+      rect = null;
+      if (raf) { cancelAnimationFrame(raf); raf = 0; }
     }, {passive: true});
   };
 
@@ -99,24 +149,56 @@ const FX = (() => {
   fx.magnet = (el, pull = 0.22) => {
     if (reduce) return;
     el.classList.add('fx-magnet');
+    let rect = null, raf = 0, dx = 0, dy = 0;
+    el.addEventListener('pointerenter', () => { if (!fx.isLite()) rect = el.getBoundingClientRect(); }, {passive: true});
     el.addEventListener('pointermove', e => {
-      const r = el.getBoundingClientRect();
-      const x = (e.clientX - r.left - r.width / 2) * pull, y = (e.clientY - r.top - r.height / 2) * pull;
-      el.style.transform = `translate(${x.toFixed(1)}px,${y.toFixed(1)}px)`;
+      if (fx.isLite()) return;
+      if (!rect) rect = el.getBoundingClientRect();
+      dx = (e.clientX - rect.left - rect.width / 2) * pull;
+      dy = (e.clientY - rect.top - rect.height / 2) * pull;
+      if (raf) return;
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        el.style.transform = `translate(${dx.toFixed(1)}px,${dy.toFixed(1)}px)`;
+      });
     }, {passive: true});
-    el.addEventListener('pointerleave', () => { el.style.transform = ''; });
+    el.addEventListener('pointerleave', () => {
+      rect = null;
+      if (raf) { cancelAnimationFrame(raf); raf = 0; }
+      el.style.transform = '';
+    }, {passive: true});
   };
 
   /* ---------- TiltedCard: a small 3D lean toward the pointer, with a glare ---------- */
   fx.tilt = (el, max = 5) => {
     if (reduce) return;
     el.classList.add('fx-tilt');
-    el.addEventListener('pointermove', e => {
-      const r = el.getBoundingClientRect(); const px = (e.clientX - r.left) / r.width - 0.5, py = (e.clientY - r.top) / r.height - 0.5;
-      el.style.transform = `perspective(900px) rotateX(${(-py * max).toFixed(2)}deg) rotateY(${(px * max).toFixed(2)}deg)`;
-      el.style.setProperty('--gx', ((px + 0.5) * 100).toFixed(1) + '%'); el.style.setProperty('--gy', ((py + 0.5) * 100).toFixed(1) + '%');
+    let rect = null, raf = 0, px = 0, py = 0;
+    el.addEventListener('pointerenter', () => {
+      if (fx.isLite()) return;
+      rect = el.getBoundingClientRect();
+      el.classList.add('is-tilting');
     }, {passive: true});
-    el.addEventListener('pointerleave', () => { el.style.transform = ''; });
+    el.addEventListener('pointermove', e => {
+      if (fx.isLite()) return;
+      if (!rect) { rect = el.getBoundingClientRect(); el.classList.add('is-tilting'); }
+      px = (e.clientX - rect.left) / rect.width - 0.5;
+      py = (e.clientY - rect.top) / rect.height - 0.5;
+      if (raf) return;
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        if (!rect) return;
+        el.style.transform = `perspective(900px) rotateX(${(-py * max).toFixed(2)}deg) rotateY(${(px * max).toFixed(2)}deg)`;
+        el.style.setProperty('--gx', ((px + 0.5) * 100).toFixed(1) + '%');
+        el.style.setProperty('--gy', ((py + 0.5) * 100).toFixed(1) + '%');
+      });
+    }, {passive: true});
+    el.addEventListener('pointerleave', () => {
+      rect = null;
+      if (raf) { cancelAnimationFrame(raf); raf = 0; }
+      el.classList.remove('is-tilting');
+      el.style.transform = '';
+    }, {passive: true});
   };
 
   /* ---------- CountUp: numbers count up once when they first appear ---------- */
@@ -152,19 +234,26 @@ const FX = (() => {
     el.innerHTML = words.map((w, i) => /^\s+$/.test(w) ? w : `<span class="fx-word" style="animation-delay:${(i / 2) * 55}ms">${w.replace(/[&<>]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;'})[c])}</span>`).join('');
   };
 
-  /* ---------- ClickSpark: a burst of short strokes at each click ---------- */
+  /* ---------- ClickSpark: a burst of short strokes at each click (mounted lazily) ---------- */
   fx.clickSpark = (colour, count = 8, len = 10, radius = 18) => {
     if (reduce) return;
-    const c = document.createElement('canvas'); c.className = 'fx-sparks'; c.setAttribute('aria-hidden', 'true');
-    document.body.append(c); const ctx = c.getContext('2d'); let sparks = [], raf = 0;
-    const size = () => { c.width = innerWidth * devicePixelRatio; c.height = innerHeight * devicePixelRatio; };
-    size(); addEventListener('resize', size);
+    let c = null, ctx = null, sparks = [], raf = 0;
+    const size = () => { if (c) { c.width = innerWidth * devicePixelRatio; c.height = innerHeight * devicePixelRatio; } };
+    function ensureCanvas() {
+      if (c) return;
+      c = document.createElement('canvas'); c.className = 'fx-sparks'; c.setAttribute('aria-hidden', 'true');
+      document.body.append(c); ctx = c.getContext('2d');
+      size(); addEventListener('resize', size);
+    }
     addEventListener('pointerdown', e => {
+      if (fx.isLite()) return;
+      ensureCanvas();
       const t = performance.now();
       for (let i = 0; i < count; i++) sparks.push({x: e.clientX, y: e.clientY, a: (Math.PI * 2 * i) / count, t});
       if (!raf) raf = requestAnimationFrame(draw);
     }, {passive: true});
     function draw(now) {
+      if (!ctx || fx.isLite()) { sparks = []; raf = 0; if (ctx && c) ctx.clearRect(0, 0, c.width, c.height); return; }
       ctx.clearRect(0, 0, c.width, c.height); ctx.save(); ctx.scale(devicePixelRatio, devicePixelRatio);
       ctx.strokeStyle = colour; ctx.lineWidth = 2; ctx.lineCap = 'round';
       sparks = sparks.filter(s => {
@@ -206,7 +295,7 @@ const FX = (() => {
       if (grid.previousElementSibling && grid.previousElementSibling.classList.contains('fx-kpis')) return;
       const strip = document.createElement('div'); strip.className = 'fx-kpis'; strip.innerHTML = build();
       grid.before(strip);
-    });
+    }, {always: true});
   };
 
   return fx;
@@ -227,8 +316,11 @@ function fxKpiCards() {
   } catch (e) { return ''; }
 }
 
-/* ?theme=light or ?theme=dark on the address opens a variant in that mode (for side-by-side review). */
-(function themeFromAddress() {
-  const t = new URLSearchParams(location.search).get('theme');
+/* ?theme=light|dark and ?effects=auto|lite|full open a variant in that mode (for side-by-side review). */
+(function modeFromAddress() {
+  const params = new URLSearchParams(location.search);
+  const t = params.get('theme');
   if ((t === 'light' || t === 'dark') && typeof setTheme === 'function') setTheme(t);
+  const e = params.get('effects');
+  if ((e === 'auto' || e === 'lite' || e === 'full') && typeof setEffects === 'function') setEffects(e);
 })();

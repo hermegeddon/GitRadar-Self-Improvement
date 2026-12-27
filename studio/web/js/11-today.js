@@ -1,5 +1,5 @@
 /* Discoveries: list + reading pane; one click or one key per mark; a note per repo; bulk mark; filters; add to idea. */
-const TODAY_UI = {signals: {}, sel: null, checked: new Set(), filter: 'all', withTried: false, kind: '', lang: '', day: null, page: [], query: '', route: null};
+const TODAY_UI = {signals: {}, sel: null, checked: new Set(), filter: 'all', withTried: false, kind: '', lang: '', day: null, page: [], total: 0, query: '', route: null};
 /* Undo and a failed save can only take back the latest edit of each repo's axis. */
 function changeMarks(names, axis, value, label) {
   const changes = names.map(name => ({name, key: repoKey(name), before: marksOf(name)[axis]}))
@@ -148,6 +148,12 @@ function discoveryRows(days) {
   return list;
 }
 const discoveryHistory = discoveryRows([...scanDays].reverse());
+const nonQuarantinedHistory = discoveryHistory.filter(f => !isQuarantined(f));
+function queueCount() {
+  let count = 0;
+  for (const f of nonQuarantinedHistory) if (needsReview(f.full_name)) count++;
+  return count;
+}
 const discoveryKeys = new Set(discoveryHistory.map(f => repoKey(f.full_name)));
 const aliasToCanonical = new Map();
 for (const [name, aliases] of Object.entries(D.renamedAliases || {})) {
@@ -237,6 +243,7 @@ VIEWS.today = {
     const selected = shown[index - start];
     TODAY_UI.sel = selected?.full_name;
     TODAY_UI.page = shown;
+    TODAY_UI.total = list.length;
     TODAY_UI.checked = new Set(shown.filter(f => TODAY_UI.checked.has(f.full_name)).map(f => f.full_name));
     const marked = !byDay ? 0 : all.filter(f => markOf(f.full_name)).length;
     const kinds = [...new Set(all.map(f => f.classification).concat(TODAY_UI.kind).filter(Boolean))];
@@ -321,7 +328,25 @@ function findPane(row, total) {
     ${(f.topics || []).length ? `<section class="section"><h2 style="margin-bottom:8px">Topics</h2><div class="actions">${f.topics.map(t => `<span class="chip">${esc(t)}</span>`).join('')}</div></section>` : ''}
   </div>`;
 }
-ACT['today-sel'] = el => { TODAY_UI.sel = el.dataset.name; AGENT.scope = null; render(); };
+function selectTodayFind(name, resetScope = false) {
+  if (resetScope) AGENT.scope = null;
+  const row = TODAY_UI.page.find(f => f.full_name === name);
+  const body = $('.today .list-body');
+  const pane = $('.today .pane');
+  if (!row || !body || !pane) { TODAY_UI.sel = name; render(); return; }
+  const prev = body.querySelector('.row[aria-selected=true]');
+  if (prev) prev.setAttribute('aria-selected', 'false');
+  TODAY_UI.sel = name;
+  const next = document.getElementById('find-' + row.pos);
+  if (next) next.setAttribute('aria-selected', 'true');
+  hidePeek(); hideTip();
+  pane.dataset.scroll = 'todaypane-' + name;
+  pane.scrollTop = 0;
+  pane.innerHTML = findPane(row, TODAY_UI.total);
+  if (typeof FX !== 'undefined' && FX.scan) FX.scan(pane);
+  renderAgent();
+}
+ACT['today-sel'] = el => selectTodayFind(el.dataset.name, true);
 ACT.mark = el => { setMark(el.dataset.name, el.dataset.m); revealSelection(); };
 ACT['today-filter'] = el => { TODAY_UI.filter = el.dataset.f; TODAY_UI.sel = null; render(); };
 function changePage(direction) {
@@ -330,7 +355,10 @@ function changePage(direction) {
 }
 ACT['today-next'] = () => changePage(1);
 ACT['today-prev'] = () => changePage(-1);
-INP['today-search'] = el => { TODAY_UI.query = el.value; render(); };
+INP['today-search'] = (el, e) => {
+  TODAY_UI.query = el.value;
+  if (e) scheduleRender(); else render();
+};
 ACT['today-reset'] = () => { Object.assign(TODAY_UI, {signals: {}, sel: null, filter: 'all', kind: '', lang: '', query: ''}); render(); };
 CHG['today-kind'] = el => { TODAY_UI.kind = el.value; render(); };
 CHG['today-tried'] = el => { TODAY_UI.withTried = el.checked; render(); };
@@ -355,7 +383,7 @@ PLACE_KEYDOWN.today = e => {
   if (['j', 'arrowdown', 'k', 'arrowup'].includes(k)) {
     const list = todayList(); const i = list.findIndex(f => f.full_name === TODAY_UI.sel);
     e.preventDefault(); const nx = list[i + (k === 'j' || k === 'arrowdown' ? 1 : -1)];
-    if (nx) { TODAY_UI.sel = nx.full_name; render(); revealSelection(); }
+    if (nx) { selectTodayFind(nx.full_name); revealSelection(); }
   } else if (MARKS.some(m => m.key === k) && TODAY_UI.sel) {
     const mark = MARKS.find(m => m.key === k);
     // A Verdict key pressed twice still means that Verdict; the switches turn on and off.

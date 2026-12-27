@@ -42,20 +42,17 @@ function publicText(s) {
   return text.split(/(?<=[.!?])\s+/).filter(p => !PRIVATE_RE.test(p)).join(' ').trim();
 }
 
-/* Clamp one-line text at a word boundary with an ellipsis (never mid-word). Elements carry data-clamp; the full
-   text stays in data-full and in the title, and the reading pane always shows it in full. */
-function clampEl(el) {
-  if (el.dataset.full == null) el.dataset.full = el.textContent;
-  const full = el.dataset.full; el.textContent = full;
-  if (!el.clientWidth || el.scrollWidth <= el.clientWidth + 1) { el.removeAttribute('title'); return; }
-  const w = full.split(/\s+/).filter(Boolean); let lo = 0, hi = w.length - 1;
-  while (lo < hi) { const mid = (lo + hi + 1) >> 1; el.textContent = w.slice(0, mid).join(' ') + ELL; if (el.scrollWidth <= el.clientWidth + 1) lo = mid; else hi = mid - 1; }
-  el.textContent = (lo ? w.slice(0, lo).join(' ').replace(/[,;:(\-]+$/, '') : '') + ELL;
-  el.title = full;
+/* CSS handles single-line ellipsis via [data-clamp]; populate the full-text title lazily on hover. */
+function clampEl() {}
+function clampAll() {}
+if (typeof document !== 'undefined' && document.addEventListener) {
+  document.addEventListener('mouseover', e => {
+    const el = e.target && e.target.closest && e.target.closest('[data-clamp]');
+    if (!el) return;
+    if (el.scrollWidth > el.clientWidth + 1) el.title = el.textContent;
+    else el.removeAttribute('title');
+  });
 }
-function clampAll(root = document) { $$('[data-clamp]', root).forEach(clampEl); }
-let clampTimer = null;
-window.addEventListener('resize', () => { clearTimeout(clampTimer); clampTimer = setTimeout(() => clampAll(), 120); });
 
 /* Terms the owner meets, each with a plain (i) explanation. */
 function termText(key) {

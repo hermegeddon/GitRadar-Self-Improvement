@@ -156,6 +156,7 @@ function paletteItems(q) {
   [['Run an idea check', 'run', openCheck, ['Ctrl', 'I']], ['New idea', 'plus', openNewIdea, ['N']], ['Ask agent', 'agent', () => toggleAgent(true), ['Ctrl', 'J']],
     ['Which idea matters more?', 'sort', () => openPairwise(), ['R']], ['Keyboard shortcuts', 'keyboard', openShortcuts, ['?']], ['Welcome tour', 'info', () => openTour(0), []],
     ['Switch to light theme', 'sun', () => setTheme('light'), []], ['Switch to dark theme', 'moon', () => setTheme('dark'), []],
+    ['Effects: automatic', 'activity', () => setEffects('auto'), []], ['Effects: lite', 'off', () => setEffects('lite'), []], ['Effects: full', 'star', () => setEffects('full'), []],
     ['Review possible duplicates', 'merge', () => go('#/library?dups=1'), []], ["See last week's score", 'activity', () => go('#/activity/scores'), []]]
     .forEach(([label, ic, run, keys]) => items.push({grp: 'Actions', label, icon: ic, run, keys}));
   ideasOrdered().forEach(i => items.push({grp: 'Ideas', label: i.title, d: i.pitch, icon: 'ideas', run: () => go('#/ideas/' + i.id)}));
@@ -191,6 +192,7 @@ function openPalette() {
 }
 ACT.palette = () => openPalette();
 function setTheme(t) { S.settings.theme = t; save(); render(); }
+function setEffects(mode) { if (!EFFECTS_MODES.includes(mode)) return; S.settings.effects = mode; save(); render(); }
 
 /* ---- compare 2 to 4 repos ---- */
 function openCompare(names) {

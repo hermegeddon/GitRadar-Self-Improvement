@@ -88,16 +88,22 @@ void main(){
 }`;
   FX.shader({frag, fps: 24, scale: 0.5, update: set => { set('uLight', document.documentElement.dataset.theme === 'light' ? 1 : 0); set('uCell', 3); }});
 
-  /* GooeyNav: the current place's pill flows to the new place through a goo filter. */
-  const goo = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  goo.setAttribute('width', '0'); goo.setAttribute('height', '0'); goo.setAttribute('aria-hidden', 'true'); goo.style.position = 'absolute';
-  goo.innerHTML = '<filter id="ember-goo"><feGaussianBlur in="SourceGraphic" stdDeviation="5" result="b"/><feColorMatrix in="b" mode="matrix" values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 22 -10" result="g"/><feComposite in="SourceGraphic" in2="g" operator="atop"/></filter>';
-  document.body.append(goo);
+  /* GooeyNav: the current place's pill flows to the new place through a goo filter (Full mode only). */
+  let gooMounted = false;
   let lastTop = null;
   FX.on('.nav', nav => {
+    if (FX.isLite()) return;
+    if (!gooMounted) {
+      const goo = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      goo.setAttribute('width', '0'); goo.setAttribute('height', '0'); goo.setAttribute('aria-hidden', 'true'); goo.style.position = 'absolute';
+      goo.innerHTML = '<filter id="ember-goo"><feGaussianBlur in="SourceGraphic" stdDeviation="5" result="b"/><feColorMatrix in="b" mode="matrix" values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 22 -10" result="g"/><feComposite in="SourceGraphic" in2="g" operator="atop"/></filter>';
+      document.body.append(goo);
+      gooMounted = true;
+    }
     const blob = document.createElement('span'); blob.className = 'ember-blob'; blob.setAttribute('aria-hidden', 'true');
     const layer = document.createElement('span'); layer.className = 'ember-goo'; layer.append(blob); nav.prepend(layer);
     const place = () => {
+      if (FX.isLite()) { blob.style.opacity = '0'; return; }
       const cur = nav.querySelector('a[aria-current=page]'); if (!cur) { blob.style.opacity = '0'; return; }
       const top = cur.offsetTop; blob.style.opacity = '1';
       if (lastTop != null && lastTop !== top && !FX.reduce) {

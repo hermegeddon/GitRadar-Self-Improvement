@@ -110,3 +110,16 @@ textarea.input{border-radius:14px}
 
 /* The riso cells stay crisp when the half-size canvas is stretched to the window. */
 #fx-bg{image-rendering:pixelated}
+
+/* Lite mode keeps the warm Ember palette with solid chrome surfaces instead of live shader + blur. */
+:root[data-effects=lite] .side,:root[data-effects=lite] .topbar{background:#140f11}
+:root[data-effects=lite] .agent{background:#1e1619}
+:root[data-effects=lite] .content{background:#0e0b0c}
+:root[data-effects=lite] .dialog,:root[data-effects=lite] .palette,:root[data-effects=lite] .popover,
+:root[data-effects=lite] .peek,:root[data-effects=lite] .notif,:root[data-effects=lite] .toast{background:#21171a!important}
+:root[data-effects=lite][data-theme=light] .side,:root[data-effects=lite][data-theme=light] .topbar{background:#faf2eb}
+:root[data-effects=lite][data-theme=light] .agent{background:#fffbf8}
+:root[data-effects=lite][data-theme=light] .content{background:#fbf3ec}
+:root[data-effects=lite][data-theme=light] .dialog,:root[data-effects=lite][data-theme=light] .palette,
+:root[data-effects=lite][data-theme=light] .popover,:root[data-effects=lite][data-theme=light] .peek,
+:root[data-effects=lite][data-theme=light] .notif,:root[data-effects=lite][data-theme=light] .toast{background:#fffaf6!important}

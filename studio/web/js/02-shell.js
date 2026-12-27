@@ -29,8 +29,19 @@ function goBack() {
   const c = crumbs(); const parent = c.length > 1 ? c[c.length - 2].href : '#/home';
   go(parent);
 }
+function isEmbeddedFrame() {
+  try { return Boolean(typeof window !== 'undefined' && window.parent && window.parent !== window); }
+  catch (e) { return true; }
+}
+function effectiveEffects(pref = S.settings.effects) {
+  if (pref === 'lite' || pref === 'full') return pref;
+  if (isEmbeddedFrame()) return 'lite';
+  if (typeof matchMedia === 'function' && (matchMedia('(prefers-reduced-motion: reduce)').matches
+      || matchMedia('(prefers-reduced-transparency: reduce)').matches)) return 'lite';
+  return 'full';
+}
 function placeCount(id) {
-  if (id === 'today') return discoveries('queue').length;
+  if (id === 'today') return queueCount();
   if (id === 'ideas') return allIdeas().length;
   if (id === 'library') return libraryTotal();
   if (id === 'collections') return S.collections.length;
@@ -41,7 +52,7 @@ function renderSide() {
   $('#side').innerHTML = `
     <div class="brand"><span class="mark">${icon('interests')}</span>GitRadar</div>
     <nav class="nav" aria-label="Places">
-      ${PLACES.map((p, i) => `${i === 1 || i === 6 ? '<div class="sep" role="separator"></div>' : ''}<a href="#/${p.id}" ${ROUTE.place === p.id ? 'aria-current="page"' : ''} data-place="${p.id}">${icon(p.icon)}<span>${p.label}</span>${placeCount(p.id) ? `<span class="count">${n(placeCount(p.id))}</span>` : ''}</a>`).join('')}
+      ${PLACES.map((p, i) => { const cnt = placeCount(p.id); return `${i === 1 || i === 6 ? '<div class="sep" role="separator"></div>' : ''}<a href="#/${p.id}" ${ROUTE.place === p.id ? 'aria-current="page"' : ''} data-place="${p.id}">${icon(p.icon)}<span>${p.label}</span>${cnt ? `<span class="count">${n(cnt)}</span>` : ''}</a>`; }).join('')}
     </nav>
     <div class="side-foot">
       <button data-act="shortcuts">${icon('keyboard')}Keyboard shortcuts<kbd>?</kbd></button>
@@ -72,9 +83,17 @@ function renderTop() {
 }
 
 let lastPlaceKey = '';
+let renderRaf = 0;
+function scheduleRender() {
+  if (typeof requestAnimationFrame !== 'function') { render(); return; }
+  if (renderRaf) cancelAnimationFrame(renderRaf);
+  renderRaf = requestAnimationFrame(() => { renderRaf = 0; render(); });
+}
 function render() {
+  if (renderRaf && typeof cancelAnimationFrame === 'function') { cancelAnimationFrame(renderRaf); renderRaf = 0; }
   ROUTE = parseRoute();
   document.documentElement.dataset.theme = S.settings.theme === 'system' ? (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark') : S.settings.theme;
+  document.documentElement.dataset.effects = effectiveEffects();
   const keep = {}; $$('[data-scroll]').forEach(el => { keep[el.dataset.scroll] = el.scrollTop; });
   const content = $('#content'); const contentTop = content.scrollTop;
   const active = document.activeElement; const activeId = active && active.id; const selStart = active && active.selectionStart;
@@ -88,13 +107,14 @@ function render() {
   else { content.scrollTop = 0; }
   lastPlaceKey = placeKey;
   if (v.after) v.after(ROUTE);
-  hideTip(); clampAll(content);
+  hideTip();
   if (activeId && document.getElementById(activeId) && activeId !== 'gsearch') {
     const el = document.getElementById(activeId); el.focus();
     if (selStart != null && el.setSelectionRange) try { el.setSelectionRange(selStart, selStart); } catch (e) {}
   }
   document.title = crumbs().map(c => c.label).reverse().join(' . ') + ' . GitRadar';
   renderAgent();
+  if (typeof FX !== 'undefined' && FX.sync) FX.sync();
 }
 function errorView(e) {
   return `<div class="page"><div class="note bad">${icon('bad')}<div class="grow"><strong>This page could not be shown.</strong><div>${esc(e && e.message)}</div></div><a class="btn sm" href="#/home">Go to Home</a></div></div>`;
@@ -115,7 +135,7 @@ document.addEventListener('input', e => { const a = e.target.closest('[data-inpu
 document.addEventListener('submit', e => { const f = e.target.closest('[data-submit]'); if (f) { e.preventDefault(); SUB[f.dataset.submit] && SUB[f.dataset.submit](f, e); } });
 /* Inside Hermes Desktop the studio sits in a sandboxed frame that may not open windows, so a link
    meant for a new tab asks the page around it to open it (the desktop half opens web links only). */
-if (window.parent !== window) {
+if (isEmbeddedFrame()) {
   document.addEventListener('click', e => {
     const a = e.target.closest('a[target="_blank"]');
     if (!a || !/^https?:/.test(a.href)) return;

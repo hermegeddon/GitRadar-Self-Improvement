@@ -410,6 +410,43 @@ class PageTests(StudioCase):
             with self.subTest(route=route):
                 self.assertNotIn(BROKEN, self.page(route))
 
+    def test_effects_mode_persists_and_today_row_selection_updates_pane_in_place(self):
+        tab = self.browser.open(f"http://127.0.0.1:{self.port}/#/today?view=all")
+        self.assertNotIn(BROKEN, self.browser.drawn(tab))
+        self.assertEqual(self.browser.evaluate(tab, "document.documentElement.dataset.effects"), "full")
+        self.assertTrue(self.browser.evaluate(tab, "!!document.querySelector('#fx-bg')"))
+        self.assertNotEqual(self.browser.evaluate(tab, "getComputedStyle(document.querySelector('#fx-bg')).display"), "none")
+
+        second = self.browser.evaluate(tab, """(() => {
+            window.__side = document.querySelector('#side');
+            window.__list = document.querySelector('.today .list-body');
+            const rows = [...document.querySelectorAll('.today .row[data-act="today-sel"]')];
+            rows[1].click();
+            return {
+                name: rows[1].dataset.name,
+                sel: TODAY_UI.sel,
+                heading: document.querySelector('.today .pane h1').textContent,
+                sameSide: window.__side === document.querySelector('#side'),
+                sameList: window.__list === document.querySelector('.today .list-body'),
+            };
+        })()""")
+        self.assertEqual(second["sel"], second["name"])
+        self.assertEqual(second["heading"], second["name"])
+        self.assertTrue(second["sameSide"])
+        self.assertTrue(second["sameList"])
+
+        self.browser.evaluate(tab, "location.hash = '#/settings/appearance'")
+        text = self.browser.drawn(tab)
+        self.assertIn("Visual effects", text)
+        self.browser.evaluate(tab, "document.querySelector('button[data-act=\"set-effects\"][data-v=\"lite\"]').click()")
+        self.assertEqual(self.browser.evaluate(tab, "document.documentElement.dataset.effects"), "lite")
+        self.assertEqual(self.browser.evaluate(tab, "getComputedStyle(document.querySelector('#fx-bg')).display"), "none")
+        self.assertEqual(self.browser.evaluate(tab, "getComputedStyle(document.querySelector('#side')).backdropFilter"), "none")
+        self.assertEqual(
+            self.wait_for(lambda: self.studio.state().get("studio", {}).get("settings", {}).get("effects"), "lite"),
+            "lite",
+        )
+
 
 @unittest.skipUnless(CHROME, "no Chrome or Chromium found; set CHROME to run the page tests")
 class SandboxedFrameTests(StudioCase):
@@ -454,6 +491,23 @@ class SandboxedFrameTests(StudioCase):
         text = self.browser.drawn(self.tab, self.frame)
         self.assertNotIn(BROKEN, text)
         self.assertIn("owner/repo1", text)
+
+    def test_embedded_frame_defaults_to_lite_effects_without_shader_or_blur(self):
+        self.browser.drawn(self.tab, self.frame)
+        self.assertEqual(self.browser.evaluate(self.tab, "document.documentElement.dataset.effects", self.frame), "lite")
+        self.assertIsNone(self.browser.evaluate(self.tab, "document.querySelector('#fx-bg')", self.frame))
+        self.assertEqual(
+            self.browser.evaluate(self.tab, "getComputedStyle(document.querySelector('#side')).backdropFilter", self.frame),
+            "none",
+        )
+        self.browser.evaluate(self.tab, "location.hash = '#/home'", self.frame)
+        deadline = time.monotonic() + 10
+        kpis = 0
+        while time.monotonic() < deadline and kpis != 4:
+            kpis = self.browser.evaluate(self.tab, "document.querySelectorAll('.fx-kpi').length", self.frame) or 0
+            time.sleep(0.1)
+        self.assertEqual(kpis, 4)
+        self.assertIsNone(self.browser.evaluate(self.tab, "document.querySelector('#fx-bg')", self.frame))
 
     def test_a_mark_made_inside_the_sandbox_reaches_the_server(self):
         self.browser.drawn(self.tab, self.frame)

@@ -205,11 +205,15 @@ ACT['set-imp'] = () => {
 };
 ACT['set-scope'] = () => { const p = S.settings.agentScopeOnly; doAction(p ? 'Ask agent may see your finds and ideas' : 'Ask agent sees only what is in scope', () => { S.settings.agentScopeOnly = !p; }, () => { S.settings.agentScopeOnly = p; }); };
 function setAppearance() {
+  const autoLabel = `Auto (${effectiveEffects('auto') === 'lite' ? 'Lite' : 'Full'} here)`;
   return `<h2>Appearance</h2><div class="set-row"><div class="main"><strong>Theme</strong><span class="muted">Dark matches Hermes Desktop.</span></div>
     <div class="seg" role="radiogroup" aria-label="Theme">${[['dark', 'Dark'], ['light', 'Light'], ['system', 'Match system']].map(([v, l]) => `<button role="radio" aria-checked="${S.settings.theme === v}" aria-pressed="${S.settings.theme === v}" data-act="set-theme" data-v="${v}">${l}</button>`).join('')}</div></div>
+    <div class="set-row"><div class="main"><strong>Visual effects</strong><span class="muted">Lite turns off the live shader, backdrop blur and 3D tilt for smooth interaction inside Hermes Desktop or remote sessions.</span></div>
+    <div class="seg" role="radiogroup" aria-label="Visual effects">${[['auto', autoLabel], ['lite', 'Lite'], ['full', 'Full']].map(([v, l]) => `<button role="radio" aria-checked="${S.settings.effects === v}" aria-pressed="${S.settings.effects === v}" data-act="set-effects" data-v="${v}">${l}</button>`).join('')}</div></div>
     <div class="set-row"><div class="main"><strong>Welcome tour</strong><span class="muted">The short tour of the page you saw first.</span></div><button class="btn" data-act="tour">${icon('info')}Show it again</button></div>
     <div class="set-row"><div class="main"><strong>Reset the page's arrangement</strong><span class="muted">Ranking, statuses, steps, notes, collections and saved searches. Marks, interests and settings stay.</span></div><button class="btn danger" data-act="reset-all">${icon('refresh')}Reset</button></div>`;
 }
 ACT['set-theme'] = el => setTheme(el.dataset.v);
+ACT['set-effects'] = el => setEffects(el.dataset.v);
 ACT['reset-all'] = () => confirmDialog({title: "Reset the page's arrangement?", danger: true, ok: 'Reset', body: '<p class="ink2" style="margin-top:0">Your idea ranking, statuses, steps, notes, collections, saved searches and read notifications go back to the start. Your marks, interests, settings, idea briefs and library are GitRadar\'s own and do not change.</p>', onOk: () => { resetAll(); render(); toast('The arrangement is reset', null); }});
 

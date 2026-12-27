@@ -178,6 +178,7 @@ dl.facts dd{margin:0;font-variant-numeric:tabular-nums}
 .row .main{flex:1;min-width:0}
 .row .t{font-weight:500;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:14px}
 .row .d{color:var(--ink-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+[data-clamp]{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .row .meta{color:var(--ink-3);white-space:nowrap;font-variant-numeric:tabular-nums;font-size:12px}
 .row .rk{width:24px;text-align:right;color:var(--ink-3);font-variant-numeric:tabular-nums;flex:none}
 .row.dense{min-height:36px}

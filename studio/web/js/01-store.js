@@ -11,6 +11,7 @@ const MARKS = [
 const MARK = Object.fromEntries(MARKS.map(m => [m.id, m]));
 const BLANK_MARKS = {verdict: null, want: false, tried: false, known: false, note: ''};
 const AXES = Object.keys(BLANK_MARKS);
+const EFFECTS_MODES = ['auto', 'lite', 'full'];
 const STATUSES = [
   {id: 'exploring', label: 'Exploring'}, {id: 'building', label: 'Building'},
   {id: 'parked', label: 'Parked'}, {id: 'dropped', label: 'Dropped'}];
@@ -30,7 +31,7 @@ function freshState() {
     interests: D.interests.map(i => ({word: i.word, level: i.level})),
     settings: {sources: Object.fromEntries(D.settings.sources.map(s => [s.id, s.on])),
       demand: Object.fromEntries(D.settings.demandSources.map(s => [s.id, s.on])), judge: true, runAt: '04:31',
-      impressions: !!D.settings.learning.record_impressions, theme: 'dark', agentScopeOnly: true},
+      impressions: !!D.settings.learning.record_impressions, theme: 'dark', effects: 'auto', agentScopeOnly: true},
     notifRead: {}, tourDone: false, agent: [], checks: [], log: []
   };
 }
@@ -49,6 +50,7 @@ S.interests = D.interests.map(i => ({word: i.word, level: i.level}));
 S.settings.sources = Object.fromEntries(D.settings.sources.map(s => [s.id, s.on]));
 S.settings.demand = Object.fromEntries(D.settings.demandSources.map(s => [s.id, s.on]));
 S.settings.impressions = !!D.settings.learning.record_impressions;
+if (!EFFECTS_MODES.includes(S.settings.effects)) S.settings.effects = 'auto';
 delete S.newIdeas; delete S.libQueue;
 S.agent = (S.agent || []).filter(m => !m.pending);
 let saveTimer = null;
@@ -145,7 +147,7 @@ async function syncMarks() {
 function arrangement() {
   const keep = Object.assign({}, S);
   ['marks', 'interests'].forEach(k => delete keep[k]);
-  keep.settings = {theme: S.settings.theme, agentScopeOnly: S.settings.agentScopeOnly};
+  keep.settings = {theme: S.settings.theme, effects: S.settings.effects, agentScopeOnly: S.settings.agentScopeOnly};
   return keep;
 }
 function saveNow() {
