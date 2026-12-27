@@ -558,7 +558,7 @@ def finish_lineage(name, changes, old, data, history, pitch, candidates, now, *,
             evidence_error = "README unavailable for lineage"
         elif changes.get("owner", {}).get("owner_error") and row.get("owner_created_at") is None:
             evidence_error = "owner metadata unavailable"
-        elif changes.get("tree", {}).get("tree_error") and (
+        elif row.get("head_sha") and changes.get("tree", {}).get("tree_error") and (
                 row.get("tree_truncated") is None or row.get("commit_count") is None):
             evidence_error = "tree metadata unavailable"
     kind = lineage["lineage_kind"]

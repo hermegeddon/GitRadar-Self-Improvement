@@ -25,6 +25,8 @@ function changeMarks(names, axis, value, label) {
       c.aliases = [];
       const saved = axisOf(SYNCED_MARKS, c.key, axis);
       const deferredAliases = [];
+      c.saved = saved;
+      c.deferredAliases = deferredAliases;
       if (value === BLANK_MARKS[axis] || axis === 'verdict' || axis === 'note') {
         for (const alias of D.renamedAliases?.[c.key] || []) {
           const before = axisOf(S.marks, alias, axis);
@@ -56,12 +58,16 @@ function changeMarks(names, axis, value, label) {
     const current = changes.filter(c => AXIS_REV.get(c.key + '|' + axis) === c.revision
       && axisOf(S.marks, c.key, axis) === value);
     current.forEach(c => {
-      c.revision = setLocalAxis(c.key, axis, c.ownBefore, {name: c.name});
+      c.revision = setLocalAxis(c.key, axis, c.ownBefore, {name: c.name}, () => {
+        // Undo can reinstate an earlier edit that was still waiting for its first save.
+        if (axisOf(SYNCED_MARKS, c.key, axis) === c.saved) restoreAliases(c.deferredAliases);
+      });
       restoreAliases(c.aliases, () => {
         // A refused restore must cancel the pending clear without undoing a newer edit.
-        if (AXIS_REV.get(c.key + '|' + axis) === c.revision && axisOf(S.marks, c.key, axis) === c.ownBefore
-            && axisOf(SYNCED_MARKS, c.key, axis) === value) {
-          setLocalAxis(c.key, axis, value, {name: c.name});
+        const savedNow = axisOf(SYNCED_MARKS, c.key, axis);
+        if (AXIS_REV.get(c.key + '|' + axis) === c.revision && c.ownBefore === BLANK_MARKS[axis]
+            && axisOf(S.marks, c.key, axis) === BLANK_MARKS[axis] && savedNow !== BLANK_MARKS[axis]) {
+          setLocalAxis(c.key, axis, savedNow, {name: c.name, at: SYNCED_MARKS[c.key]?.at || ''});
         }
       });
       backToRow(c);

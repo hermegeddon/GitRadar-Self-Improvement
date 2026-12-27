@@ -258,7 +258,8 @@ class EnrichmentTests(unittest.TestCase):
             return response([{}])
         if path.startswith("/users/"):
             return response({"created_at": self.owner_created, "followers": 4})
-        if path.endswith("/readme?ref=abc123"):
+        if path.endswith("/readme?ref=abc123") or (
+                path.endswith("/readme") and self.overview_extra.get("defaultBranchRef", {}) is None):
             if isinstance(self.readme, int):
                 raise HTTPError(path, self.readme, "private", {}, None)
             return response(self.readme)
@@ -359,6 +360,22 @@ class EnrichmentTests(unittest.TestCase):
     def test_first_tree_502_retries_young_owner_check(self):
         self.check_first_metadata_outage("/repos/lure/widgetry/git/trees/abc123?recursive=1",
                                          "tree metadata unavailable")
+
+    def test_empty_repository_without_default_branch_does_not_requeue(self):
+        self.publish_widgetry(stars=0, forks=0, matching_source=False)
+        self.overview_extra["defaultBranchRef"] = None
+        self.readme = 404
+        self.invoke()
+        self.assertIn("/repos/lure/widgetry/readme", self.calls)
+        previous = self.rows()
+        row = previous["lure/widgetry"]
+        self.assertEqual(row["tree_error"], "no default branch")
+        self.assertIsNone(row["lineage_error"])
+        radar = cli.load_radar(str(self.settings), "daily")
+        self.assertNotIn("lure/widgetry", cli.queue_targets(radar, previous, {}, 1))
+        self.calls.clear()
+        self.invoke("--backfill-queue")
+        self.assertEqual(self.calls, [])
 
     def test_failed_refresh_uses_saved_owner_and_tree_for_lineage(self):
         self.publish_widgetry(stars=60, forks=0, matching_source=False)

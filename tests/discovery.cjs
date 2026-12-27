@@ -569,6 +569,58 @@ const five = {[latest]: ['a/1', 'b/2', 'c/3', 'd/4', 'e/5'].map((name, i) => row
   await settle();
   assert.equal(saved.marks('new/tool').note, old.note);
 
+  // Hold the first save or restore open across another edit and Undo. The server accepts every clear.
+  function pendingNote(refusedName) {
+    const server = {'old/tool': 'x', 'new/tool': ''};
+    const writes = [];
+    const refusals = [];
+    const page = app({[latest]: [row('new/tool')]}, {
+      marks: {'old/tool': {note: 'x'}}, renamedAliases: {'new/tool': ['old/tool']},
+      async api(method, path, {name, note}) {
+        writes.push([name, note]);
+        if (name === refusedName && note) return new Promise((resolve, reject) => refusals.push(reject));
+        server[name] = note;
+        return {record: record(name, {note}), summary: {}};
+      },
+    });
+    page.open('view=all');
+    return {
+      page,
+      edit(note) { page.submit('repo-note', {name: 'new/tool'}, note); },
+      async refuseTwice(expectedWrites, expectedServer) {
+        for (let i = 0; i < 2; i++) {
+          assert.equal(refusals.length, 1);
+          refusals.shift()(new Error('refused'));
+          await settle();
+        }
+        assert.deepEqual(writes, expectedWrites);
+        assert.deepEqual(server, expectedServer);
+        for (const store of [page.S.marks, page.SYNCED_MARKS]) {
+          for (const name of Object.keys(server)) assert.equal(store[name]?.note ?? '', server[name]);
+        }
+        assert.equal(page.marks('new/tool').note, server['new/tool'] || server['old/tool']);
+      },
+    };
+  }
+
+  const saving = pendingNote('new/tool');
+  saving.edit('n1');
+  saving.edit('n2');
+  saving.page.undoLast();
+  await saving.refuseTwice([['new/tool', 'n1'], ['new/tool', 'n1']], {'old/tool': 'x', 'new/tool': ''});
+
+  for (const note of ['n2', '']) {
+    const restoring = pendingNote('old/tool');
+    restoring.edit('n1');
+    await settle();
+    restoring.page.undoLast();
+    restoring.edit(note);
+    restoring.page.undoLast();
+    await restoring.refuseTwice([
+      ['new/tool', 'n1'], ['old/tool', ''], ['old/tool', 'x'], ['old/tool', 'x'],
+    ], {'old/tool': '', 'new/tool': 'n1'});
+  }
+
   // Undo must restore the original before clearing the only saved replacement.
   for (const [axis, original, replacement, blank] of [
     ['note', 'original note', 'new note', ''],
@@ -576,6 +628,7 @@ const five = {[latest]: ['a/1', 'b/2', 'c/3', 'd/4', 'e/5'].map((name, i) => row
   ]) {
     for (const refuseRestore of [true, false]) {
       const server = {'old/tool': original, 'new/tool': blank};
+      const at = '2026-01-02T03:04:05Z';
       const writes = [];
       const page = app({[latest]: [row('new/tool')]}, {
         marks: {'old/tool': {[axis]: original}}, renamedAliases: {'new/tool': ['old/tool']},
@@ -584,7 +637,7 @@ const five = {[latest]: ['a/1', 'b/2', 'c/3', 'd/4', 'e/5'].map((name, i) => row
           writes.push([body.name, value]);
           if (refuseRestore && body.name === 'old/tool' && value !== blank) throw new Error('refused');
           server[body.name] = value;
-          return {record: record(body.name, {[axis]: value}), summary: {}};
+          return {record: record(body.name, {[axis]: value, at}), summary: {}};
         },
       });
       page.open('view=all');
@@ -597,6 +650,7 @@ const five = {[latest]: ['a/1', 'b/2', 'c/3', 'd/4', 'e/5'].map((name, i) => row
       await settle();
       if (refuseRestore) {
         assert.deepEqual(writes, [['old/tool', original]]);
+        if (axis === 'verdict') assert.equal(page.S.marks['new/tool'].at, at);
         assert.match(page.toasts.at(-1).text, /Could not save the (note|mark) on old\/tool: refused/);
       } else {
         assert.deepEqual(writes, [['old/tool', original], ['new/tool', blank]]);
