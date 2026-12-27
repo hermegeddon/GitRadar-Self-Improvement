@@ -30,6 +30,37 @@ class Hybrid(unittest.TestCase):
   with patch.object(research,'run',side_effect=[b'Logged in using ChatGPT',b'codex-cli 0.179.0',preview]):
    with self.assertRaisesRegex(ValueError,'workspace'):
     research.invoke('draft','nothing',time.monotonic()+60,lambda: self.fail())
+ def test_read_only_claims_and_pinned_revision(self):
+  import sqlite3
+  folder = self.root / 'quoted #100%'
+  folder.mkdir()
+  db = folder / 'research.sqlite'
+  reader = research.Research(folder, '2001-01-01')
+  self.assertFalse(reader.has_claim('draft', 'org/tool'))
+  self.assertEqual(reader.daily_count('draft'), 0)
+  self.assertFalse(db.exists())
+  sqlite3.connect(db).close()
+  self.assertFalse(reader.has_claim('draft', 'org/tool'))
+  self.assertEqual(reader.daily_count('draft'), 0)
+  self.assertEqual(db.stat().st_size, 0)
+  self.assertTrue(reader.claim('draft', 'Org/Tool'))
+  self.assertTrue(reader.has_claim('draft', 'ORG/tool'))
+  self.assertEqual(reader.daily_count('draft'), 1)
+  self.assertEqual(research.Research(folder, '2001-01-02').daily_count('draft'), 0)
+
+  sha = 'b' * 40
+  info = dict(full_name='org/tool', private=False, visibility='public', archived=False, disabled=False)
+  tree = dict(tree=[dict(type='blob', path='README.md')])
+  raw = b'A test database stores structured records and reads them back for inspection.\n' * 12
+  with patch.object(research, 'get', side_effect=[json.dumps(info), json.dumps(tree), raw]) as get:
+   self.assertEqual(research.packet('org/tool', verified_sha=sha)['revision'], sha)
+   self.assertEqual([c.args[1] for c in get.call_args_list],
+                    ['/repos/org/tool', f'/repos/org/tool/git/trees/{sha}?recursive=1',
+                     f'/org/tool/{sha}/README.md'])
+  with patch.object(research, 'get', return_value=b'{"private":true}') as get:
+   self.assertIsNone(research.packet('org/tool', verified_sha=sha))
+   get.assert_called_once()
+
  def test_limits(self):
   self.assertTrue(hasattr(lib,'Research'))
   x=lib.Research(self.root,'2001-01-21')

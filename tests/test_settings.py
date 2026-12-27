@@ -94,6 +94,15 @@ class SettingsCase(unittest.TestCase):
 
 
 class SettingsLoadingTests(SettingsCase):
+    def test_recuration_limit(self):
+        self.assertEqual(self.load().SETTINGS["signals.recuration_cap"], 3)
+        for cap in (0, 20):
+            path = self.write_settings({"signals": {"recuration_cap": cap}})
+            self.assertEqual(self.load("--settings", path).SETTINGS["signals.recuration_cap"], cap)
+        for cap in (-1, True, 21, 3.5, "3"):
+            _, message = self.refused(self.write_settings({"signals": {"recuration_cap": cap}}))
+            self.assertIn("signals.recuration_cap", message)
+
     def test_without_a_settings_file_the_defaults_apply(self):
         module = self.load()
         self.assertEqual(module.USER_AGENT, "GitRadar/1.0")

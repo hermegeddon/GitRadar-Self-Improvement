@@ -89,6 +89,7 @@
     "db_path": "../data/repo-signals.sqlite",
     "daily_top": 60,
     "library_cap": 40,
+    "recuration_cap": 3,
     "queue_cap": 40,
     "vitality_window_days": 400,
     "vitality_max_pages": 5,

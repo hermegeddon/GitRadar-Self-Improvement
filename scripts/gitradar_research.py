@@ -6,6 +6,7 @@ that metered overages are disabled in BOTH provider accounts first: subscription
 status alone cannot establish this. No account settings are changed here.
 Set GITRADAR_PRIVATE_ALIASES to additional comma-separated names to exclude.
 """
+from contextlib import closing
 import pwd
 import socket
 from pathlib import Path
@@ -16,14 +17,33 @@ class Research:
         self.private, self.day = private, day
         self.end = time.monotonic() + 570
 
-    def research(self, name):
+    def _claim_count(self, query, params):
+        path = self.private / 'research.sqlite'
+        if path.is_symlink():
+            raise ValueError('unexpected research database symlink')
+        if not path.is_file():
+            return 0
+        with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as db:
+            db.execute('PRAGMA query_only=ON')
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='claims'").fetchone():
+                return 0
+            return db.execute(query, params).fetchone()[0]
+
+    def has_claim(self, kind, name):
+        return bool(self._claim_count('SELECT count(*) FROM claims WHERE kind=? AND repo=?',
+                                      (kind, name.lower())))
+
+    def daily_count(self, kind):
+        return self._claim_count('SELECT count(*) FROM claims WHERE kind=? AND day=?', (kind, self.day))
+
+    def research(self, name, *, verified_sha=None):
         if os.environ.get('GITRADAR_NO_OVERAGE_CONFIRMED') != '1':
             return None
         flag=self.private/'hybrid.enabled'
         if not flag.is_file() or flag.is_symlink() or getattr(self,'halted',False) or time.monotonic()+60>self.end:
             return None
         try:
-            p=packet(name)
+            p = packet(name, verified_sha=verified_sha) if verified_sha else packet(name)
             if not p or p['repository']!=name:return None
             evidence=json.dumps(p,ensure_ascii=False)
             draft=invoke('draft',TASK+evidence,self.end,lambda:self.claim('draft',name))
@@ -110,7 +130,7 @@ def get(host,path,limit):
         conn.close()
 
 
-def packet(name):
+def packet(name, verified_sha=None):
     if not re.fullmatch(NAME,name,re.ASCII) or not safe(name):
         return None
     base='/repos/'+name
@@ -118,7 +138,9 @@ def packet(name):
     if not (info.get('private') is False and info.get('visibility')=='public' and
             info['full_name'].lower()==name.lower() and info['archived'] is False and info['disabled'] is False):
         return None
-    sha=json.loads(get(API,base+'/commits/HEAD',2000000))['sha']
+    sha = verified_sha
+    if not isinstance(sha, str) or not re.fullmatch('[a-f0-9]{40}', sha):
+        sha=json.loads(get(API,base+'/commits/HEAD',2000000))['sha']
     if not re.fullmatch('[a-f0-9]{40}',sha):
         return None
     tree=json.loads(get(API,base+'/git/trees/'+sha+'?recursive=1',3000000))['tree']

@@ -1,8 +1,11 @@
 """Daily local curation with optional, public-only research."""
 import gitradar_research as sources
 from gitradar_research import Research
-from gitradar_signals_core import (COLLAPSING_KINDS, read_repo_signals_map, repo_name,
-                                   resolve_library_repo, topics_list)
+from gitradar_signals_core import (COLLAPSING_KINDS, acknowledge_curation,
+                                  classify_library_curation, open_writer, read_repo_signals_map,
+                                  repo_name, resolve_library_repo, topics_list, utc_time)
+import argparse
+from contextlib import closing, nullcontext
 import datetime
 import fcntl
 import hashlib
@@ -198,12 +201,13 @@ def readme_lines(raw):
     return selected
 
 
-def readme(name):
+def readme(name, sha=None):
     if not re.fullmatch(NAME,name):
         return []
     base = '/repos/' + name
     try:
-        sha = json.loads(sources.get(sources.API, base+'/commits/HEAD', 2000000))['sha']
+        if sha is None:
+            sha = json.loads(sources.get(sources.API, base+'/commits/HEAD', 2000000))['sha']
         if not re.fullmatch('[a-f0-9]{40}', sha):
             return []
         tree = json.loads(sources.get(sources.API, base+'/git/trees/'+sha, 3000000))['tree']
@@ -405,13 +409,19 @@ def analyze(runtime, facts, interests, context):
     return None
 
 
-def summarize(row, runtime, context, extract_only=False):
+def summarize(row, runtime, context, extract_only=False, *, allow_short_desc=False, sha=None, fallback_lead=''):
     raw = row['description'].strip()
     desc = sentences(raw)
+    if allow_short_desc and not desc:
+        for candidate in (raw, fallback_lead):
+            safe = clean(candidate)[:260]
+            if safe and not re.search(r'(?i)https?:|ignore (previous|all)|system prompt|\$\(|^#|^---|^!', safe):
+                desc = [safe]
+                break
     fallback = (desc[0] if desc else clean(raw)[:260], [], None, 'metadata')
     if not desc or runtime.disabled is True:
         return fallback
-    lines = readme(row['full_name'])
+    lines = readme(row['full_name'], sha=sha) if sha else readme(row['full_name'])
     errors = (OSError,http.client.HTTPException,ValueError,KeyError,IndexError,TypeError,AttributeError)
     try:
         choice = {'type':'integer', 'enum':list(range(-1,len(lines)))}
@@ -430,7 +440,7 @@ def summarize(row, runtime, context, extract_only=False):
     if not verified:
         return fallback
     text, detail = verified
-    if len(raw)<=260 and clean(raw)==raw and not re.search(r'(?i)https?:|ignore (previous|all)|system prompt|\$\(|^#|^---|^!',raw):
+    if raw and len(raw)<=260 and clean(raw)==raw and not re.search(r'(?i)https?:|ignore (previous|all)|system prompt|\$\(|^#|^---|^!',raw):
         text = raw
     quotes = [detail] if detail else []
     if type(extra) is int and 0<=extra<len(lines) and lines[extra] not in quotes:
@@ -445,40 +455,77 @@ def summarize(row, runtime, context, extract_only=False):
     return text, quotes, analysis, LABEL
 
 
-def public(name):
+def public_json(path):
     # No credentials, redirects, proxy, or private API payloads.
     conn = http.client.HTTPSConnection('api.github.com', timeout=6)
     try:
-        conn.request('GET', '/repos/' + name, headers={'User-Agent':'GitRadar-local-librarian'})
+        conn.request('GET', path, headers={'User-Agent':'GitRadar-local-librarian'})
         response = conn.getresponse()
         if response.status in (403, 429) or response.status >= 500:
             raise RuntimeError(f'public verification failed: HTTP {response.status}')
         if response.status != 200:
-            return False
-        info = json.loads(response.read(131072))
-        return (info['full_name'].lower() == name.lower() and info['private'] is False
-                and info['visibility'] == 'public' and not info['archived'] and not info['disabled'])
+            return None
+        return json.loads(response.read(2000000))
     finally:
         conn.close()
+
+
+def public_info(name):
+    if not re.fullmatch(NAME, name):
+        return None
+    info = public_json('/repos/' + name)
+    if (info and info.get('full_name', '').lower() == name.lower() and info.get('private') is False
+            and info.get('visibility') == 'public' and info.get('archived') is False
+            and info.get('disabled') is False):
+        return info
+
+
+def public(name):
+    return public_info(name) is not None
+
+
+def public_repo_state(name):
+    info = public_info(name)
+    if not info:
+        return None
+    head = public_json('/repos/' + name + '/commits/HEAD')
+    sha = head.get('sha') if head else None
+    if not isinstance(sha, str) or not re.fullmatch('[a-f0-9]{40}', sha):
+        return None
+    topics = info.get('topics')
+    return dict(full_name=clean(info['full_name']), sha=sha,
+                description=clean(info.get('description') or ''),
+                language=clean(info.get('language') or ''),
+                stars=int(info.get('stargazers_count') or 0),
+                topics=[clean(t) for t in topics if isinstance(t, str)] if isinstance(topics, list) else [])
 
 
 def clean(s):
     return ' '.join(''.join(c if c.isprintable() and c not in '<>[]`|*' else ' ' for c in s).split())
 
 
-def note(row, day, generation, runtime, context, research=None):
+def summary(row, runtime, context, research, *, sha=None, fallback_lead=''):
     name = row['full_name']
-    text, quotes, analysis, method = summarize(row, runtime, context, extract_only=research is not None)
-    appendix = research.research(name) if research else None
+    text, quotes, analysis, method = summarize(
+        row, runtime, context, extract_only=research is not None,
+        allow_short_desc=bool(sha), sha=sha, fallback_lead=fallback_lead)
+    appendix = None
+    if research:
+        appendix = research.research(name, verified_sha=sha) if sha else research.research(name)
     if research and not appendix and method == LABEL:
         facts = {'D': text, **{f'R{i}':q for i,q in enumerate(quotes,1)}}
         try:
             analysis = analyze(runtime, facts, row['hits'], context)
         except Exception:
             analysis = None
+    return text, quotes, analysis, method, appendix
+
+
+def summary_details(row, context, quotes, analysis):
+    name = row['full_name']
     words = list(dict.fromkeys(w for w in row['hits'] if not any(w != v and w in v for v in row['hits'])))
     why = 'Matches your interests: ' + ', '.join(words) + '.' if words else ''
-    if row['mark']:
+    if row.get('mark'):
         why = ('You marked this repo ' + row['mark'] + '. ' + why).strip()
     tags = json.dumps([clean(w) for w in words], ensure_ascii=False)
     url = 'https://github.com/' + name
@@ -492,6 +539,13 @@ def note(row, day, generation, runtime, context, research=None):
             links.append(f'[{name2}](https://github.com/{name2})')
         extra += f'\n\n**Analysis (local inference):** {prose}\n\nSources: ' + ', '.join(links)
         why = (why + ' Analysis: ' + prose).strip()
+    return url, tags, rationale, why, extra
+
+
+def note(row, day, generation, runtime, context, research=None):
+    name = row['full_name']
+    text, quotes, analysis, method, appendix = summary(row, runtime, context, research)
+    url, tags, rationale, why, extra = summary_details(row, context, quotes, analysis)
     return f'''---
 title: {name}
 upstream_url: {url}
@@ -522,6 +576,135 @@ def publish(path, content):
         os.fsync(directory)
     finally:
         os.close(directory)
+
+
+FOOTER = re.compile(
+    r'^\[D\]\(https://github\.com/[^)\s]+\) · GitHub description · GitRadar (?:daily|recuration) .+\n?',
+    re.MULTILINE)
+
+
+def front_matter(text):
+    if not text.startswith('---\n'):
+        return {}, text
+    end = text.find('\n---\n', 3)
+    if end < 0:
+        return {}, text
+    fields = {}
+    for line in text[4:end].split('\n'):
+        key, sep, value = line.partition(':')
+        if sep:
+            fields[key] = value.strip().strip('"\'')
+    return fields, text[end + 5:]
+
+
+def parse_librarian_page(text):
+    fields, body = front_matter(text)
+    footers = list(FOOTER.finditer(body))
+    if not fields or len(footers) != 1:
+        return None
+    header = text[:len(text) - len(body)]
+    why = re.findall(r'^why_it_matters:.*$', header, re.MULTILINE)
+    if len(why) != 1:
+        return None
+    end = footers[0].end()
+    return dict(why_it_matters=why[0], summary_block=body[:end], tail=body[end:])
+
+
+def git_content(wiki, *args):
+    return subprocess.check_output(['git', '--literal-pathspecs', '-C', str(wiki), *args])
+
+
+def is_librarian_block_untouched(wiki, rel_path, disk_text):
+    disk = parse_librarian_page(disk_text)
+    if not disk:
+        return False, None
+    try:
+        commit = git_content(wiki, 'log', '--author=librarian@localhost', '-n', '1',
+                             '--format=%H', '--', rel_path).decode().strip()
+        if not commit:
+            return False, disk
+        original = parse_librarian_page(git_content(wiki, 'show', f'{commit}:{rel_path}').decode())
+    except (OSError, subprocess.CalledProcessError, UnicodeError):
+        return False, disk
+    return (original is not None and disk['summary_block'] == original['summary_block']
+            and disk['why_it_matters'] == original['why_it_matters']), disk
+
+
+def merged_tags(raw, hits):
+    try:
+        tags = json.loads(raw)
+    except ValueError:
+        tags = [t.strip().strip('"\'') for t in raw.strip('[]').split(',')]
+    unique = {}
+    for tag in [*tags, *hits]:
+        if tag:
+            unique.setdefault(tag.casefold(), tag)
+    return list(unique.values())
+
+
+def update_header(header, changes):
+    lines = header.split('\n')[1:-2]
+    for i, line in enumerate(lines):
+        key = line.partition(':')[0]
+        if key in changes:
+            lines[i] = key + ': ' + changes.pop(key)
+    lines.extend(key + ': ' + value for key, value in changes.items())
+    return '---\n' + '\n'.join(lines) + '\n---\n'
+
+
+def merge_recurated_page(disk_text, *, mode, row, day, generation, sha, text, quotes,
+                         analysis, method, appendix, interest_hits):
+    fields, body = front_matter(disk_text)
+    header = disk_text[:len(disk_text) - len(body)]
+    url, _, rationale, why, extra = summary_details(dict(row, hits=interest_hits), [], quotes, analysis)
+    tags = merged_tags(fields.get('tags', '[]'), interest_hits)
+    changes = dict(updated=day, stars=str(int(row['stars'])), tags=json.dumps(tags, ensure_ascii=False))
+    footer = f'[D]({url}) · GitHub description · GitRadar recuration {generation} @ {sha[:7]} · {method}\n'
+    if mode == 'in_place':
+        tail = parse_librarian_page(disk_text)['tail']
+        if row.get('language'):
+            changes['language'] = json.dumps(clean(row['language']), ensure_ascii=False)
+        changes.update(why_it_matters=json.dumps(clean(why), ensure_ascii=False),
+                       summary_source=json.dumps(method))
+        lead = text + '\n\n**Why it matters:** ' + clean(rationale)
+        existing = tail
+    elif mode == 'append':
+        tail = ''
+        lead = body + f'\n\n## Upstream Update — {day} ({sha[:7]})\n\n' + text
+        existing = disk_text
+    else:
+        raise ValueError('invalid merge mode')
+    if header:
+        header = update_header(header, changes)
+    addition = ''
+    if appendix and '## Research —' not in existing:
+        addition = '\n' + appendix.strip('\n') + '\n\n'
+    return header + lead + extra + '\n\n' + footer + addition + tail
+
+
+def replace_existing_page(path, expected_before_bytes, content):
+    def matches():
+        return (not path.parent.is_symlink() and not path.is_symlink()
+                and path.is_file() and path.read_bytes() == expected_before_bytes)
+
+    if not matches():
+        return False
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        try:
+            tmp.write(content.encode())
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            if not matches():
+                return False
+            os.replace(tmp.name, path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+    return True
 
 
 def related(row, library):
@@ -566,7 +749,44 @@ def reservations(private, day, receipt):
     return reserved, selected
 
 
-def ingest(wiki, day, generation, rows):
+def commit_pages(wiki, files, message):
+    if not files:
+        return
+    git = ['git', '--literal-pathspecs', '-C', str(wiki), '-c', 'user.name=GitRadar Librarian',
+           '-c', 'user.email=librarian@localhost', '-c', 'core.hooksPath=/dev/null',
+           '-c', 'commit.gpgSign=false']
+    subprocess.run([*git, 'add', '--', *files], check=True)
+    diff = subprocess.run([*git, 'diff', '--cached', '--quiet', '--', *files])
+    if diff.returncode == 1:
+        subprocess.run([*git, 'commit', '-q', '-m', message, '--', *files], check=True)
+    else:
+        diff.check_returncode()
+
+
+def curation_target(signal, now):
+    changed = utc_time(signal.get('activity_changed_at')) or now
+    return dict(target_desc_sha256=signal['description_sha256'],
+                target_pitch_sha256=signal['readme_pitch_sha256'],
+                curated_at=max(now, changed).isoformat())
+
+
+def acknowledge_pages(db_path, entries):
+    if not entries:
+        return
+    with closing(open_writer(db_path)) as db, db:
+        for entry in entries:
+            acknowledge_curation(db, entry['repo_norm'], entry['target_desc_sha256'],
+                                 entry['target_pitch_sha256'], entry['curated_at'])
+
+
+def verified_page(wiki, filename, content):
+    path = wiki / 'repos' / filename
+    return (not path.parent.is_symlink() and not path.is_symlink() and path.is_file()
+            and path.read_bytes() == content.encode()
+            and git_content(wiki, 'show', 'HEAD:repos/' + filename) == content.encode())
+
+
+def library_lock_path(wiki, generation):
     if not re.fullmatch(r'[A-Za-z0-9_-]{1,100}', generation):
         raise ValueError('invalid generation')
     pages = wiki / 'repos'
@@ -576,10 +796,19 @@ def ingest(wiki, day, generation, rows):
     lockfile = private/'wiki-daily-sync.lock'
     if lockfile.is_symlink():
         raise ValueError('unexpected lock symlink')
+    if (wiki / 'log.md').is_symlink():
+        raise ValueError('unexpected log symlink')
+    return lockfile
+
+
+def ingest(wiki, day, generation, rows, *, db_path=None, signals_map=None):
+    pages = wiki / 'repos'
+    private = wiki / '.git'
+    lockfile = library_lock_path(wiki, generation)
     with lockfile.open('a') as lock, Runtime() as runtime:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         receipt = private / ('curation-' + generation + '.json')
-        if receipt.is_symlink():
+        if receipt.is_symlink() or (private / (receipt.name + '.done')).is_symlink():
             raise ValueError('unexpected symlink in receipt')
         if receipt.exists() and (private/(receipt.name+'.done')).exists():
             print('Already processed', generation)
@@ -650,14 +879,17 @@ def ingest(wiki, day, generation, rows):
             if not path.is_symlink() and path.read_text() == body:
                 files.append('repos/' + filename)
                 print(filename, method)
-        if files:
-            def git(*args, check=True):
-                return subprocess.run(['git','-C',str(wiki),'-c','user.name=GitRadar Librarian',
-                    '-c','user.email=librarian@localhost','-c','core.hooksPath=/dev/null',
-                    '-c','commit.gpgSign=false',*args], check=check).returncode
-            git('add','--',*files)
-            if git('diff','--cached','--quiet','--',*files,check=False):
-                git('commit','-q','-m','Curate daily finds '+generation,'--',*files)
+        commit_pages(wiki, files, 'Curate daily finds ' + generation)
+        if signals_map and db_path:
+            targets = []
+            now = datetime.datetime.now(datetime.timezone.utc)
+            for filename, body, _ in selected:
+                name = resolve_library_repo(front_matter(body)[0])
+                signal = signals_map.get(name)
+                if (classify_library_curation(signal) != 'skip' and 'repos/' + filename in files
+                        and verified_page(wiki, filename, body)):
+                    targets.append(dict(repo_norm=name, **curation_target(signal, now)))
+            acknowledge_pages(db_path, targets)
         if retry:
             print('Public verification unavailable; retry', generation)
             return
@@ -670,22 +902,202 @@ def ingest(wiki, day, generation, rows):
         publish(private/(receipt.name+'.done'), 'complete\n')
 
 
+def library_pages(wiki):
+    groups = {}
+    for path in (wiki / 'repos').glob('*.md'):
+        if path.is_symlink() or not path.is_file():
+            continue
+        text = path.read_bytes().decode()
+        fields, body = front_matter(text)
+        name = resolve_library_repo(fields)
+        if name:
+            groups.setdefault(name, []).append((path, fields, body, text))
+    return {key: group[0] for key, group in groups.items() if len(group) == 1}
+
+
+def curation_plan(pages, signals_map, marks, day):
+    plan = dict(seed=[], ack_equal=[], recurate=[])
+    priority = {'useful': 3, 'tried': 2, 'investigate': 1}
+
+    def order(name):
+        signal = signals_map[name]
+        curated = signal.get('curated_at')
+        rank = priority.get(ranking_mark(marks.get(name)), 0)
+        return -rank, curated is not None, curated or '', -(signal.get('stars') or 0), name
+
+    for name, (_, fields, _, _) in sorted(pages.items()):
+        action = classify_library_curation(signals_map.get(name))
+        if action not in plan:
+            continue
+        if action == 'recurate' and (fields.get('created') == day or ranking_mark(marks.get(name)) == 'irrelevant'):
+            continue
+        plan[action].append(name)
+    plan['recurate'].sort(key=order)
+    return plan
+
+
+def recuration_reservations(private, day, receipt):
+    reserved, drafts = set(), []
+    for path in sorted(private.glob('recuration-*.json*')):
+        if path.is_symlink():
+            raise ValueError('unexpected symlink in receipt')
+        if not re.fullmatch(r'recuration-[\w-]+\.json(?:\.part[1-9]\d*)?', path.name):
+            continue
+        owner = path if path.suffix == '.json' else path.with_suffix('')
+        if path != owner and owner.exists():
+            continue
+        for entry in json.loads(path.read_text()):
+            if entry['day'] != day:
+                if owner == receipt:
+                    raise ValueError('invalid receipt day')
+                continue
+            name = entry['repo_norm']
+            if name in reserved:
+                raise ValueError('duplicate re-curation reservation')
+            reserved.add(name)
+            if owner == receipt:
+                drafts.append(entry)
+    return reserved, drafts
+
+
+def spare_research(research, name, text):
+    flag = research.private / 'hybrid.enabled'
+    if ('## Research —' in text or os.getenv('GITRADAR_NO_OVERAGE_CONFIRMED') != '1'
+            or flag.is_symlink() or not flag.is_file()
+            or research.has_claim('draft', name) or research.daily_count('draft') >= 5):
+        return None
+    return research
+
+
+def draft_update(wiki, page, signal, state, day, generation, mark, interests, runtime, research, now):
+    path, _, body, text = page
+    name, sha = state['full_name'], state['sha']
+    untouched, _ = is_librarian_block_untouched(wiki, 'repos/' + path.name, text)
+    mode = 'in_place' if untouched else 'append'
+    haystack = (state['description'] + ' ' + ' '.join(state['topics'])).lower()
+    hits = [w for w in interests if re.search(r'(?<!\w)' + re.escape(w.lower()) + r'(?!\w)', haystack)]
+    row = dict(state, hits=hits, mark=mark)
+    lead = body.lstrip().partition('\n')[0]
+    selected, quotes, analysis, method, appendix = summary(
+        row, runtime, [], spare_research(research, name, text), sha=sha, fallback_lead=lead)
+    content = merge_recurated_page(
+        text, mode=mode, row=row, day=day, generation=generation, sha=sha, text=selected,
+        quotes=quotes, analysis=analysis, method=method, appendix=appendix, interest_hits=hits)
+    return dict(repo_norm=name.lower(), filename=path.name, day=day, content=content,
+                before_sha256=hashlib.sha256(text.encode()).hexdigest(),
+                after_sha256=hashlib.sha256(content.encode()).hexdigest(),
+                mode=mode, method=method, **curation_target(signal, now))
+
+
+def replay_updates(wiki, pages, drafts, generation):
+    applied = []
+    for entry in drafts:
+        page = pages.get(entry['repo_norm'])
+        if not page or page[0].name != entry['filename']:
+            continue
+        path = page[0]
+        if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
+            continue
+        content = entry['content']
+        if hashlib.sha256(content.encode()).hexdigest() != entry['after_sha256']:
+            raise ValueError('invalid re-curation content digest')
+        before = path.read_bytes()
+        if hashlib.sha256(before).hexdigest() == entry['before_sha256']:
+            replace_existing_page(path, before, content)
+        if (not path.parent.is_symlink() and not path.is_symlink() and path.is_file()
+                and path.read_bytes() == content.encode()):
+            applied.append(entry)
+    files = ['repos/' + e['filename'] for e in applied]
+    commit_pages(wiki, files, 'Curate upstream updates ' + generation)
+    return [e for e in applied if verified_page(wiki, e['filename'], e['content'])]
+
+
+def validate_cap(cap):
+    if type(cap) is not int or not 0 <= cap <= 20:
+        raise ValueError('signals.recuration_cap must be an integer from 0 to 20')
+
+
+def recurate(wiki, db_path, day, generation, signals_map, marks, interests, *,
+             cap=3, dry_run=False, now=None, lock_held=False):
+    validate_cap(cap)
+    lockfile = library_lock_path(wiki, generation)
+    private = wiki / '.git'
+    receipt = private / f'recuration-{generation}.json'
+    done = private / (receipt.name + '.done')
+    now = utc_time(now) or datetime.datetime.now(datetime.timezone.utc)
+    # A preview must not create even the lock file on a new checkout.
+    skip_lock = lock_held or (dry_run and not lockfile.exists())
+    with nullcontext() if skip_lock else lockfile.open('r' if dry_run else 'a') as lock:
+        if lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        reserved, drafts = recuration_reservations(private, day, receipt)
+        if done.exists():
+            print('Already processed', generation)
+            return
+        pages = library_pages(wiki)
+        marks = effective_marks(marks, signals_map)
+        plan = curation_plan(pages, signals_map, marks, day)
+        pending = [name for name in plan['recurate'] if name not in reserved]
+        if dry_run:
+            plan['recurate'] = [e['repo_norm'] for e in drafts]
+            if not receipt.exists():
+                plan['recurate'].extend(pending[:max(0, cap - len(reserved))])
+            for action, names in plan.items():
+                print(action, len(names), *names)
+            return
+
+        targets = [dict(repo_norm=name, **curation_target(signals_map[name], now))
+                   for name in plan['seed'] + plan['ack_equal'] if name not in reserved]
+        acknowledge_pages(db_path, targets)
+        retry = False
+        if not receipt.exists():
+            research = Research(private, day)
+            with Runtime() as runtime:
+                for name in pending:
+                    if len(reserved) >= cap or time.monotonic() >= runtime.deadline:
+                        break
+                    signal = signals_map[name]
+                    display = signal.get('display_name') or name
+                    try:
+                        state = public_repo_state(display if display.lower() == name else name)
+                    except (OSError, RuntimeError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError):
+                        retry = True
+                        break
+                    if not state:
+                        continue
+                    draft = draft_update(wiki, pages[name], signal, state, day, generation,
+                                         ranking_mark(marks.get(name)), interests, runtime, research, now)
+                    drafts.append(draft)
+                    publish(private / f'{receipt.name}.part{len(drafts)}', json.dumps([draft]))
+                    reserved.add(name)
+            if not retry:
+                publish(receipt, json.dumps(drafts))
+                for i in range(1, len(drafts) + 1):
+                    (private / f'{receipt.name}.part{i}').unlink()
+
+        committed = replay_updates(wiki, pages, drafts, generation)
+        acknowledge_pages(db_path, committed)
+        if retry:
+            print('Public verification unavailable; retry', generation)
+            return
+        log = wiki / 'log.md'
+        if not log.exists() or '- ' + generation not in log.read_text().splitlines():
+            with log.open('a') as out:
+                out.write(f'\n## [{day}] recuration | GitRadar: {len(committed)} updated repos\n- {generation}\n')
+        publish(done, 'complete\n')
+
+
 def eligible(m, day):
     return (m.get('mode') == 'daily' and m.get('date') == day and m.get('status') == 'complete'
             and m.get('partial') is False and m.get('acquisition_outcome') == 'ok'
             and bool(re.fullmatch('[A-Za-z0-9_-]{1,100}', m.get('generation', ''))))
 
 
-def main():
-    os.umask(0o077)
-    if os.getenv('DRY_RUN') == '1':
-        print('DRY_RUN: librarian skipped')
-        return
-    day = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+def daily_artifacts(day, started_ns):
     folder = ROOT/'output'/day
     data = ROOT/'data'
     manifest = folder/'gitradar-manifest-daily.json'
-    if len(sys.argv)>1 and manifest.stat().st_mtime_ns < int(sys.argv[1]):
+    if started_ns is not None and manifest.stat().st_mtime_ns < started_ns:
         raise ValueError('stale daily manifest')
     raw = manifest.read_bytes()
     m = json.loads(raw)
@@ -701,18 +1113,55 @@ def main():
             and hashlib.sha256(listed).hexdigest()==m['repos_text_sha256']==commit['text_sha256']):
         raise ValueError('inconsistent daily artifacts')
     names = set(re.findall(r'^\[REPO\] (\S+) \|', listed.decode(), re.M))
-    marks = read_marks(data/'outcomes.json')
-    settings = json.loads((data/'radar-settings.json').read_text())
     rows = (r for r in json.loads(discoveries)['repos'] if r['full_name'] in names)
-    wiki = data/'library'
-    if json.loads((ROOT/'config/settings.json').read_text())['index']['library_dir'] != '../data/library/repos':
-        raise ValueError('library path mismatch')
-    db_path = settings.get('signals', {}).get('db_path') or 'repo-signals.sqlite'
-    signals_map = read_repo_signals_map(data / db_path)
-    known = existing_library_repos(wiki, signals_map)
-    candidates = canonicalize_candidates(rows, signals_map, known, settings_path=data/'radar-settings.json')
-    ranked = rank(candidates, effective_marks(marks, signals_map), known, settings['scoring']['relevance_words']['high'])
-    ingest(wiki, day, m['generation'], ranked)
+    return m['generation'], rows
+
+
+def main():
+    os.umask(0o077)
+    if os.getenv('DRY_RUN') == '1':
+        print('DRY_RUN: librarian skipped')
+        return
+    data = ROOT / 'data'
+    parser = argparse.ArgumentParser()
+    parser.add_argument('started_ns', type=int, nargs='?')
+    parser.add_argument('--recurate-only', action='store_true')
+    parser.add_argument('--settings', type=Path, default=data / 'radar-settings.json')
+    parser.add_argument('--generation')
+    parser.add_argument('--dry-run', action='store_true')
+    args = parser.parse_args()
+    now = datetime.datetime.now(datetime.timezone.utc)
+    day = now.date().isoformat()
+    if args.recurate_only:
+        generation = args.generation if args.generation is not None else now.strftime('%Y%m%dT%H%M%S%fZ-recuration')
+    else:
+        if args.generation is not None:
+            parser.error('--generation requires --recurate-only')
+        daily = daily_artifacts(day, args.started_ns)
+        if not daily:
+            return
+        generation, rows = daily
+        if json.loads((ROOT / 'config/settings.json').read_text())['index']['library_dir'] != '../data/library/repos':
+            raise ValueError('library path mismatch')
+
+    settings = json.loads(args.settings.read_text())
+    signals = settings.get('signals', {})
+    cap = signals.get('recuration_cap', 3)
+    validate_cap(cap)
+    wiki = data / 'library'
+    library_lock_path(wiki, generation)
+    db_path = (args.settings.parent / signals['db_path'] if signals.get('db_path')
+               else data / 'repo-signals.sqlite')
+    signals_map = read_repo_signals_map(db_path)
+    marks = read_marks(data / 'outcomes.json')
+    interests = settings.get('scoring', {}).get('relevance_words', {}).get('high', [])
+    if not args.recurate_only and not args.dry_run:
+        known = existing_library_repos(wiki, signals_map)
+        candidates = canonicalize_candidates(rows, signals_map, known, settings_path=args.settings)
+        ranked = rank(candidates, effective_marks(marks, signals_map), known, interests)
+        ingest(wiki, day, generation, ranked, db_path=db_path, signals_map=signals_map)
+        signals_map = read_repo_signals_map(db_path)
+    recurate(wiki, db_path, day, generation, signals_map, marks, interests, cap=cap, dry_run=args.dry_run)
 
 
 if __name__ == '__main__':

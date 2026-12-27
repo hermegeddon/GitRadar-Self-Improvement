@@ -224,6 +224,7 @@ SETTING_SPECS = {
     "signals.db_path": Setting(_is_optional_path, None, "a file path, null or empty string", True),
     "signals.daily_top": _bounded_count(60, 0, 500),
     "signals.library_cap": _bounded_count(40, 0, 500),
+    "signals.recuration_cap": _bounded_count(3, 0, 20),
     "signals.queue_cap": _bounded_count(40, 0, 500),
     "signals.vitality_window_days": _bounded_count(400, 30, 3650),
     "signals.vitality_max_pages": _bounded_count(5, 1, 50),

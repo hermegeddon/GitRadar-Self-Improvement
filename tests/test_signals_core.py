@@ -31,6 +31,41 @@ class StoreTests(unittest.TestCase):
         self.addCleanup(db.close)
         return db
 
+    def test_curation_clock_survives_enrichment_and_later_pushes(self):
+        db = self.writer()
+        name = "org/tool"
+        first, changed, pushed = "2026-01-01", "2026-01-02", "2026-01-03"
+        desc = "Local retrieval for engineering teams and researchers"
+        initial = core.compare_pitch({}, desc, "old pitch", first, first)
+        self.assertEqual(core.classify_library_curation(initial), "seed")
+        core.upsert_family(db, name, "pitch", initial)
+        for key in (name, "org/missing"):
+            core.acknowledge_curation(db, key, initial["description_sha256"], initial["readme_pitch_sha256"], first)
+        self.assertEqual(db.execute("SELECT count(*) FROM repo_signals").fetchone()[0], 1)
+
+        def update(description, pitch, when):
+            row = dict(db.execute("SELECT * FROM repo_signals").fetchone())
+            core.upsert_family(db, name, "pitch", core.compare_pitch(row, description, pitch, when, when))
+            return dict(db.execute("SELECT * FROM repo_signals").fetchone())
+
+        cosmetic = update(desc + ".", "old pitch", first)
+        self.assertGreaterEqual(cosmetic["pitch_similarity"], 0.955)
+        self.assertEqual(core.classify_library_curation(cosmetic), "current")
+        self.assertEqual(core.classify_library_curation(update(desc, "replacement", changed)), "recurate")
+        later = update(desc, "replacement", pushed)
+        self.assertEqual(later["activity_kind"], "minor_or_code_push")
+        self.assertEqual(later["activity_changed_at"], changed)
+        self.assertEqual(later["curated_at"], first)
+        self.assertEqual(core.classify_library_curation(later), "recurate")
+        reverted = update(desc, "old pitch", pushed)
+        self.assertEqual(core.classify_library_curation(reverted), "ack_equal")
+        self.assertEqual(core.classify_library_curation(dict(reverted, curated_at=pushed)), "current")
+        self.assertEqual(core.classify_library_curation(None), "skip")
+        for change in (dict(overview_error="bad"), dict(pitch_error="bad"), dict(is_archived=1),
+                       dict(lineage_kind="suspected_impersonator"), dict(description_sha256=None),
+                       dict(readme_pitch_sha256="")):
+            self.assertEqual(core.classify_library_curation(dict(later, **change)), "skip")
+
     def test_missing_corrupt_and_old_schema_are_empty(self):
         for reader in (core.read_repo_signals_map, core.read_latest_weekly_activity):
             self.assertEqual(reader(self.path), {})

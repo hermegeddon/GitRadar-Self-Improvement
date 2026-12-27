@@ -261,6 +261,37 @@ SIGNAL_COLUMNS = " ".join(FAMILIES.values()).split() + [
     "curated_readme_pitch_sha256", "curated_at",
 ]
 SIGNAL_QUERY = "SELECT repo_norm, " + ", ".join(SIGNAL_COLUMNS) + " FROM repo_signals"
+
+
+def acknowledge_curation(db, repo_norm, desc_sha256, pitch_sha256, curated_at):
+    """Record a verified page in the caller's transaction, independently of enrichment."""
+    db.execute("""UPDATE repo_signals SET curated_description_sha256=?,
+                  curated_readme_pitch_sha256=?, curated_at=? WHERE repo_norm=?""",
+               (desc_sha256, pitch_sha256, curated_at, repo_norm))
+
+
+def classify_library_curation(signal):
+    if (not signal or signal.get("overview_error") or signal.get("pitch_error")
+            or signal.get("lineage_kind") == "suspected_impersonator" or signal.get("is_archived")):
+        return "skip"
+    current = signal.get("description_sha256"), signal.get("readme_pitch_sha256")
+    if not all(current):
+        return "skip"
+    changed = signal.get("activity_changed_at")
+    curated = signal.get("curated_at")
+    if changed is None:
+        return "seed" if curated is None else "current"
+
+    # Later code pushes may change activity_kind without advancing this clock.
+    if curated is not None:
+        change_time, page_time = utc_time(changed), utc_time(curated)
+        if not change_time or not page_time or change_time <= page_time:
+            return "current"
+    previous = signal.get("curated_description_sha256"), signal.get("curated_readme_pitch_sha256")
+    if current != previous:
+        return "recurate"
+    return "ack_equal" if curated is not None else "current"
+
 COLLAPSING_KINDS = {"renamed_or_transferred", "trivial_fork", "shadow_clone"}
 
 
