@@ -266,8 +266,9 @@ SIGNAL_QUERY = "SELECT repo_norm, " + ", ".join(SIGNAL_COLUMNS) + " FROM repo_si
 def acknowledge_curation(db, repo_norm, desc_sha256, pitch_sha256, curated_at):
     """Record a verified page in the caller's transaction, independently of enrichment."""
     db.execute("""UPDATE repo_signals SET curated_description_sha256=?,
-                  curated_readme_pitch_sha256=?, curated_at=? WHERE repo_norm=?""",
-               (desc_sha256, pitch_sha256, curated_at, repo_norm))
+                  curated_readme_pitch_sha256=?, curated_at=?
+                  WHERE repo_norm=? AND description_sha256=? AND readme_pitch_sha256=?""",
+               (desc_sha256, pitch_sha256, curated_at, repo_norm, desc_sha256, pitch_sha256))
 
 
 def classify_library_curation(signal):

@@ -31,6 +31,21 @@ class StoreTests(unittest.TestCase):
         self.addCleanup(db.close)
         return db
 
+    def test_concurrent_enrichment_prevents_stale_acknowledgment(self):
+        db = self.writer()
+        name = "org/tool"
+        core.upsert_family(db, name, "pitch", dict(description_sha256="old", readme_pitch_sha256="initial"))
+        core.acknowledge_curation(db, name, "old", "initial", "2026-01-01")
+        core.upsert_family(db, name, "pitch", dict(description_sha256="new", readme_pitch_sha256="updated",
+                                                  activity_changed_at="2026-01-02"))
+        for desc, pitch in (("old", "updated"), ("new", "initial")):
+            core.acknowledge_curation(db, name, desc, pitch, "2026-01-03")
+            row = dict(db.execute("SELECT * FROM repo_signals").fetchone())
+            self.assertEqual(row["curated_at"], "2026-01-01")
+            self.assertEqual(row["curated_description_sha256"], "old")
+            self.assertEqual(row["curated_readme_pitch_sha256"], "initial")
+            self.assertEqual(core.classify_library_curation(row), "recurate")
+
     def test_curation_clock_survives_enrichment_and_later_pushes(self):
         db = self.writer()
         name = "org/tool"

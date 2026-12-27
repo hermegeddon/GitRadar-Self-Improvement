@@ -506,6 +506,211 @@ class Recuration(unittest.TestCase):
     def curated(self, i):
         return lib.read_repo_signals_map(self.db)[f'org/r{i}']['curated_at']
 
+    def next_update(self):
+        self.day = '2026-01-03'
+        db = lib.open_writer(self.db)
+        with db:
+            db.execute("UPDATE repo_signals SET description_sha256='changed', activity_changed_at=?", (self.day,))
+        db.close()
+        self.signals = lib.read_repo_signals_map(self.db)
+
+    def test_handwritten_page_stays_append_only_across_generations(self):
+        path = self.pages / 'handwritten.md'
+        body = 'HUMAN PROSE line\n\n## My notes\nPRECIOUS'
+        path.write_text('---\ntitle: Org/r0\nwhy_it_matters: "human reason"\n---\n' + body)
+        self.refresh('g1')
+        self.assertIsNone(lib.parse_librarian_page(path.read_text()))
+        self.next_update()
+        self.refresh('g2')
+        updated = path.read_text()
+        self.assertIn(body, updated)
+        self.assertIn('why_it_matters: "human reason"', updated)
+        self.assertEqual(updated.count('## Upstream Update'), 2)
+
+    def test_next_day_recovers_committed_append_before_planning(self):
+        path = self.page(0, commit=False)
+        first = '20260102T-recuration'
+        with patch.object(lib, 'acknowledge_curation', side_effect=OSError), self.assertRaises(OSError):
+            self.refresh(first)
+        self.assertIsNone(self.curated(0))
+        self.assertEqual(lib.git_content(self.wiki, 'show', 'HEAD:repos/page0.md'), path.read_bytes())
+        self.day = '2026-01-03'
+        import io
+        with patch.object(sys, 'stdout', new_callable=io.StringIO) as out:
+            self.refresh('preview', dry_run=True)
+        self.assertIn('recurate 0', out.getvalue())
+        self.assertIsNone(self.curated(0))
+        self.refresh('20260103T-recuration')
+        self.public.assert_called_once()
+        self.assertEqual(path.read_text().count('## Upstream Update'), 1)
+        self.assertTrue((self.private / f'recuration-{first}.json.done').exists())
+        self.assertIn('## [2026-01-02] recuration | GitRadar: 1 updated repos\n- ' + first,
+                      (self.wiki / 'log.md').read_text())
+        self.assertEqual(self.curated(0), '2026-01-02T00:00:00+00:00')
+
+    def test_recover_unsealed_prior_part_and_count_its_slot(self):
+        path = self.page(0)
+        self.page(1)
+        original = path.read_bytes()
+        receipt = self.private / 'recuration-old.json'
+        part = self.private / 'recuration-old.json.part1'
+        publish = lib.publish
+
+        def interrupt(target, content):
+            publish(target, content)
+            if target == part:
+                raise TimeoutError
+
+        with patch.object(lib, 'publish', side_effect=interrupt), self.assertRaises(TimeoutError):
+            self.refresh('old')
+        self.refresh('preview', cap=1, dry_run=True)
+        self.assertTrue(part.exists())
+        self.assertFalse(receipt.exists())
+        self.assertEqual(path.read_bytes(), original)
+        self.assertIsNone(self.curated(0))
+        self.refresh('new', cap=1)
+        self.assertFalse(part.exists())
+        self.assertTrue(receipt.exists())
+        self.assertTrue((self.private / 'recuration-old.json.done').exists())
+        self.assertIn('Fresh memory', path.read_text())
+        self.assertEqual(lib.git_content(self.wiki, 'show', 'HEAD:repos/page0.md'), path.read_bytes())
+        self.assertIsNotNone(self.curated(0))
+        self.assertIsNone(self.curated(1))
+        self.public.assert_called_once()
+
+    def test_shared_generation_logs_both_kinds_in_either_order(self):
+        self.page(0)
+        self.assertTrue(lib.ingest(self.wiki, self.day, 'daily', []))
+        self.refresh('daily')
+        self.refresh('retry')
+        self.assertTrue(lib.ingest(self.wiki, self.day, 'retry', []))
+        self.assertTrue(lib.ingest(self.wiki, self.day, 'retry', []))
+        log = (self.wiki / 'log.md').read_text()
+        for generation in ('daily', 'retry'):
+            self.assertEqual(log.splitlines().count('- ' + generation), 2)
+            for kind in ('ingest', 'recuration'):
+                self.assertTrue(lib.has_log_entry(log, kind, generation))
+                self.assertFalse(lib.has_log_entry(log, kind, generation + '1'))
+        self.assertFalse(lib.has_log_entry('## [day] ingest | header\n## [day] other\n- run', 'ingest', 'run'))
+
+    def test_yaml_tag_variants_merge_without_orphaned_block_items(self):
+        cases = [
+            ('[2024, "x"]', ['2024', 'x']), ('null', []), ('5', ['5']), ('["x"] # c', ['x']),
+            ('\n  - memory\n  - rag', ['memory', 'rag']), ('"a, b"', ['a, b']),
+            ('[foo, Memory]', ['foo', 'Memory']), ('"a # b" # c', ['a # b']),
+            ("'a # b' # c", ['a # b']), ('[null, false, {}, [], ""]', []),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                text = f'---\ntitle: Org/r0\ntags: {raw}\ncustom: keep\n---\nBody'
+                updated = lib.merge_recurated_page(
+                    text, mode='append', row=repo(0), day=self.day, generation='test', sha=self.sha,
+                    text='New description', quotes=[], analysis=None, method='metadata',
+                    appendix=None, interest_hits=['tools'])
+                self.assertIn('tags: ' + json.dumps(expected + ['tools']) + '\ncustom: keep', updated)
+        self.assertEqual(lib.merged_tags([2024, None, True, [], {}, 'X'], ['x']), ['2024', 'X'])
+
+    def test_crlf_duplicate_excludes_both_pages(self):
+        lf = self.page(0)
+        crlf = self.pages / 'copy.md'
+        crlf.write_bytes(lf.read_bytes().replace(b'\n', b'\r\n'))
+        before = [p.read_bytes() for p in (lf, crlf)]
+        self.refresh()
+        self.assertEqual([p.read_bytes() for p in (lf, crlf)], before)
+        self.assertIsNone(self.curated(0))
+        self.public.assert_not_called()
+
+    def test_legacy_headers_seed_and_append_without_header_edits(self):
+        originals = [b'---\r\ntitle: Org/r0\r\n---\r\nHuman text',
+                     b'---\ntitle: Org/r1 ---\nHuman text']
+        for i, original in enumerate(originals):
+            (self.pages / f'legacy{i}.md').write_bytes(original)
+            self.signals[f'org/r{i}']['activity_changed_at'] = None
+        self.refresh('seed')
+        for i, original in enumerate(originals):
+            self.assertIsNotNone(self.curated(i))
+            self.assertEqual((self.pages / f'legacy{i}.md').read_bytes(), original)
+        self.next_update()
+        self.refresh('append')
+        for i, original in enumerate(originals):
+            self.assertTrue((self.pages / f'legacy{i}.md').read_bytes().startswith(
+                original + b'\n\n## Upstream Update'))
+
+    def test_daily_timeout_keeps_all_five_cloud_slots_for_retry(self):
+        (self.private / 'hybrid.enabled').touch()
+        paths = [self.page(i) for i in range(3)]
+        self.day = lib.datetime.datetime.now(lib.datetime.timezone.utc).date().isoformat()
+        rows = [repo(i) for i in range(3, 8)]
+        (self.root / 'config').mkdir()
+        (self.root / 'config/settings.json').write_text('{"index":{"library_dir":"../data/library/repos"}}')
+        (self.root / 'data/radar-settings.json').write_text('{"scoring":{"relevance_words":{"high":["memory"]}}}')
+        self.enterContext(patch.object(lib, 'ROOT', self.root))
+        self.enterContext(patch.object(sys, 'argv', ['lib', '1234']))
+        self.enterContext(patch.object(lib, 'daily_artifacts', return_value=('daily', rows)))
+        research = lib.Research(self.private, self.day)
+
+        def claim(name, **kwargs):
+            self.assertTrue(research.claim('draft', name))
+            return '\n## Research — draft\n'
+
+        with patch.object(lib.Research, 'research', side_effect=claim) as drafts:
+            with patch.object(lib, 'public', side_effect=TimeoutError):
+                lib.main()
+            drafts.assert_not_called()
+            self.assertEqual(research.daily_count('draft'), 0)
+            self.assertTrue(all('Fresh memory' in p.read_text() for p in paths))
+            with patch.object(lib, 'public', return_value=True):
+                lib.main()
+            self.assertEqual(research.daily_count('draft'), 5)
+            self.assertEqual(len(list(self.pages.glob('Org-*.md'))), 5)
+
+    def test_unfinished_daily_parts_also_protect_standalone_budget(self):
+        (self.private / 'hybrid.enabled').touch()
+        path = self.page(0)
+        rows = lib.rank([repo(1), repo(2)], {}, set(), ['memory'])
+        with patch.object(lib, 'public', side_effect=[True, TimeoutError()]), \
+                patch.object(lib.Research, 'research', return_value=None):
+            self.assertFalse(lib.ingest(self.wiki, self.day, 'daily', rows))
+        self.assertTrue(lib.has_incomplete_ingest(self.private, self.day))
+        self.assertFalse(lib.has_incomplete_ingest(self.private, '2026-01-03'))
+        self.refresh()
+        self.packet.assert_not_called()
+        self.assertIn('Fresh memory', path.read_text())
+
+    def test_empty_description_needs_a_plain_lead(self):
+        (self.private / 'hybrid.enabled').touch()
+        self.public.side_effect = lambda name: dict(self.state(name), description='')
+        heading = '---\ntitle: Org/r0\n---\n# Heading\n\n**Bold**\n- bullet\n> quote\n[link]'
+        blank = self.pages / 'blank.md'
+        blank.write_text(heading)
+        prose = self.pages / 'prose.md'
+        prose.write_text(heading.replace('Org/r0', 'Org/r1') + '\nReal prose.')
+        self.refresh()
+        self.packet.assert_called_once_with('Org/r1', verified_sha=self.sha)
+        self.assertEqual(blank.read_text(), heading)
+        self.assertIsNone(self.curated(0))
+        self.assertEqual(prose.read_text().count('Real prose.'), 2)
+        self.assertIsNotNone(self.curated(1))
+
+    def test_public_attempts_are_bounded_even_if_all_unavailable(self):
+        for i in range(15):
+            self.page(i, commit=False)
+            self.signals[f'org/r{i}'] = self.signals['org/r0']
+        self.public.side_effect = None
+        self.public.return_value = None
+        self.refresh(cap=1)
+        self.assertEqual(self.public.call_count, 12)
+
+    def test_corrupt_claim_database_keeps_local_refresh_available(self):
+        (self.private / 'hybrid.enabled').touch()
+        (self.private / 'research.sqlite').write_bytes(b'not a database')
+        path = self.page(0)
+        self.refresh()
+        self.packet.assert_not_called()
+        self.invoke.assert_not_called()
+        self.assertIn('Fresh memory', path.read_text())
+        self.assertIsNotNone(self.curated(0))
+
     def test_provenance_custom_fields_and_human_tail(self):
         path = self.page(0)
         custom = 'adoption_status: adopted\nwhat_we_did: tried it\nmerged_from: ["old"]\n'
