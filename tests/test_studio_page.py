@@ -454,6 +454,48 @@ class PageTests(StudioCase):
         self.browser.evaluate(tab, """$('.compare a[href="#/library/repo/un/listed"]').click()""")
         self.wait_js(tab, """!$('.compare') && !repo('un/listed') && $('main h1').textContent === 'un/listed'""")
 
+    def test_ask_about_comparison_sends_public_watch_signals_only(self):
+        from contextlib import closing
+        from unittest.mock import patch
+        from gitradar_signals_core import open_writer
+
+        name = "un/listed"
+        with closing(open_writer(Path(self.data, "repo-signals.sqlite"))) as db:
+            db.execute("""INSERT INTO repo_signals
+                          (repo_norm, vitality_tier, readiness_score, platform_fit, caution_flags_json)
+                          VALUES (?, 'maintained', 73, 'linux-or-wsl', '["sparse-tree"]')""", (name,))
+            db.commit()
+        cache = self.module.scan_local_installs([])
+        cache["repos"][name] = {"status": "cloned", "source_kind": "git_remote", "count": 1}
+        cache["stats"]["cloned"] = 1
+        self.module.write_installs_cache(Path(self.data, "local-installs.json"), cache)
+        self.radar.set_outcome_note(name, "Private memo")
+        self.radar.set_outcome_deferral(name, dict(until="2000-01-01", reason="Private reminder"))
+
+        agent = self.server.RequestHandlerClass.agent
+        with patch.object(self.module.Agent, "status", return_value={"ready": True}), \
+                patch.object(agent, "ask", return_value={"html": "<p>Received</p>"}) as ask:
+            tab, _ = self.open_queue()
+            self.assertEqual(self.browser.evaluate(tab, "D.deferredSignals['un/listed'].install_source"), "git_remote")
+            self.browser.evaluate(tab, """openCompare(['un/listed', 'owner/repo1']);
+                $('[data-act="cmp-ask"]').click(); $('[data-act="agent-ask"]').click()""")
+            self.wait_js(tab, "$('#agent-log').innerText.includes('Received')")
+            ask.assert_called_once()
+            question, scope, context = ask.call_args.args
+
+        watched, other = context["repos"]
+        self.assertEqual((watched["name"], other["name"]), (name, "owner/repo1"))
+        self.assertEqual(watched["vitality_tier"], "maintained")
+        self.assertEqual(watched["readiness_score"], 73)
+        self.assertEqual(watched["platform_fit"], "linux-or-wsl")
+        self.assertEqual(watched["caution_flags"], ["sparse-tree"])
+        self.assertEqual(watched["install_status"], "cloned")
+        self.assertEqual(watched["deferral"], dict(state="due", until="2000-01-01", on_activity="none",
+                                                   reasons=["date_reached"]))
+        payload = json.dumps([question, scope, context])
+        for private in ("Private memo", "Private reminder", "git_remote", '"note"', '"reason"', '"install_source"'):
+            self.assertNotIn(private, payload)
+
     def test_conflicting_edit_requires_confirmation_for_the_selected_relation(self):
         pair = ["owner/repo1", "old/one"]
         a = self.studio.upsert_comparison(dict(repos=pair, relation="competes_with", rationale="First"))["comparison"]

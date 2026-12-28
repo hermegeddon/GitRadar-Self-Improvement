@@ -192,6 +192,49 @@ const names = a => Array.from(a.html.matchAll(/data-act="today-sel" data-name="(
   assert.deepEqual(c.items.map(x => x.id), ['org/other', 'outside-tool']);
 }
 {
+  const publicSignals = {vitality_tier: 'maintained', vitality_stale: false, days_since_last_commit: 0,
+    commit_days_14d: 6, readiness_score: 73, relevance_score: 81, platform_fit: 'linux-or-wsl', buy_in: 'hardware',
+    caution_flags: ['sparse-tree'], lineage_kind: 'canonical', canonical_repo: 'un/listed', is_archived: false,
+    test_count: 0, commit_count: 120, install_status: 'cloned', hook: 'Fast', doubt: 'New',
+    saturated: false, execution_doubt: true};
+  const deferredSignals = {'un/listed': {...publicSignals, license_spdx: 'MIT', signal_pushed_at: latest,
+    install_source: 'private source'}};
+  const watch = {until: '2026-04-10', on_activity: 'any_push', reason: 'private watch', updated_at: first};
+  const marks = {'un/listed': {want: true, deferral: watch, note: 'private memo'}, 'old/tool': {tried: true}};
+  const finds = {[latest]: [{...row('new/tool'), license: 'ISC', pushed: first, platform_fit: null}]};
+  const a = app(finds, {marks, deferredSignals, renamedAliases: {'new/tool': ['old/tool']}});
+  a.open();
+  const ids = ['un/listed', 'old/tool'];
+  const c = {id: 'tools', name: 'Tools', items: ids.map(id => ({kind: 'repo', id}))};
+  a.S.collections.push(c);
+  const contexts = [c.items.map(item => a.agentContext(item).repo),
+    a.agentContext({kind: 'repos', ids}).repos, a.agentContext({kind: 'collection', id: c.id}).collection.items];
+  for (const [watched, renamed] of JSON.parse(JSON.stringify(contexts))) {
+    assert.equal(watched.name, 'un/listed');
+    assert.equal(watched.marks.want, true);
+    for (const [key, value] of Object.entries(publicSignals)) assert.deepEqual(watched[key], value, key);
+    assert.equal(watched.license, 'MIT');
+    assert.equal(watched.pushed, latest);
+    assert.deepEqual(watched.deferral, {state: 'due', until: watch.until, on_activity: 'any_push', reasons: ['new_activity']});
+    assert.equal(renamed.name, 'new/tool');
+    assert.equal(renamed.marks.tried, true);
+    assert.equal(renamed.license, 'ISC');
+    assert.equal(renamed.pushed, first);
+    assert.ok(!('platform_fit' in renamed) && !('deferral' in renamed));
+  }
+  assert.doesNotMatch(JSON.stringify(contexts), /private |"note"|"reason"|"install_source"/);
+  assert.equal(a.agentActs(c.items[1]).find(act => act.do === 'mark').arg, 'new/tool');
+  assert.match(a.peekHtml('un/listed'), /Due for review/);
+  assert.match(a.peekHtml('old/tool'), /new\/tool/);
+  const html = a.collectionPage(c);
+  assert.match(html, /data-href="#\/library\/repo\/un\/listed"/);
+  assert.match(html, /data-peek="new\/tool"/);
+  assert.match(html, /data-item="old\/tool"/);
+  a.ACT['col-remove']({dataset: {id: c.id, kind: 'repo', item: 'old/tool'}});
+  assert.deepEqual(c.items.map(x => x.id), ['un/listed']);
+  assert.equal(a.repo('un/listed'), undefined);
+}
+{
   const fresh = (name, overrides = {}) => ({...row('org/' + name), vitality_tier: 'new',
     readiness_score: 50, commit_days_14d: 5, last_commit_date: '2026-04-02', ...overrides});
   const a = app({[latest]: [

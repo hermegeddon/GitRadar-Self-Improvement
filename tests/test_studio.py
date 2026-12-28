@@ -762,6 +762,22 @@ class ServerTests(StudioCase):
         self.post_record("actions", dict(body, created_at="invalid"), 400)
         self.post_record("comparisons", dict(first, restore="yes"), 400)
 
+    def test_deleted_comparison_id_cannot_silently_replace_a_new_rationale(self):
+        body = dict(repos=["a", "b"], relation="complements", rationale="original")
+        removed = self.post_record("comparisons", body)["comparison"]
+        self.post_record("comparisons/delete", removed)
+        current = self.post_record("comparisons", dict(body, rationale="keep me"))["comparison"]
+        edit = dict(body, id=removed["id"], rationale="stale edit")
+        before = Path(self.studio.state_path).read_bytes()
+        self.post_record("comparisons", edit, 409)
+        self.assertEqual(Path(self.studio.state_path).read_bytes(), before)
+        self.assertEqual(self.studio.state()["comparisons"], [current])
+
+        result = self.post_record("comparisons", dict(edit, overwrite=True))
+        self.assertEqual(result["comparisons"], [result["comparison"]])
+        self.assertEqual(result["comparison"]["id"], current["id"])
+        self.assertEqual(result["comparison"]["rationale"], "stale edit")
+
     def test_action_edit_needs_explicit_overwrite_on_collision(self):
         body = dict(intent="adoption_spike", target="owner/one", note="first")
         a = self.post_record("actions", body)["action"]

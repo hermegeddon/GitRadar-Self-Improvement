@@ -848,10 +848,15 @@ def _record_id(body):
 
 def _upsert(records, fields, ident, prefix, matches, limit, *, restore=False, created_at=None, overwrite=False):
     existing = next((r for r in records if r["id"] == ident), None)
-    if existing is None:
-        existing = next((r for r in records if matches(r)), None)
-    if restore and existing is not None:
+    collisions = [r for r in records if r["id"] != ident and matches(r)]
+    if restore and (existing is not None or collisions):
         raise StudioError(409, "that item has changed since")
+    # Check the requested ID before falling back to a matching key. Another tab may have deleted it.
+    if ident is not None and collisions and not overwrite:
+        raise StudioError(409, "another saved record already covers that item; confirm overwrite to replace it")
+    if existing is None and collisions:
+        existing = collisions.pop(0)
+
     stamp = datetime.now(timezone.utc).isoformat()
     if existing is None:
         created = created_at if restore and created_at else stamp
@@ -859,9 +864,6 @@ def _upsert(records, fields, ident, prefix, matches, limit, *, restore=False, cr
         records.insert(0, existing)
         del records[limit:]
     else:
-        collisions = [r for r in records if r is not existing and matches(r)]
-        if collisions and ident == existing["id"] and not overwrite:
-            raise StudioError(409, "another saved record already covers that item; confirm overwrite to replace it")
         for other in collisions:
             records.remove(other)
     record = dict(fields, id=existing["id"], created_at=existing["created_at"], updated_at=stamp)

@@ -71,18 +71,36 @@ function askAgent(q) {
 }
 /* What the agent is shown: the scope's own data, nothing more unless you allow it in Settings. */
 function agentContext(s) {
-  // Your marks, but never your note on a repo: notes are private and stay on this page.
+  // Only send selected fields. Notes, watch reasons and installation sources stay local.
   const marks = name => { const {verdict, want, tried, known} = marksOf(name); return {verdict, want, tried, known}; };
-  const pick = r => r && {name: r.full_name, description: r.description, stars: r.stars, language: r.language,
-    topics: r.topics, kind: r.classification, why: r.why, marks: r.noRepo ? {} : marks(r.full_name), inLibrary: !!mainSlug(r)};
+  const pick = id => {
+    const r = compareRecord(id) || {full_name: id};
+    const info = {name: r.full_name, description: r.description, stars: r.stars, language: r.language,
+      topics: r.topics, kind: r.classification, why: r.why, marks: r.noRepo ? {} : marks(r.full_name),
+      inLibrary: !!mainSlug(r), license: r.license_spdx || r.license, pushed: r.signal_pushed_at || r.pushed};
+    for (const key of ['vitality_tier', 'vitality_stale', 'days_since_last_commit', 'commit_days_14d',
+      'readiness_score', 'relevance_score', 'platform_fit', 'buy_in', 'caution_flags', 'lineage_kind',
+      'canonical_repo', 'is_archived', 'test_count', 'commit_count', 'install_status', 'hook', 'doubt',
+      'saturated', 'execution_doubt']) info[key] = r[key];
+    const watch = !r.noRepo && deferralOf(r.full_name);
+    if (watch) {
+      const {state, until, on_activity, reasons} = watch;
+      info.deferral = {state, until, on_activity, reasons};
+    }
+    return Object.fromEntries(Object.entries(info).filter(([, value]) => value != null));
+  };
   const ideaFacts = i => i && {title: i.title, direction: i.direction, pitch: i.pitch, problem: i.problem, mvp: i.mvp,
     competition: i.competition, risk: i.risk, gonogo: i.gonogo, status: ideaStatus(i), rank: ideaRank(i.id),
     steps: ideaTasks(i).map(t => ({text: t.text, done: t.done})), evidence: ideaEvidence(i).slice(0, 40).map(e => ({rel: e.rel, name: e.name, why: e.why}))};
   const base = {today: D.today};
-  if (s.kind === 'repo') return Object.assign(base, {repo: pick(repoOrPage(s.id) || {full_name: s.id})});
-  if (s.kind === 'repos') return Object.assign(base, {repos: s.ids.map(x => pick(repoOrPage(x) || {full_name: x}))});
+  if (s.kind === 'repo') return Object.assign(base, {repo: pick(s.id)});
+  if (s.kind === 'repos') return Object.assign(base, {repos: s.ids.map(pick)});
   if (s.kind === 'idea') return Object.assign(base, {idea: ideaFacts(idea(s.id))});
-  if (s.kind === 'collection') { const c = collection(s.id); return Object.assign(base, {collection: c && {name: c.name, items: c.items.map(it => it.kind === 'repo' ? pick(repoOrPage(it.id) || {full_name: it.id}) : {idea: (idea(it.id) || {}).title})}}); }
+  if (s.kind === 'collection') {
+    const c = collection(s.id);
+    return Object.assign(base, {collection: c && {name: c.name,
+      items: c.items.map(it => it.kind === 'repo' ? pick(it.id) : {idea: (idea(it.id) || {}).title})}});
+  }
   const finds = (D.finds[D.today] || []).filter(f => !isQuarantined(f));
   const wide = {finds: finds.slice(0, 40).map(f => ({name: f.full_name, description: f.description, marks: marks(f.full_name)})),
     ideas: ideasOrdered().map(i => ({title: i.title, status: ideaStatus(i), checked: ideaChecked(i)})),
@@ -93,7 +111,7 @@ function agentContext(s) {
 function agentActs(s) {
   if (s.kind === 'repo') {
     const acts = [{label: 'Add to an idea', do: 'idea', arg: s.id}, {label: 'Add to a collection', do: 'collect', arg: s.id}];
-    const r = repoOrPage(s.id);
+    const r = compareRecord(s.id);
     if (!r?.noRepo) acts.unshift({label: 'Mark useful', do: 'mark', arg: r?.full_name || s.id});
     return acts;
   }

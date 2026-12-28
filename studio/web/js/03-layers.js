@@ -63,7 +63,7 @@ function toast(text, undo) {
 /* ---- repo hover preview ---- */
 let peekTimer = null, peekFor = null;
 function peekHtml(name) {
-  const r = repoOrPage(name); if (!r) return '';
+  const r = compareRecord(name); if (!r) return '';
   const note = !r.noRepo && marksOf(r.full_name).note;
   return `<h3>${esc(r.full_name)}</h3><div class="d">${esc(r.description || 'No description.')}</div>
     <dl class="facts small"><dt>Stars</dt><dd>${n(r.stars)}</dd><dt>Language</dt><dd>${esc(r.language || 'unknown')}</dd>
