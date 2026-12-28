@@ -481,6 +481,24 @@ const five = {[latest]: ['a/1', 'b/2', 'c/3', 'd/4', 'e/5'].map((name, i) => row
 (async () => {
   const settle = () => new Promise(resolve => setImmediate(resolve));
   {
+    const marks = {'un/listed': {deferral: {on_activity: 'any_push', updated_at: first, reason: 'Check later'}},
+      'note/only': {note: 'Worth keeping'}};
+    const a = app({}, {marks, deferredSignals: {'un/listed': {signal_pushed_at: latest, readiness_score: 73}}});
+    a.go('library', 'repo', 'Un', 'Listed');
+    assert.match(a.html, /your saved marks/);
+    assert.match(a.html, /Your marks/);
+    assert.match(a.html, /Due for review/);
+    assert.match(a.html, /Check later/);
+    assert.match(a.html, /Readiness 73/);
+    assert.match(a.html, /data-act="defer-repo"/);
+    assert.match(a.html, /data-act="route-repo"/);
+    assert.equal(a.repo('un/listed'), undefined);
+    a.go('library', 'repo', 'note', 'only');
+    assert.match(a.html, /Worth keeping/);
+    a.go('library', 'repo', 'never', 'seen');
+    assert.match(a.html, /GitRadar has no record/);
+  }
+  {
     const marks = Object.fromEntries(Array.from({length: 30}, (_, k) => ['other/' + k, {known: true}]));
     marks['old/tool'] = {deferral: {on_activity: 'any_push', updated_at: first}};
     const a = app({}, {marks, renamedAliases: {'new/tool': ['old/tool']},

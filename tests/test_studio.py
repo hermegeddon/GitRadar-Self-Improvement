@@ -9,6 +9,7 @@ proved with a stand-in command, so no test reaches GitHub or a model.
 import http.client
 import io
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 import os
 import shutil
@@ -394,6 +395,43 @@ class MarkTests(StudioCase):
 
 
 class StateTests(StudioCase):
+    def test_agent_handoff_allows_saves_and_preserves_them_when_it_returns(self):
+        started, release = threading.Event(), threading.Event()
+        body = dict(intent="adoption_spike", target="owner/tool", file_with_agent=True)
+        agent = self.module.Agent(self.studio.settings)
+
+        def handoff(intent, payload):
+            started.set()
+            self.assertTrue(release.wait(10))
+            return {"task": "t_123abc"}
+
+        with patch.object(agent, "file_handoff", side_effect=handoff) as file_task:
+            path = Path(self.studio.state_path)
+            path.write_bytes(b"{")
+            with self.assertRaises(self.module.StudioError) as caught:
+                self.studio.upsert_action(body, agent)
+            self.assertEqual(caught.exception.status, 500)
+            self.assertEqual(path.read_bytes(), b"{")
+            file_task.assert_not_called()
+
+            path.write_bytes(b"{}")
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                action = pool.submit(self.studio.upsert_action, body, agent)
+                try:
+                    self.assertTrue(started.wait(5))
+                    save = pool.submit(self.studio.save_state, {"ideaOrder": ["prism"]})
+                    self.assertTrue(save.result(timeout=5)["saved"])
+                    self.assertNotIn("actions", self.studio.state())
+                finally:
+                    release.set()
+                self.assertEqual(action.result()["action"]["agent_task"], "t_123abc")
+            self.assertEqual(self.studio.state()["studio"], {"ideaOrder": ["prism"]})
+            self.assertEqual(self.studio.state()["actions"][0]["agent_task"], "t_123abc")
+            with self.assertRaises(self.module.StudioError) as conflict:
+                self.studio.upsert_action(dict(body, restore=True), agent)
+            self.assertEqual(conflict.exception.status, 409)
+            file_task.assert_called_once()
+
     def test_the_arrangement_is_saved_privately_and_never_holds_marks(self):
         self.studio.save_state({"ideaOrder": ["prism", "lantern"], "marks": {"x/y": {"m": "useful"}}})
         path = os.path.join(self.root, "studio.json")
@@ -457,13 +495,27 @@ class CheckTests(StudioCase):
         fake = os.path.join(self.root, "fake-check.py")
         write(fake, script)
         runner = self.module.CheckRunner(self.studio, self.settings_path, command=[sys.executable, fake])
+        return runner, self.run_and_wait(runner)
+
+    def run_and_wait(self, runner):
         job = runner.start("screen selection", "prism")
         for _ in range(100):
             status = runner.status(job["id"])
             if status["state"] != "running":
-                return runner, status
+                return status
             time.sleep(0.05)
         self.fail("the check never finished")
+
+    def test_unreadable_state_fails_the_job_and_allows_retry_after_repair(self):
+        path = Path(self.studio.state_path)
+        path.write_bytes(b'{"studio":')
+        runner, status = self.run_check(f"import json\nprint(json.dumps({SAMPLE_ANSWER!r}))\n")
+        self.assertEqual(status["state"], "failed")
+        self.assertEqual(status["error"], "the studio file cannot be read, so nothing was changed")
+        self.assertEqual(path.read_bytes(), b'{"studio":')
+        path.write_bytes(b"{}")
+        self.assertEqual(self.run_and_wait(runner)["state"], "done")
+        self.assertEqual(self.studio.state()["lastCheck"]["ideaId"], "prism")
 
     def test_the_runner_runs_the_real_command_and_saves_the_answer(self):
         runner, status = self.run_check("import json,sys\nassert sys.argv[1:3]==['idea-check','screen selection']\n"
@@ -952,6 +1004,13 @@ class IdeaWriteTests(StudioCase):
 
 
 class LibraryTests(StudioCase):
+    def test_long_front_matter_resolves_a_saved_repo_by_upstream_url(self):
+        header = "---\ntitle: Friendly\nsummary: " + "x" * 2000 + "\nupstream_url: https://github.com/far/tool\n---\n"
+        write(os.path.join(self.library, "friendly.md"), header)
+        with patch.object(self.module, "LIBRARY_LOADED", 0):
+            pages = self.studio.library.get(self.library, ["far/tool"])["pages"]
+        self.assertIn(("friendly", "far/tool"), [(p["slug"], p["repo"]) for p in pages])
+
     def test_search_reaches_every_page_not_just_the_loaded_ones(self):
         self.module.LIBRARY_LOADED = 0
         pages = self.studio.library_search("agents")

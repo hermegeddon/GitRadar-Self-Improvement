@@ -417,6 +417,20 @@ class PageTests(StudioCase):
         self.assertIsNone(self.studio.state()["actions"][0]["url"])
         self.assertEqual(self.browser.evaluate(tab, "$('#cmp-rationale').value"), "work in progress")
 
+    def test_edit_undo_restores_a_due_activity_watch(self):
+        name = "owner/repo1"
+        fields = dict(on_activity="any_push", baseline_pushed_at="2025-12-01")
+        watch = self.radar.set_outcome_deferral(name, fields, now="2026-01-01T00:00:00Z")["deferral"]
+        tab, text = self.open_queue()
+        self.assertIn("Due for review", text)
+        self.press(tab, "D")
+        self.browser.evaluate(tab, """$('#defer-reason').value = 'Later'; $('[form="defer-form"]').click()""")
+        self.wait_js(tab, "!marking && deferralOf('owner/repo1')?.state === 'active'")
+        self.assertEqual(self.studio.marks()[name]["deferral"]["reason"], "Later")
+        self.browser.evaluate(tab, "undoLast()")
+        self.wait_js(tab, "!marking && deferralOf('owner/repo1')?.state === 'due'")
+        self.assertEqual(self.studio.marks()[name]["deferral"], watch)
+
     def test_clear_undo_retains_due_watch_timestamps(self):
         name = "owner/repo1"
         watch = self.radar.set_outcome_deferral(name, {}, now="2026-01-01T00:00:00Z")["deferral"]

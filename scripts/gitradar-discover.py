@@ -2337,13 +2337,11 @@ def set_outcome_deferral(finding, deferral, now=None):
             fields = _normalise_deferral(deferral)
             entries = data.setdefault("deferrals", {})
             old = entries.get(ident, {})
-            if any(old.get(key) != value for key, value in fields.items()):
+            restoring_time = "updated_at" in deferral and old.get("updated_at") != deferral["updated_at"]
+            if restoring_time or any(old.get(key) != value for key, value in fields.items()):
                 stamp = _outcome_stamp(now)
-                if ident in entries:
-                    fields.update(created_at=old.get("created_at") or stamp, updated_at=stamp)
-                else:
-                    fields.update(created_at=deferral.get("created_at", stamp), updated_at=deferral.get("updated_at", stamp))
-                entries[ident] = fields
+                created = (old.get("created_at") or stamp) if ident in entries else deferral.get("created_at", stamp)
+                entries[ident] = dict(fields, created_at=created, updated_at=deferral.get("updated_at", stamp))
         return resolve_repo_marks(data, ident)
 
 

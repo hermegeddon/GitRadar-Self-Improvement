@@ -464,7 +464,7 @@ def _page_parts(text):
 def _page_header(library_dir, filename):
     try:
         with open(os.path.join(library_dir, filename), "rb") as page:
-            return page.read(1200).decode("utf-8", "replace").replace("\r\n", "\n")
+            return page.read(4096).decode("utf-8", "replace").replace("\r\n", "\n")
     except OSError:
         return ""
 
@@ -1108,8 +1108,8 @@ class Studio:
         fields = _action_fields(body)
         fields["note"] = self._record_text(body.get("note", ""), ACTION_NOTE_MAX_CHARS)
         options = self._restore_options(body)
-        with self.state_lock:
-            doc = self.load_state_strict()
+
+        def stage_action(doc):
             actions = doc.setdefault("actions", [])
             targets = [fields["target"], *fields["peers"]]
             canonical = self._target_keys(targets + [a["target"] for a in actions])
@@ -1120,15 +1120,23 @@ class Studio:
                 return (fields["status"] == item["status"] == "open" and item["intent"] == fields["intent"]
                         and canonical(item["target"]) == canonical(fields["target"]))
 
-            record = _upsert(actions, fields, ident, "act_", same_open_action, ACTION_MAX, **options)
-            if body.get("file_with_agent"):
-                if agent is None:
-                    raise StudioError(503, "agent unavailable")
-                record["agent_task"] = agent.file_handoff(fields["intent"], without_notes(fields))["task"]
-            elif ident and isinstance(body.get("agent_task"), str) and re.fullmatch(r"t_[0-9a-f]{6,}", body["agent_task"]):
-                record["agent_task"] = body["agent_task"]
+            return _upsert(actions, fields, ident, "act_", same_open_action, ACTION_MAX, **options)
+
+        if body.get("file_with_agent"):
+            # Check conflicts before filing, then let other writers proceed during the handoff.
+            with self.state_lock:
+                stage_action(self.load_state_strict())
+            if agent is None:
+                raise StudioError(503, "agent unavailable")
+            fields["agent_task"] = agent.file_handoff(fields["intent"], without_notes(fields))["task"]
+        elif ident and isinstance(body.get("agent_task"), str) and re.fullmatch(r"t_[0-9a-f]{6,}", body["agent_task"]):
+            fields["agent_task"] = body["agent_task"]
+
+        with self.state_lock:
+            doc = self.load_state_strict()
+            record = stage_action(doc)
             self._write_state(doc)
-        return {"action": record, "actions": actions}
+        return {"action": record, "actions": doc["actions"]}
 
     def update_action(self, body):
         with self.state_lock:
@@ -1796,7 +1804,7 @@ class CheckRunner:
             job.update(state="done", check=record)
         except subprocess.TimeoutExpired:
             job.update(state="failed", error=f"the check took longer than {CHECK_TIMEOUT} seconds and was stopped")
-        except (ValueError, RuntimeError, OSError) as error:
+        except (ValueError, RuntimeError, OSError, StudioError) as error:
             job.update(state="failed", error=str(error))
 
     def status(self, job_id):

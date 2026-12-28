@@ -107,7 +107,14 @@ function libPage(p) {
   return repoDetail(r, p, twin ? PAGES.get(twin.find(s => s !== p.slug)) : null);
 }
 function repoPage(name) {
-  const r = repo(name);
+  let r = repo(name);
+  if (!r) {
+    const signals = D.deferredSignals?.[repoKey(name)], marks = marksOf(name);
+    if (signals || AXES.some(axis => marks[axis])) {
+      r = {full_name: marks.name || name, description: '', libSlugs: [], findDays: []};
+      if (signals) copySignals(r, signals);
+    }
+  }
   if (!r) return `<div class="page"><div class="note">${icon('info')}<div class="grow">GitRadar has no record of ${esc(name)}.</div><a class="btn sm" href="#/library">Back to the library</a></div></div>`;
   return repoDetail(r, null, null);
 }
@@ -122,7 +129,7 @@ function repoDetail(r, p, twin) {
         ${r.url || !p || p.repo ? `<a class="btn ghost" href="${attr(r.url || 'https://github.com/' + name)}" target="_blank" rel="noopener">${icon('external')}${r.noRepo ? 'Open project' : 'Open on GitHub'}</a>` : ''}</div></div>
     ${signalBadges(r)}${lineageNotes(r)}
     ${twin ? `<div class="note warn" style="margin-bottom:16px">${icon('warn')}<div class="grow"><strong>Possible duplicate.</strong> <a href="#/library/page/${encodeURIComponent(twin.slug)}">${esc(twin.file)}</a> points at the same GitHub address.</div><button class="btn sm" data-act="lib-merge" data-a="${attr(p.slug)}" data-b="${attr(twin.slug)}">${icon('merge')}Merge pages</button></div>` : ''}
-    ${!p ? `<div class="note" style="margin-bottom:16px">${icon('info')}<div class="grow">This repo is not in your library yet. Each morning's finds get a library page from the librarian; this one came from ${r.findDays.length ? 'the daily finds of ' + r.findDays.map(fday).join(', ') : 'an idea check'}.</div></div>` : ''}
+    ${!p ? `<div class="note" style="margin-bottom:16px">${icon('info')}<div class="grow">This repo is not in your library yet. This record comes from ${r.findDays.length ? 'the daily finds of ' + r.findDays.map(fday).join(', ') : repo(name) ? 'an idea check' : 'your saved marks'}.</div></div>` : ''}
     <div style="display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:32px">
       <div>
         <section class="section"><h2 style="margin-bottom:6px">Why it matters</h2><p class="prose" style="margin:0">${esc((p && p.why) || pickedBecause(r))}</p></section>

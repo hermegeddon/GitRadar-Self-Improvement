@@ -122,11 +122,26 @@ class DeferralTests(StoreCase):
         restored = self.radar.set_outcome_deferral(REPO, prior, now=at(4))["deferral"]
         self.assertEqual(restored, prior)
         self.assertEqual(self.radar.evaluate_deferral(restored, pushed_at=at(3))["state"], "due")
-        changed = self.radar.set_outcome_deferral(REPO, dict(prior, created_at=at(0), reason="again"), now=at(5))
+        changed = self.radar.set_outcome_deferral(REPO, dict(created_at=at(0), reason="again"), now=at(5))
         self.assertEqual(changed["deferral"], dict(prior, updated_at=at(5), reason="again"))
         for stamp in ("", "invalid", "1" * 65, None):
             with self.assertRaises(ValueError):
                 self.radar.set_outcome_deferral(REPO, {"updated_at": stamp})
+
+    def test_undo_edit_restores_the_push_that_woke_the_watch(self):
+        def save(fields, minute, expected):
+            watch = self.radar.set_outcome_deferral(REPO, fields, now=at(minute))["deferral"]
+            self.assertEqual(self.radar.evaluate_deferral(watch, pushed_at=at(2))["state"], expected)
+            return watch
+
+        fields = dict(on_activity="any_push", baseline_pushed_at=at(0))
+        prior = save(fields, 1, "due")
+        save(dict(fields, reason="Later"), 3, "active")
+        self.assertEqual(save(prior, 4, "due"), prior)
+
+        # Undo can also restore just the clock when the editable fields already match.
+        save(dict(prior, updated_at=at(5)), 5, "active")
+        self.assertEqual(save(prior, 6, "due"), prior)
 
     def test_utc_instants_dates_and_first_enrichment(self):
         evaluate = self.radar.evaluate_deferral
