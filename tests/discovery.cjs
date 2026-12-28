@@ -58,11 +58,60 @@ function app(finds = history, {api, marks = {}, library = [], renamedAliases = {
         try { ACT['idea-add'](); } finally { document.querySelector = query; }
       },
       UNDO, evName, ideaMap, mapOpen, addSpike, compareRecord, markedOrWatchedRepo, deferredRows, deferralOf,
-      repo, repoHref, repoItemKey, inCollections, collectionPage, searchAll, SEARCH_UI, LIB_UI,
+      repo, repoHref, repoItemKey, findPage, addLibraryPage, inCollections, collectionPage, searchAll, SEARCH_UI, LIB_UI,
       openCompare, openCollectPicker, agentActs, peekHtml, ACT, CHG, INP, S, placeCount, VIEWS,
       window, effectiveEffects, setEffects, arrangement, queueCount})`, ctx);
 }
 const names = a => Array.from(a.html.matchAll(/data-act="today-sel" data-name="([^"]+)/g), m => m[1]);
+{
+  const first = {slug: 'notes-a', title: 'Notes'};
+  const second = {slug: 'notes-b', title: 'Notes'};
+  const exact = {slug: 'notes', title: 'Tool', repo: 'Owner/Tool'};
+  const a = app(history, {library: [first, second, exact]});
+  assert.equal(a.findPage('notes'), exact);
+  assert.equal(a.findPage('NOTES'), first);
+  assert.equal(a.findPage('NOTES-B'), second);
+  assert.equal(a.findPage('owner/TOOL'), exact);
+  assert.equal(a.findPage(''), null);
+  a.S.lib.notes = {merged: first.slug};
+  assert.equal(a.findPage('notes'), first);
+  a.S.lib[first.slug] = {merged: second.slug};
+  assert.equal(a.findPage('notes'), second);
+  assert.equal(a.findPage(first.slug), first);
+  delete a.S.lib[first.slug].merged;
+  assert.equal(a.findPage('notes'), first);
+  delete a.S.lib.notes.merged;
+  assert.equal(a.findPage('notes'), exact);
+
+  const added = {slug: 'extra', title: 'Before', repo: 'other/before'};
+  a.addLibraryPage(added);
+  assert.equal(a.findPage('BEFORE'), added);
+  a.addLibraryPage({slug: 'extra', title: 'After', repo: 'other/after'});
+  assert.equal(a.findPage('after'), added);
+  assert.equal(a.findPage('OTHER/AFTER'), added);
+  assert.equal(a.findPage('Before'), null);
+  assert.equal(a.findPage('other/before'), null);
+  a.addLibraryPage({slug: first.slug, title: 'After'});
+  assert.equal(a.findPage('after'), first);
+}
+{
+  // Count page reads instead of timing a busy machine. Unloaded evidence must not scan the library.
+  let reads = 0;
+  const library = Array.from({length: 601}, (_, i) => ({
+    slug: 'page-' + i, get title() { reads++; return 'Tool ' + i; }, repo: 'owner/tool' + i, tags: [],
+  }));
+  const a = app({[latest]: [row('owner/tool0')]}, {library, renamedAliases: {'owner/tool0': ['missing/29-39']}});
+  for (let i = 0; i < 30; i++) {
+    const evidence = Array.from({length: 40}, (_, j) => ({kind: 'repo', name: `missing/${i}-${j}`}));
+    a.window.GR_DATA.ideas.push({id: 'idea-' + i, title: 'Idea ' + i, evidence});
+  }
+  reads = 0;
+  a.open();
+  assert.match(a.html, /Already added to: <a href="#\/ideas\/idea-29\/evidence">Idea 29<\/a>\./);
+  a.go('library', 'page', 'page-0');
+  assert.match(a.html, /In your ideas: <a href="#\/ideas\/idea-29\/evidence">Idea 29<\/a>\./);
+  assert.ok(reads < library.length, `Rendering read ${reads} library titles`);
+}
 {
   const marks = {'un/listed': {deferral: {on_activity: 'any_push', updated_at: first}}};
   const library = [{slug: 'outside', title: 'Outside Tool', tags: []}];

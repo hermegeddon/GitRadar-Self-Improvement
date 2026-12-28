@@ -231,6 +231,7 @@ function logEvent(text, ideaId) { S.log.unshift({at: new Date().toISOString(), t
 
 /* ---- repos: one record per GitHub repo, joined from finds and library pages ---- */
 const REPOS = new Map();
+const PAGE_BY_KEY = new Map();
 function repoKey(name) { return String(name || '').toLowerCase(); }
 function isQuarantined(row) { return row.lineage_kind === 'suspected_impersonator'; }
 function mergeReplacements(target, row) {
@@ -254,10 +255,28 @@ function copySignals(target, row) {
   }
   for (const key of SIGNAL_FIELDS) target[key] = row[key];
 }
+function indexLibraryPage(p) {
+  for (const value of [p.slug, p.title, p.repo]) {
+    const key = repoKey(value);
+    if (!key) continue;
+    let list = PAGE_BY_KEY.get(key);
+    if (!list) { list = []; PAGE_BY_KEY.set(key, list); }
+    if (!list.includes(p)) list.push(p);
+  }
+}
 function addLibraryPage(p) {
   /* A library page: registered once, from the loaded set at start or from a full-library search later. */
-  if (PAGES?.has(p.slug)) Object.assign(PAGES.get(p.slug), p);
-  else if (PAGES) { PAGES.set(p.slug, p); D.library.push(p); }
+  if (PAGES) {
+    const stored = PAGES.get(p.slug);
+    const title = stored?.title, repo = stored?.repo;
+    if (stored) Object.assign(stored, p);
+    else { PAGES.set(p.slug, p); D.library.push(p); }
+    if (stored && (stored.title !== title || stored.repo !== repo)) {
+      // Drop obsolete keys and keep duplicate matches in library order.
+      PAGE_BY_KEY.clear();
+      D.library.forEach(indexLibraryPage);
+    } else indexLibraryPage(stored || p);
+  }
   if (!p.repo) return;
   const name = repoKey(p.title) === repoKey(p.repo) ? p.title : p.repo;
   const k = repoKey(name);
@@ -290,6 +309,7 @@ var PAGES = null;
   D.library.forEach(addLibraryPage);
 })();
 PAGES = new Map(D.library.map(p => [p.slug, p]));
+D.library.forEach(indexLibraryPage);
 function repo(name) { return REPOS.get(repoKey(name)); }
 function pageState(slug) { return S.lib[slug] || (S.lib[slug] = {}); }
 function pageTags(p) { return (S.lib[p.slug] && S.lib[p.slug].tags) || p.tags; }
@@ -312,8 +332,8 @@ function findPage(id) {
   if (exact && !pageMerged(exact)) return exact;
   const key = repoKey(id);
   if (!key) return null;
-  const matches = p => [p.slug, p.title, p.repo].some(value => repoKey(value) === key);
-  return livePages().find(matches) || exact || D.library.find(matches);
+  const list = PAGE_BY_KEY.get(key);
+  return list?.find(p => !pageMerged(p)) || exact || list?.[0] || null;
 }
 function repoOrPage(id) {
   const r = repo(id);
