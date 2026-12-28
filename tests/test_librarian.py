@@ -1,6 +1,11 @@
 import sys, unittest, tempfile, json, subprocess
 from pathlib import Path
 from unittest.mock import patch
+
+TESTS_DIR = str(Path(__file__).resolve().parent)
+if TESTS_DIR not in sys.path:
+    sys.path.insert(0, TESTS_DIR)
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import gitradar_librarian as lib
 

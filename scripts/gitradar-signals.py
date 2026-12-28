@@ -160,18 +160,18 @@ def queue_targets(radar, previous, outcomes_marks, limit, library_repos=(), *, e
     return {name: rows[name] for name in sorted(rows, key=priority)[:limit]}
 
 
-def unresolved_deferrals(marks):
-    for ident, record in marks.items():
-        name = signals.repo_name(ident)
-        if name and record.get("deferral") and record.get("verdict") is None and not record.get("known"):
-            yield name, record["deferral"]
+def unresolved_deferrals(marks, signal_map):
+    return signals.open_watches(marks, signals.alias_map(signal_map)).items()
 
 
 def report_due(radar):
-    watches = list(unresolved_deferrals(radar.resolve_all_marks(radar.load_outcomes())))
-    if not watches:
+    marks = radar.resolve_all_marks(radar.load_outcomes())
+    if not any(row.get("deferral") for row in marks.values()):
         return
     current = signals.read_repo_signals_map(radar.SIGNALS_DB_FILE)
+    watches = unresolved_deferrals(marks, current)
+    if not watches:
+        return
     weekly = signals.read_latest_weekly_activity(radar.SIGNALS_DB_FILE)
     due = [name for name, watch in watches
            if radar.deferral_status(watch, current.get(name, {}), weekly.get(name))["state"] == "due"]
@@ -216,8 +216,10 @@ def select_targets(radar, rows, previous, top, *, queue_limit=None):
         for name in ordered[:cap]:
             selected[name] = {}
     marks = radar.resolve_all_marks(radar.load_outcomes())
-    if queue_limit is None:
-        deferred = [name for name, _ in unresolved_deferrals(marks)
+    if queue_limit is None and any(row.get("deferral") for row in marks.values()):
+        # Resolve ID collisions on a copy: enrichment still needs the original writer baselines.
+        resolved = signals._resolve_lineage_map({key: dict(row) for key, row in previous.items()})
+        deferred = [name for name, _ in unresolved_deferrals(marks, resolved)
                     if name not in selected and (weekly or previous.get(name, {}).get("vitality_stale", True))]
         limit = max(20, cap) if weekly else cap
         for name in sorted(deferred, key=lambda name: library_priority(previous, name))[:limit]:

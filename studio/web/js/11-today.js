@@ -179,7 +179,7 @@ function deferredRows(withSettled) {
     const name = aliasToCanonical.get(key) || key;
     const current = marksOf(name);
     if (!withSettled && (current.verdict || current.known)) continue;
-    const row = repo(name) || {full_name: name};
+    const row = repo(name) || {full_name: name, ...D.deferredSignals?.[name]};
     rows.set(name, {...row, first: firstSeen.get(name), watch: deferralOf(name)});
   }
   return [...rows.values()].sort((a, b) => (b.watch.state === 'due') - (a.watch.state === 'due')

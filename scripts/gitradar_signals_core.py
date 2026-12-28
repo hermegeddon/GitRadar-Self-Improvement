@@ -396,6 +396,35 @@ def repo_name(value):
     return value
 
 
+def alias_map(signal_map):
+    """Follow only genuine renames, including chains beyond the display hop limit."""
+    edges = {name: target for name, row in signal_map.items()
+             if row.get("lineage_kind") == "renamed_or_transferred"
+             and (target := repo_name(row.get("canonical_repo")))}
+    resolved = {}
+    for name in edges:
+        current, path = name, set()
+        while current in edges and current not in resolved and current not in path:
+            path.add(current)
+            current = edges[current]
+        end = None if current in path else resolved.get(current, current)
+        resolved.update(dict.fromkeys(path, end))
+    return {key: value for key, value in resolved.items() if value}
+
+
+def open_watches(marks, aliases):
+    """A verdict or known mark on any previous name settles the whole family."""
+    settled = {aliases.get(key, key) for key, row in marks.items()
+               if row.get("verdict") is not None or row.get("known")}
+    watches = {}
+    # The current name takes priority over inherited watches, then the first alias.
+    for key in sorted(marks, key=lambda k: (k in aliases, k)):
+        name = repo_name(aliases.get(key, key))
+        if name and name not in settled and marks[key].get("deferral"):
+            watches.setdefault(name, marks[key]["deferral"])
+    return watches
+
+
 def resolve_library_repo(fields):
     """Resolve front matter in index order, never guessing from a page slug."""
     for key in ("title", "repo_full_name", "full_name", "repo"):

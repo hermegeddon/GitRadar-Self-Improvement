@@ -8,11 +8,16 @@ when a toggle or a note changes.
 import copy
 import json
 import os
+import sys
 import threading
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
+
+TESTS_DIR = str(Path(__file__).resolve().parent)
+if TESTS_DIR not in sys.path:
+    sys.path.insert(0, TESTS_DIR)
 
 from test_idea_marks import MarkCase
 import test_studio
@@ -97,6 +102,32 @@ class DeferralTests(StoreCase):
                 self.radar.set_verdict(REPO, "useful")
             self.assertEqual(self.stored(), data)
 
+    def test_weekly_collection_does_not_refresh_a_sticky_update_before_or_after_deferring(self):
+        weekly = dict(activity_kind="substantive_update", pushed_at="2026-12-22", recorded_at="2026-12-27")
+        daily = dict(activity_kind="substantive_update", activity_changed_at="2026-12-23")
+        for start in ("2026-12-24", "2026-12-28"):
+            watch = dict(on_activity="substantive_update", updated_at=start, baseline_pushed_at="2026-12-22",
+                         baseline_activity_changed_at="2026-12-23")
+            self.assertEqual(self.radar.evaluate_deferral(watch, **daily, weekly_activity=weekly)["state"], "active")
+            fresh = dict(weekly, pushed_at="2026-12-29")
+            self.assertEqual(self.radar.evaluate_deferral(watch, **daily, weekly_activity=fresh)["state"], "active")
+            self.assertEqual(self.radar.evaluate_deferral(watch, weekly_activity=fresh)["state"], "due")
+
+    def test_stale_baselines_and_restoring_due_watches(self):
+        watch = self.radar.set_outcome_deferral(REPO, {"baseline_pushed_at": at(0)}, now=at(2))["deferral"]
+        self.assertEqual(self.radar.evaluate_deferral(watch, pushed_at=at(1))["state"], "active")
+        self.radar.set_outcome_deferral(REPO, None)
+        prior = self.radar.set_outcome_deferral(REPO, {}, now=at(2))["deferral"]
+        self.radar.set_outcome_deferral(REPO, None)
+        restored = self.radar.set_outcome_deferral(REPO, prior, now=at(4))["deferral"]
+        self.assertEqual(restored, prior)
+        self.assertEqual(self.radar.evaluate_deferral(restored, pushed_at=at(3))["state"], "due")
+        changed = self.radar.set_outcome_deferral(REPO, dict(prior, created_at=at(0), reason="again"), now=at(5))
+        self.assertEqual(changed["deferral"], dict(prior, updated_at=at(5), reason="again"))
+        for stamp in ("", "invalid", "1" * 65, None):
+            with self.assertRaises(ValueError):
+                self.radar.set_outcome_deferral(REPO, {"updated_at": stamp})
+
     def test_utc_instants_dates_and_first_enrichment(self):
         evaluate = self.radar.evaluate_deferral
         self.assertIsNone(evaluate(None))
@@ -110,7 +141,7 @@ class DeferralTests(StoreCase):
         watch.update(on_activity="substantive_update", until=None)
         self.assertEqual(evaluate(watch, pushed_at=at(4), activity_changed_at=at(4))["state"], "active")
         for kwargs in ({"activity_kind": "substantive_update", "activity_changed_at": at(4)},
-                       {"weekly_activity": {"activity_kind": "substantive_update", "recorded_at": at(4)}}):
+                       {"weekly_activity": {"activity_kind": "substantive_update", "pushed_at": at(4)}}):
             self.assertEqual(evaluate(watch, **kwargs)["reasons"], ["substantive_update"])
 
 

@@ -43,7 +43,10 @@ function freshState() {
 function api(method, path, body) {
   return fetch(path, {method, headers: {'Content-Type': 'application/json', 'X-GitRadar-Studio': window.GR_API.token},
     body: body === undefined ? undefined : JSON.stringify(body)})
-    .then(r => r.json().catch(() => ({})).then(j => { if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status)); return j; }));
+    .then(r => r.json().catch(() => ({})).then(j => { if (!r.ok) throw Object.assign(new Error(j.error || ('HTTP ' + r.status)), {status: r.status}); return j; }));
+}
+function restoreError(error) {
+  return error.status === 409 ? 'Cannot undo. A newer item already exists and has been kept.' : error.message;
 }
 let S = Object.assign(freshState(), (window.GR_STATE && window.GR_STATE.studio) || {});
 /* What GitRadar itself holds always wins over anything remembered in the studio file. */
@@ -91,7 +94,10 @@ function setLocalAxis(key, axis, value, extra, onFail) {
 }
 function markRequest(name, axis, value) {
   if (axis === 'verdict') return {name, verdict: value === 'irrelevant' ? 'notforme' : value};
-  if (axis === 'deferral') return {name, deferral: value && Object.fromEntries(DEFERRAL_FIELDS.map(k => [k, value[k]]))};
+  if (axis === 'deferral') {
+    const fields = [...DEFERRAL_FIELDS, 'created_at', 'updated_at'];
+    return {name, deferral: value && Object.fromEntries(fields.filter(k => k in value).map(k => [k, value[k]]))};
+  }
   if (axis === 'note') return {name, note: value};
   return {name, toggle: axis, value};
 }
@@ -279,9 +285,6 @@ var PAGES = null;
     });
   }
   D.library.forEach(addLibraryPage);
-  for (const [name, fields] of Object.entries(D.deferredSignals || {})) {
-    if (!REPOS.has(name)) REPOS.set(name, {full_name: name, libSlugs: [], findDays: [], ...fields});
-  }
 })();
 PAGES = new Map(D.library.map(p => [p.slug, p]));
 function repo(name) { return REPOS.get(repoKey(name)); }
@@ -315,7 +318,7 @@ function repoOrPage(id) {
   const page = findPage(id);
   return page ? (page.repo && repo(page.repo)) || pageToRecord(page) : null;
 }
-function recordId(r) { return r.noRepo ? r.libSlugs[0] : r.full_name; }
+function recordId(r) { return r.unresolved ? r.rawId : r.noRepo ? r.libSlugs[0] : r.full_name; }
 function repoItemKey(id) {
   const r = repo(id);
   if (r) return repoKey(r.full_name);
@@ -372,11 +375,15 @@ function newerStamp(current, reference) {
   };
   return utc(current) > utc(reference);
 }
+function laterStamp(first, second) {
+  if (!first || !second) return first || second;
+  return newerStamp(first, second) ? first : second;
+}
 function evaluateDeferral(deferral, row = {}, today = D.now || D.today) {
   if (!deferral) return null;
   const start = deferral.updated_at || deferral.created_at;
-  const pushRef = deferral.baseline_pushed_at || start;
-  const actRef = deferral.baseline_activity_changed_at || start;
+  const pushRef = laterStamp(deferral.baseline_pushed_at, start);
+  const actRef = laterStamp(deferral.baseline_activity_changed_at, start);
   const weekly = row?.weekly_activity || {};
   const reasons = [];
   if (deferral.until && today.slice(0, 10) >= deferral.until) reasons.push('date_reached');
@@ -384,14 +391,18 @@ function evaluateDeferral(deferral, row = {}, today = D.now || D.today) {
     if (newerStamp(row?.signal_pushed_at || row?.pushed_at || row?.pushed, pushRef)
         || newerStamp(row?.activity_changed_at, actRef) || newerStamp(weekly.pushed_at, pushRef)) reasons.push('new_activity');
   } else if (deferral.on_activity === 'substantive_update') {
-    if ((row?.activity_kind === 'substantive_update' && newerStamp(row.activity_changed_at, actRef))
-        || (weekly.activity_kind === 'substantive_update' && newerStamp(weekly.recorded_at || weekly.pushed_at, actRef))) {
-      reasons.push('substantive_update');
-    }
+    const dailyDue = row?.activity_kind === 'substantive_update' && newerStamp(row.activity_changed_at, actRef);
+    const weeklyDue = !row?.activity_changed_at && weekly.activity_kind === 'substantive_update'
+      && newerStamp(weekly.pushed_at, pushRef);
+    if (dailyDue || weeklyDue) reasons.push('substantive_update');
   }
   return {...deferral, state: reasons.length ? 'due' : 'active', reasons};
 }
-function deferralOf(name) { return evaluateDeferral(marksOf(name).deferral, repo(name)); }
+function deferralOf(name) {
+  const key = repoKey(name);
+  const row = repo(name) || D.deferredSignals?.[key] || D.deferredSignals?.[aliasToCanonical.get(key)];
+  return evaluateDeferral(marksOf(name).deferral, row);
+}
 function deferralLabel(d) {
   if (d.state === 'due') return 'Due for review';
   return d.until ? 'Deferred until ' + d.until : 'Watching for activity';

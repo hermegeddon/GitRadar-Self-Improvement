@@ -46,7 +46,7 @@ if _SCRIPT_DIR not in sys.path:
 
 from gitradar_display import DisplayData, cache_path, install_summary
 from gitradar_local_installs import scan_local_installs, write_installs_cache
-from gitradar_signals_core import repo_name, resolve_library_repo
+from gitradar_signals_core import alias_map, repo_name, resolve_library_repo
 
 
 RUN_HISTORY_DAYS = 40
@@ -167,6 +167,8 @@ def parse_repo_list(path, limit=None, *, snapshot=None):
                 current["description"] = line.split(":", 1)[1].strip()
             elif current is not None and line.startswith("  Why it matters:"):
                 current["why"] = line.split(":", 1)[1].strip()
+                current["why_enriched"] = bool(current["why"] and not re.search(
+                    r"\(score -?[0-9.]+, [A-Z/]+\)$", current["why"]))
     return scan_head(head_lines), rows
 
 
@@ -441,8 +443,7 @@ def read_score(path):
 FRONT = re.compile(r"---\n(.*?)\n---\n(.*)", re.S)
 
 
-def parse_page(library_dir, filename):
-    text = read_text(os.path.join(library_dir, filename))
+def _page_parts(text):
     fields, body = {}, text
     m = FRONT.match(text)
     if m:
@@ -457,6 +458,25 @@ def parse_page(library_dir, filename):
             else:
                 value = value.strip('"')
             fields[key] = value
+    return fields, body
+
+
+def _page_header(library_dir, filename):
+    try:
+        with open(os.path.join(library_dir, filename), "rb") as page:
+            return page.read(1200).decode("utf-8", "replace").replace("\r\n", "\n")
+    except OSError:
+        return ""
+
+
+def _header_repo(head):
+    fields, _ = _page_parts(head)
+    return resolve_library_repo(fields)
+
+
+def parse_page(library_dir, filename):
+    text = read_text(os.path.join(library_dir, filename))
+    fields, body = _page_parts(text)
     desc = ""
     for para in re.split(r"\n\s*\n", body):
         p = para.strip()
@@ -488,13 +508,8 @@ def parse_page(library_dir, filename):
             "merged_from": merged if isinstance(merged, list) else [], "lines": text.count("\n")}
 
 
-def page_updated(library_dir, filename):
-    try:
-        with open(os.path.join(library_dir, filename), encoding="utf-8", errors="replace") as handle:
-            head = handle.read(600)
-    except OSError:
-        return ""
-    m = re.search(r"^updated:\s*(\S+)", head, re.M)
+def page_updated(head):
+    m = re.search(r"^updated:\s*(\S+)", head[:600], re.M)
     return m.group(1) if m else ""
 
 
@@ -521,10 +536,21 @@ class LibraryCache:
                 by_lower.setdefault(f.lower(), []).append(f)
             duplicates = [sorted(group) for group in by_lower.values() if len(group) > 1]
             chosen = [f for group in duplicates for f in group]
+            unmatched = set()
             for name in wanted_names:
-                for f in by_lower.get((name.replace("/", "-") + ".md").lower(), []):
+                matches = set(by_lower.get((name + ".md").lower(), []))
+                matches.update(by_lower.get((name.replace("/", "-") + ".md").lower(), []))
+                chosen.extend(sorted(matches))
+                if "/" in name and not any(_header_repo(_page_header(library_dir, f)) == name.lower() for f in matches):
+                    unmatched.add(name.lower())
+            # Use the same header read for the recent list and non-standard filenames.
+            recent = []
+            for f in files:
+                head = _page_header(library_dir, f)
+                recent.append((page_updated(head), f))
+                if unmatched and _header_repo(head) in unmatched:
                     chosen.append(f)
-            recent = sorted(((page_updated(library_dir, f), f) for f in files), reverse=True)
+            recent.sort(reverse=True)
             chosen += [f for _, f in recent[:LIBRARY_LOADED]]
             seen, pages = set(), []
             for f in chosen:
@@ -744,7 +770,10 @@ def _action_fields(body):
     url, sha = body.get("url"), body.get("pinned_sha")
     if url is not None:
         try:
-            valid = isinstance(url, str) and re.fullmatch(r"https?://[^\s\\]+", url) and urlsplit(url).hostname
+            parsed = urlsplit(url) if isinstance(url, str) else None
+            if parsed and (parsed.username is not None or parsed.password is not None):
+                raise StudioError(400, "URL must not include credentials")
+            valid = parsed and parsed.hostname and re.fullmatch(r"https?://[^\s\\]+", url)
         except ValueError:
             valid = False
         if not valid:
@@ -779,9 +808,35 @@ def _comparison_fields(body):
     return fields
 
 
-def _comparison_key(record):
-    return (record["relation"], record.get("subject", "").lower(), record.get("target", "").lower(),
-            sorted(repo.lower() for repo in record["repos"]))
+def _canonical_target_key(item, alias_map, slug_repo_map):
+    key = item.lower()
+    if "/" not in key:
+        slug = key.removeprefix("page:")
+        key = slug_repo_map.get(slug) or "page:" + slug
+    return alias_map.get(key, key)
+
+
+def _comparison_key(record, canonical):
+    return (record["relation"], canonical(record["subject"]) if record.get("subject") else "",
+            canonical(record["target"]) if record.get("target") else "",
+            sorted(map(canonical, record["repos"])))
+
+
+def _valid_studio_row(kind, row):
+    if not isinstance(row, dict):
+        return False
+    try:
+        if not _record_id(row) or not isinstance(row.get("created_at"), str):
+            return False
+        if kind == "actions":
+            _action_fields(row)
+            return ("status" in row and isinstance(row.get("peers"), list)
+                    and isinstance(row.get("note", ""), str))
+        _comparison_fields(row)
+        return (isinstance(row.get("rationale"), str) and bool(row["rationale"].strip())
+                and all(row.get(key) is None or _valid_target_id(row[key]) for key in ("subject", "target", "winner")))
+    except StudioError:
+        return False
 
 
 def _record_id(body):
@@ -791,15 +846,21 @@ def _record_id(body):
     return ident
 
 
-def _upsert(records, fields, ident, prefix, matches, limit):
+def _upsert(records, fields, ident, prefix, matches, limit, *, restore=False, created_at=None):
     existing = next((r for r in records if r["id"] == ident), None)
     if existing is None:
         existing = next((r for r in records if matches(r)), None)
+    if restore and existing is not None:
+        raise StudioError(409, "that item has changed since")
     stamp = datetime.now(timezone.utc).isoformat()
     if existing is None:
-        existing = {"id": ident or prefix + secrets.token_hex(6), "created_at": stamp}
+        created = created_at if restore and created_at else stamp
+        existing = {"id": ident or prefix + secrets.token_hex(6), "created_at": created}
         records.insert(0, existing)
         del records[limit:]
+    else:
+        # An explicit edit can move a record onto an existing logical key.
+        records[:] = [r for r in records if r is existing or not matches(r)]
     record = dict(fields, id=existing["id"], created_at=existing["created_at"], updated_at=stamp)
     if existing.get("agent_task"):
         record.setdefault("agent_task", existing["agent_task"])
@@ -888,8 +949,8 @@ class Studio:
         state = self.state()
         # A saved route or comparison can refer to a page beyond the recent Library window.
         wanted = {f["full_name"] for f in finds_today}
-        actions = state.get("actions") if isinstance(state.get("actions"), list) else []
-        comparisons = state.get("comparisons") if isinstance(state.get("comparisons"), list) else []
+        actions = [r for r in state.get("actions", []) if _valid_studio_row("actions", r)]
+        comparisons = [r for r in state.get("comparisons", []) if _valid_studio_row("comparisons", r)]
         for action in actions:
             wanted.update([action["target"], *action.get("peers", [])])
         for comparison in comparisons:
@@ -975,7 +1036,49 @@ class Studio:
     # -- the studio file
     def state(self):
         doc = read_json(self.state_path, {})
-        return doc if isinstance(doc, dict) else {}
+        if not isinstance(doc, dict):
+            return {}
+        for key in ("actions", "comparisons"):
+            if key in doc and not isinstance(doc[key], list):
+                doc[key] = []
+        return doc
+
+    def load_state_strict(self):
+        message = "the studio file cannot be read, so nothing was changed"
+        try:
+            with open(self.state_path, encoding="utf-8") as handle:
+                doc = json.load(handle)
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError, RecursionError):
+            raise StudioError(500, message) from None
+        if not isinstance(doc, dict):
+            raise StudioError(500, message)
+        for key in ("actions", "comparisons"):
+            rows = doc.get(key, [])
+            if not isinstance(rows, list) or not all(_valid_studio_row(key, row) for row in rows):
+                raise StudioError(500, message)
+        return doc
+
+    def _target_keys(self, items):
+        display = DisplayData(self.radar_settings() or self.settings, self.data_dir)
+        aliases = alias_map(display.signals)
+        slugs = {item.lower().removeprefix("page:") for item in items if "/" not in item}
+        pages = {}
+        if slugs and self.library_dir and os.path.isdir(self.library_dir):
+            for filename in sorted(os.listdir(self.library_dir)):
+                slug = filename[:-3].lower()
+                if filename.endswith(".md") and slug in slugs:
+                    pages[slug] = _header_repo(_page_header(self.library_dir, filename))
+        return lambda item: _canonical_target_key(item, aliases, pages)
+
+    def _restore_options(self, body):
+        restore = body.get("restore", False)
+        if not isinstance(restore, bool):
+            raise StudioError(400, "restore must be true or false")
+        if "created_at" in body and not self.radar.valid_outcome_stamp(body["created_at"]):
+            raise StudioError(400, "created_at must be an ISO timestamp")
+        return {"restore": restore, "created_at": body.get("created_at")}
 
     def save_state(self, arrangement):
         """Replace the page's own arrangement; the evidence and check results beside it stay."""
@@ -983,7 +1086,7 @@ class Studio:
             raise StudioError(400, "the arrangement is one JSON object")
         arrangement.pop("marks", None)  # marks live in the radar's marks file, never here
         with self.state_lock:
-            doc = self.state()
+            doc = self.load_state_strict()
             doc["studio"] = arrangement
             text = self._write_state(doc)
         return {"saved": True, "bytes": len(text)}
@@ -1004,27 +1107,32 @@ class Studio:
         ident = _record_id(body)
         fields = _action_fields(body)
         fields["note"] = self._record_text(body.get("note", ""), ACTION_NOTE_MAX_CHARS)
-        if body.get("file_with_agent"):
-            if agent is None:
-                raise StudioError(503, "agent unavailable")
-            fields["agent_task"] = agent.file_handoff(fields["intent"], without_notes(fields))["task"]
-        elif ident and isinstance(body.get("agent_task"), str) and re.fullmatch(r"t_[0-9a-f]{6,}", body["agent_task"]):
-            fields["agent_task"] = body["agent_task"]
-
-        def same_open_action(item):
-            return (fields["status"] == item["status"] == "open" and item["intent"] == fields["intent"]
-                    and item["target"].lower() == fields["target"].lower())
-
+        options = self._restore_options(body)
         with self.state_lock:
-            doc = self.state()
+            doc = self.load_state_strict()
             actions = doc.setdefault("actions", [])
-            record = _upsert(actions, fields, ident, "act_", same_open_action, ACTION_MAX)
+            targets = [fields["target"], *fields["peers"]]
+            canonical = self._target_keys(targets + [a["target"] for a in actions])
+            if len(set(map(canonical, targets))) != len(targets):
+                raise StudioError(400, "choose distinct targets and peers")
+
+            def same_open_action(item):
+                return (fields["status"] == item["status"] == "open" and item["intent"] == fields["intent"]
+                        and canonical(item["target"]) == canonical(fields["target"]))
+
+            record = _upsert(actions, fields, ident, "act_", same_open_action, ACTION_MAX, **options)
+            if body.get("file_with_agent"):
+                if agent is None:
+                    raise StudioError(503, "agent unavailable")
+                record["agent_task"] = agent.file_handoff(fields["intent"], without_notes(fields))["task"]
+            elif ident and isinstance(body.get("agent_task"), str) and re.fullmatch(r"t_[0-9a-f]{6,}", body["agent_task"]):
+                record["agent_task"] = body["agent_task"]
             self._write_state(doc)
         return {"action": record, "actions": actions}
 
     def update_action(self, body):
         with self.state_lock:
-            doc = self.state()
+            doc = self.load_state_strict()
             actions = doc.get("actions", [])
             record = next((a for a in actions if a["id"] == body.get("id")), None)
             if record is None:
@@ -1032,6 +1140,11 @@ class Studio:
             if body.get("delete") is True and "status" not in body:
                 actions.remove(record)
             elif body.get("status") in ACTION_STATUSES and "delete" not in body:
+                if body["status"] == "open":
+                    canonical = self._target_keys(a["target"] for a in actions)
+                    if any(a is not record and a["status"] == "open" and a["intent"] == record["intent"]
+                           and canonical(a["target"]) == canonical(record["target"]) for a in actions):
+                        raise StudioError(409, "an open action for that target already exists")
                 record.update(status=body["status"], updated_at=datetime.now(timezone.utc).isoformat())
             else:
                 raise StudioError(400, "choose a status or remove the action")
@@ -1044,17 +1157,22 @@ class Studio:
         fields["rationale"] = self._record_text(body.get("rationale"), RATIONALE_MAX_CHARS)
         if not fields["rationale"]:
             raise StudioError(400, "write a rationale")
-        key = _comparison_key(fields)
+        options = self._restore_options(body)
         with self.state_lock:
-            doc = self.state()
+            doc = self.load_state_strict()
             comparisons = doc.setdefault("comparisons", [])
-            record = _upsert(comparisons, fields, ident, "cmp_", lambda r: _comparison_key(r) == key, COMPARISON_MAX)
+            canonical = self._target_keys(item for c in [fields, *comparisons] for item in c["repos"])
+            if len(set(map(canonical, fields["repos"]))) != len(fields["repos"]):
+                raise StudioError(400, "choose distinct comparison items")
+            key = _comparison_key(fields, canonical)
+            record = _upsert(comparisons, fields, ident, "cmp_", lambda r: _comparison_key(r, canonical) == key,
+                             COMPARISON_MAX, **options)
             self._write_state(doc)
         return {"comparison": record, "comparisons": comparisons}
 
     def delete_comparison(self, body):
         with self.state_lock:
-            doc = self.state()
+            doc = self.load_state_strict()
             comparisons = doc.get("comparisons", [])
             record = next((c for c in comparisons if c["id"] == body.get("id")), None)
             if record is None:
@@ -1066,7 +1184,7 @@ class Studio:
     def save_check(self, record):
         """Keep the latest check, and give the idea it was run for its evidence rows."""
         with self.state_lock:
-            doc = self.state()
+            doc = self.load_state_strict()
             doc["lastCheck"] = {k: v for k, v in record.items() if k != "evidence"}
             if record.get("ideaId"):
                 evidence = doc.setdefault("evidence", {})
@@ -1130,10 +1248,10 @@ class Studio:
         filename = f"{number:02d}-{slug}-idea.md"
         path = os.path.join(self.ideas_dir, filename)
         text = new_brief_text(title, (pitch or "").strip(), (problem or "").strip(), date.today().strftime("%-d %B %Y"))
-        with open(path, "x", encoding="utf-8") as handle:
-            handle.write(text)
         with self.state_lock:
-            doc = self.state()
+            doc = self.load_state_strict()
+            with open(path, "x", encoding="utf-8") as handle:
+                handle.write(text)
             doc.setdefault("createdIdeas", []).append(filename)
             atomic_write(self.state_path, json.dumps(doc, ensure_ascii=False, separators=(",", ":")))
         idea = parse_brief(path, len(existing) + 1)
@@ -1143,7 +1261,7 @@ class Studio:
     def remove_idea(self, idea_id):
         """Take back an idea the studio created: its brief moves to the folder's .removed/, never deleted."""
         with self.state_lock:
-            doc = self.state()
+            doc = self.load_state_strict()
             created = doc.get("createdIdeas") or []
             match = [f for f in created if parse_brief(os.path.join(self.ideas_dir, f), 0)["id"] == idea_id
                      and os.path.exists(os.path.join(self.ideas_dir, f))] if self.ideas_dir else []
@@ -1265,7 +1383,8 @@ class Studio:
         if kind == "deferral":
             watch = body["deferral"]
             if watch is not None:
-                allowed = {"until", "on_activity", "reason", "baseline_pushed_at", "baseline_activity_changed_at"}
+                allowed = {"until", "on_activity", "reason", "baseline_pushed_at", "baseline_activity_changed_at",
+                           "created_at", "updated_at"}
                 if not isinstance(watch, dict) or not watch.keys() <= allowed:
                     raise StudioError(400, "send a valid deferral or null")
                 if "baseline_pushed_at" not in watch or "baseline_activity_changed_at" not in watch:

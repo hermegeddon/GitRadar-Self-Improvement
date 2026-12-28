@@ -47,6 +47,12 @@ python3 scripts/gitradar-demand.py check --idea "a local memory store for agents
 
 One record per repo, keyed by the lower-cased owner/name: description, topics, stars, language, first and last seen, the sources that know it, and its library pages. Duplicate pages fold into one record listing every page. Each idea note is one record, searchable side by side. The index is built from local files only: no network calls and no model calls.
 
+## Deferring a review
+
+Use `gitradar-index.py defer owner/repo --days 14` to revisit a repo in two weeks or after fresh activity, whichever comes first. The default is 30 days. Use `--until YYYY-MM-DD --on-activity none` for a date alone or `--on-activity substantive_update` alone to wait for a substantial change.
+
+`deferrals --due --json` lists outstanding reviews under current repo names. A verdict or Already known on a previous name settles the review. Use `defer owner/repo --clear` to remove the watch. Deferrals do not count towards learning.
+
 ## Learning From Marks
 
 Off by default and inert. `scripts/gitradar-learn.py` learns a small, bounded nudge to the idea check's order from your own marks, and nothing else.

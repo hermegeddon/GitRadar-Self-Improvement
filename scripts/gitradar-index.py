@@ -69,6 +69,7 @@ if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
 from gitradar_display import DisplayData
+from gitradar_signals_core import alias_map, open_watches
 
 
 def _load_meaning():
@@ -161,6 +162,8 @@ Commands:
                  --clear takes that mark back. --note keeps one note per repo;
                  --note "" clears it.
   marks          List the recorded marks, newest first, with a summary.
+  defer          Watch a repo for activity or a date, or clear its deferral.
+  deferrals      List watches and wake-up reasons. Use --due for outstanding reviews.
 
 Options:
   --settings PATH   The settings file; the same one the radar script takes.
@@ -2537,16 +2540,14 @@ def parse_defer_args(args):
     if days is not None and until is not None:
         raise IndexToolError("choose --days or --until")
     if days is None and until is None and trigger is None:
-        days, trigger = "30", "any_push"
+        days = "30"
     if days is not None:
         if not re.fullmatch("[0-9]{1,4}", days) or not 1 <= int(days) <= 3650:
             raise IndexToolError("--days needs an integer between 1 and 3650")
         until = (date.today() + timedelta(days=int(days))).isoformat()
     if until is not None and not until.strip():
         raise IndexToolError("--until needs a date")
-    fields = {"until": until, "reason": reason or ""}
-    if trigger is not None:
-        fields["on_activity"] = trigger
+    fields = {"until": until, "reason": reason or "", "on_activity": "any_push" if trigger is None else trigger}
     return {"name": args[0], "deferral": fields}
 
 
@@ -2805,7 +2806,8 @@ def clear_mark(radar, name, mark):
 
 def run_defer(radar, name, deferral):
     if deferral is not None:
-        fields = DisplayData(radar.SETTINGS, radar.DATA_DIR).fields(name)
+        display = DisplayData(radar.SETTINGS, radar.DATA_DIR)
+        fields = display.fields(alias_map(display.signals).get(name.lower(), name))
         deferral.update(baseline_pushed_at=fields["signal_pushed_at"],
                         baseline_activity_changed_at=fields["activity_changed_at"])
     try:
@@ -2821,17 +2823,25 @@ def run_defer(radar, name, deferral):
 
 
 def evaluated_deferrals(radar, records):
-    display = None
+    if not any(record.get("deferral") for record in records.values()):
+        return
+    display = DisplayData(radar.SETTINGS, radar.DATA_DIR)
+    aliases = alias_map(display.signals)
+    watches = open_watches(records, aliases)
+    today = date.today().isoformat()
     for name, record in sorted(records.items()):
-        if record.get("deferral"):
-            display = display or DisplayData(radar.SETTINGS, radar.DATA_DIR)
-            status = radar.deferral_status(record["deferral"], display.fields(name), today=date.today().isoformat())
-            yield {"name": name, **status, "verdict": record["verdict"], "known": record["known"]}
+        if not record.get("deferral"):
+            continue
+        canonical = aliases.get(name, name)
+        status = radar.deferral_status(record["deferral"], display.fields(canonical), today=today)
+        outstanding = watches.get(canonical) is record["deferral"] and status["state"] == "due"
+        yield {**status, "name": name, "canonical": canonical, "outstanding": outstanding,
+               "verdict": record["verdict"], "known": record["known"]}
 
 
 def run_deferrals(radar, due, as_json):
     rows = list(evaluated_deferrals(radar, radar.resolve_all_marks(radar.load_outcomes())))
-    outstanding = [row for row in rows if row["state"] == "due" and not row["verdict"] and not row["known"]]
+    outstanding = [dict(row, name=row["canonical"]) for row in rows if row["outstanding"]]
     if due:
         rows = outstanding
     if as_json:

@@ -14,6 +14,7 @@ the tests are skipped and say why (GitHub's Ubuntu runners have Chrome, so CI ru
 import json
 import os
 import shutil
+import sys
 import subprocess
 import tempfile
 import threading
@@ -22,6 +23,10 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from pathlib import Path
+
+TESTS_DIR = str(Path(__file__).resolve().parent)
+if TESTS_DIR not in sys.path:
+    sys.path.insert(0, TESTS_DIR)
 
 from test_display import seed_display
 from test_studio import StudioCase
@@ -372,6 +377,7 @@ class PageTests(StudioCase):
         self.wait_js(tab, "D.actions.length === 1")
         self.browser.evaluate(tab, "location.hash = '#/activity/actions'")
         self.wait_js(tab, "$('.action-row')")
+        self.assertIn("Queue for deep review", self.browser.drawn(tab))
         self.assertIn("Check docs", self.browser.drawn(tab))
         self.browser.evaluate(tab, """$('[data-act="action-status"]').click()""")
         self.wait_js(tab, "D.actions[0].status === 'done'")
@@ -391,6 +397,36 @@ class PageTests(StudioCase):
         self.assertTrue(self.record("owner/repo1")[1])
         self.assertTrue(self.browser.evaluate(tab, """ideaState(D.actions[0].idea_id).added.some(a => a.name === 'owner/repo1')
             && ideaState(D.actions[0].idea_id).tasks.some(t => t.text === 'Try offline')"""))
+
+    def test_unloaded_members_and_drafts_survive_edit_and_route(self):
+        members = ["page:outside", "owner/repo1", "gone/away"]
+        saved = self.studio.upsert_comparison(dict(repos=members, relation="competes_with",
+                                                  winner="gone/away", rationale="First"))["comparison"]
+        tab, _ = self.open_queue()
+        self.browser.evaluate(tab, """$('[data-act="cmp-reopen"]').click()""")
+        self.assertIn("currently unavailable", self.browser.evaluate(tab, "$('.compare').innerText"))
+        self.browser.evaluate(tab, """$('#cmp-rationale').value = 'work in progress';
+            $('[data-act="cmp-edit"]').click(); $('#cmp-rationale').value = 'Revised';
+            $('[data-submit="cmp-save"] button').click()""")
+        self.wait_js(tab, "D.comparisons[0].rationale === 'Revised'")
+        record = self.studio.state()["comparisons"][0]
+        self.assertEqual((record["repos"], record["winner"], record["id"]), (members, "gone/away", saved["id"]))
+        self.assertEqual(self.browser.evaluate(tab, "$('#cmp-rationale').value"), "work in progress")
+        self.browser.evaluate(tab, """$('[data-act="cmp-route"]').click(); $('[form="route-form"]').click()""")
+        self.wait_js(tab, "D.actions.length === 1 && $('.compare')")
+        self.assertIsNone(self.studio.state()["actions"][0]["url"])
+        self.assertEqual(self.browser.evaluate(tab, "$('#cmp-rationale').value"), "work in progress")
+
+    def test_clear_undo_retains_due_watch_timestamps(self):
+        name = "owner/repo1"
+        watch = self.radar.set_outcome_deferral(name, {}, now="2026-01-01T00:00:00Z")["deferral"]
+        tab, text = self.open_queue()
+        self.assertIn("Due for review", text)
+        self.browser.evaluate(tab, """$('[data-act="defer-repo"]').click(); $('[data-act="defer-clear"]').click()""")
+        self.wait_js(tab, "!marking && !deferralOf('owner/repo1')")
+        self.browser.evaluate(tab, "undoLast()")
+        self.wait_js(tab, "!marking && deferralOf('owner/repo1')?.state === 'due'")
+        self.assertEqual(self.studio.marks()[name]["deferral"], watch)
 
     def test_compare_provenance_and_saved_direction_survive_reload(self):
         tab, _ = self.open_queue()

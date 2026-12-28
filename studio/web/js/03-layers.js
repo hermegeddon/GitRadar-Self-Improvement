@@ -240,7 +240,7 @@ ACT['defer-clear'] = el => {
   changeMarks([name], 'deferral', null, 'Cleared deferral on ' + name);
 };
 SUB['defer-save'] = form => {
-  const name = form.dataset.name, row = repo(name);
+  const name = form.dataset.name, row = repo(name) || D.deferredSignals?.[repoKey(name)];
   const until = $('#defer-until').value || null, on_activity = $('#defer-activity').value;
   if (!until && on_activity === 'none') return toast('Choose a date or an activity trigger', null);
   const reason = normalizeNote($('#defer-reason').value);
@@ -251,10 +251,10 @@ SUB['defer-save'] = form => {
 };
 
 const ROUTE_LABELS = {adoption_spike: 'Adoption spike', compare_against_existing: 'Compare against existing',
-  send_to_review_queue: 'Send to review queue'};
+  send_to_review_queue: 'Queue for deep review'};
 ACT['route-repo'] = el => openRouteDialog(el.dataset.name);
 function openRouteDialog(targetId, initialPeers = []) {
-  const r = compareRecord(targetId) || {full_name: targetId};
+  const r = compareRecord(targetId) || stubCompareRecord(targetId);
   const choices = new Map();
   for (const id of [...initialPeers, ...livePages().map(p => p.repo || p.slug), ...REPOS.keys()]) {
     const key = canonicalCompareKey(id);
@@ -299,7 +299,7 @@ function addSpike(r, action) {
 }
 SUB['route-save'] = async form => {
   const target = form.dataset.name, intent = $('#route-intent').value;
-  const r = compareRecord(target) || {full_name: target};
+  const r = compareRecord(target) || stubCompareRecord(target);
   const peers = intent === 'compare_against_existing' ? [...$('#route-peers').selectedOptions].map(o => o.value) : [];
   if (intent === 'compare_against_existing' && (!peers.length || peers.length > 3)) return toast('Choose one to three peers', null);
   const url = r.url || (r.noRepo ? null : 'https://github.com/' + r.full_name);
@@ -315,7 +315,7 @@ SUB['route-save'] = async form => {
     if (form.isConnected) closeModal();
     if (intent === 'adoption_spike') addSpike(r, result.action);
     render();
-    if (peers.length) openCompare([target, ...peers]);
+    if (peers.length) openCompare([target, ...peers], null, {allowStubs: true});
     toast('Action saved in Activity', null);
   } catch (e) { submit.disabled = false; toast(e.message, null); }
 };
@@ -329,9 +329,9 @@ function provBadge(kind) {
 }
 function comparisonRows(rs) {
   const fact = 'upstream_fact', model = 'llm_derived', human = 'human_curated';
-  const prose = r => r.summary_source && r.summary_source !== 'metadata' ? model : fact;
+  const prose = r => !r.summary_source ? human : r.summary_source === 'metadata' ? fact : model;
   const why = r => r.libraryWhy ? prose(r) : (r.why_enriched || r.judge_model) && r.why ? model : fact;
-  const summary = r => [r.hook, r.doubt, r.saturated ? 'Saturated' : '', r.execution_doubt ? 'Execution doubt' : '']
+  const summary = r => [r.has_research ? 'Pinned Research appendix' : '', r.hook, r.doubt, r.saturated ? 'Saturated' : '', r.execution_doubt ? 'Execution doubt' : '']
     .filter(Boolean).join(' · ');
   const credibility = r => [
     r.caution_flags == null ? 'Cautions unknown' : r.caution_flags.join(', ') || 'No cautions',
@@ -358,6 +358,7 @@ function comparisonRows(rs) {
       return markWords(r.full_name) + (watch ? ' · ' + deferralLabel(watch) : '');
     }, human],
     ['Library status & tags', r => {
+      if (r.unresolved) return 'unknown';
       const p = PAGES.get(mainSlug(r));
       return p ? [LIB_STATUS_WORD[pageStatus(p)], ...pageTags(p)].join(' · ') : 'Outside library';
     }, human],
@@ -387,6 +388,15 @@ function savedTradeoffs(id, names = null) {
         `<button class="btn sm" data-act="cmp-reopen" data-id="${attr(c.id)}">Reopen comparison</button>`}</div>`;
   }).join('')}</section>`;
 }
+const comparisonDrafts = new Map();
+function comparisonDraftKey(names) { return JSON.stringify(names.map(canonicalCompareKey).sort()); }
+function comparisonInput(form) {
+  const relation = $('#cmp-relation', form).value;
+  const fields = {id: form.dataset.id || undefined, relation, rationale: $('#cmp-rationale', form).value};
+  if (relation === 'supersedes') Object.assign(fields, {subject: $('#cmp-subject', form).value, target: $('#cmp-target', form).value});
+  if (relation === 'competes_with') fields.winner = $('#cmp-winner', form).value || null;
+  return fields;
+}
 function comparisonForm(names, edit = {}) {
   const relation = edit.relation || 'competes_with';
   const options = chosen => names.map(id => `<option value="${attr(id)}" ${chosen && canonicalCompareKey(chosen) === canonicalCompareKey(id) ? 'selected' : ''}>${esc(compareRecord(id)?.full_name || id)}</option>`).join('');
@@ -407,13 +417,30 @@ CHG['cmp-relation'] = el => {
 };
 ACT['cmp-reopen'] = el => {
   const saved = D.comparisons.find(c => c.id === el.dataset.id);
-  if (saved) openCompare(saved.repos);
+  if (saved) openCompare(saved.repos, null, {allowStubs: true});
 };
-function openCompare(names, edit) {
-  const unique = new Map(names.map(id => [canonicalCompareKey(id), id]));
-  const rs = [...unique.values()].map(compareRecord).filter(Boolean).slice(0, 4);
+function stubCompareRecord(id) {
+  const raw = String(id);
+  return {full_name: raw.replace(/^page:/i, ''), description: 'Not in current scan window or loaded library.',
+    libSlugs: raw.startsWith('page:') ? [raw.slice(5)] : [], findDays: [],
+    noRepo: !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(raw), unresolved: true, rawId: id};
+}
+function openCompare(names, edit = null, opts = {}) {
+  const saved = edit || opts.allowStubs;
+  const ids = saved ? names : [...new Map(names.map(id => [canonicalCompareKey(id), id])).values()];
+  const rs = ids.map(id => compareRecord(id) || (saved && stubCompareRecord(id))).filter(Boolean).slice(0, 4);
   if (rs.length < 2) { toast('Pick two to four repos to compare', null); return; }
-  names = rs.map(recordId);
+  // Keep the persisted spelling of every member, including page prefixes and former names.
+  names = saved ? ids.slice(0, 4) : rs.map(recordId);
+  const draftKey = comparisonDraftKey(names);
+  const initial = edit || comparisonDrafts.get(draftKey) || {};
+  function rememberDraft() {
+    const form = $('[data-submit="cmp-save"]', el);
+    if (!form) return;
+    const draft = comparisonInput(form);
+    if (draft.rationale.trim() && (!edit || draft.rationale !== edit.rationale)) comparisonDrafts.set(draftKey, draft);
+    else if (!edit) comparisonDrafts.delete(draftKey);
+  }
   const known = rs.filter(r => r.stars != null).sort((a, b) => b.stars - a.stars);
   const newest = rs.filter(r => r.created).sort((a, b) => b.created.localeCompare(a.created));
   const summary = [known.length ? `${known[0].full_name} has the most stars (${n(known[0].stars)}).` : '', newest.length > 1 ? `${newest[0].full_name} is the newest (created ${fdate(newest[0].created)}).` : '',
@@ -422,11 +449,13 @@ function openCompare(names, edit) {
       <label class="actions small"><input type="checkbox" id="cmp-diff"> Show differences only</label>
       <button class="btn ghost icon" data-act="close" aria-label="Close">${icon('x')}</button></div>
     <div class="dialog-body"><p class="ink2" style="margin-top:0">${esc(summary)}</p>
-      <table class="compare"><thead><tr><th></th>${rs.map(r => `<td><a href="${repoHref(recordId(r))}" data-act="cmp-open" data-to="${repoHref(recordId(r))}">${esc(r.full_name)}</a></td>`).join('')}</tr></thead><tbody>
+      <table class="compare"><thead><tr><th></th>${rs.map(r => r.unresolved
+        ? `<td>${esc(r.full_name)}<div class="small muted">Saved item, currently unavailable</div></td>`
+        : `<td><a href="${repoHref(recordId(r))}" data-act="cmp-open" data-to="${repoHref(recordId(r))}">${esc(r.full_name)}</a></td>`).join('')}</tr></thead><tbody>
       ${comparisonRows(rs)}</tbody></table>
-      <div id="cmp-saved">${savedTradeoffs(null, names)}</div>${comparisonForm(names, edit)}</div>
+      <div id="cmp-saved">${savedTradeoffs(null, names)}</div>${comparisonForm(names, initial)}</div>
     <div class="dialog-foot"><button class="btn" data-act="cmp-route">Route action...</button><button class="btn" data-act="cmp-ask">${icon('agent')}Ask agent about these</button><button class="btn" data-act="cmp-collect">${icon('folderplus')}Add all to a collection</button><button class="btn primary" data-act="close">Done</button></div>`;
-  const el = openModal(html, {cls: 'dialog wide', label: 'Compare repos', name: 'compare'});
+  const el = openModal(html, {cls: 'dialog wide', label: 'Compare repos', name: 'compare', onClose: rememberDraft});
   el.addEventListener('change', e => {
     if (e.target.id === 'cmp-diff') $$('.compare tr.same', el).forEach(row => { row.hidden = e.target.checked; });
   });
@@ -435,9 +464,13 @@ function openCompare(names, edit) {
     if (el.isConnected) $('#cmp-saved', el).innerHTML = savedTradeoffs(null, names);
     render();
   }
-  ACT['cmp-route'] = () => openRouteDialog(names[0], names.slice(1));
+  ACT['cmp-route'] = () => {
+    rememberDraft();
+    openRouteDialog(names[0], names.slice(1));
+  };
   ACT['cmp-edit'] = button => {
     const saved = D.comparisons.find(c => c.id === button.dataset.id);
+    rememberDraft();
     openCompare(saved.repos, saved);
     $('#cmp-rationale').focus();
   };
@@ -447,17 +480,16 @@ function openCompare(names, edit) {
     try {
       refreshSaved(await api('POST', '/api/comparisons/delete', {id}));
       if ($('[data-submit="cmp-save"]')?.dataset.id === id) $('[data-submit="cmp-save"]').outerHTML = comparisonForm(names);
-      toast('Rationale deleted', () => api('POST', '/api/comparisons', saved).then(refreshSaved).catch(e => toast(e.message, null)));
+      toast('Rationale deleted', () => api('POST', '/api/comparisons', {...saved, restore: true, created_at: saved.created_at})
+        .then(refreshSaved).catch(e => toast(restoreError(e), null)));
     } catch (e) { toast(e.message, null); }
   };
   SUB['cmp-save'] = async form => {
-    const relation = $('#cmp-relation').value;
-    const body = {repos: names, id: form.dataset.id || undefined, relation, rationale: $('#cmp-rationale').value};
-    if (relation === 'supersedes') Object.assign(body, {subject: $('#cmp-subject').value, target: $('#cmp-target').value});
-    if (relation === 'competes_with') body.winner = $('#cmp-winner').value || null;
+    const body = {repos: names, ...comparisonInput(form)};
     try {
       refreshSaved(await api('POST', '/api/comparisons', body));
-      form.outerHTML = comparisonForm(names);
+      if (!edit || comparisonDrafts.get(draftKey)?.id === body.id) comparisonDrafts.delete(draftKey);
+      form.outerHTML = comparisonForm(names, comparisonDrafts.get(draftKey));
       $('#cmp-saved', el)?.scrollIntoView({block: 'nearest'});
     } catch (e) { toast(e.message, null); }
   };

@@ -18,6 +18,12 @@ import tempfile
 import unittest
 from unittest import mock
 
+from pathlib import Path
+
+TESTS_DIR = str(Path(__file__).resolve().parent)
+if TESTS_DIR not in sys.path:
+    sys.path.insert(0, TESTS_DIR)
+
 from test_gitradar import ROOT, load_module
 
 DISCOVER = "scripts/gitradar-discover.py"
@@ -452,6 +458,26 @@ class DeferralCommandTests(IndexScriptCase):
         self.assertIn("no due deferrals", self.command("deferrals", "--due"))
         self.command("defer", "owner/tool", "--clear")
         self.assertIn("no deferrals recorded", self.command("deferrals"))
+
+    def test_days_watch_uses_current_name_and_sibling_settlement(self):
+        self.command("defer", "old/tool", "--days", "14")
+        self.assertEqual(json.loads(self.command("deferrals", "--json"))["deferrals"][0]["on_activity"], "any_push")
+        with contextlib.closing(sqlite3.connect(Path(self.settings).parent / "repo-signals.sqlite")) as db:
+            db.executescript("""ALTER TABLE repo_signals ADD COLUMN lineage_kind TEXT;
+                ALTER TABLE repo_signals ADD COLUMN canonical_repo TEXT;
+                INSERT INTO repo_signals VALUES ('old/tool', NULL, NULL, 'renamed_or_transferred', 'owner/tool'),
+                    ('other/tool', NULL, NULL, 'renamed_or_transferred', 'owner/tool');
+                UPDATE repo_signals SET pushed_at='2099-01-01' WHERE repo_norm='owner/tool';""")
+        due = json.loads(self.command("deferrals", "--due", "--json"))
+        self.assertEqual([row["name"] for row in due["deferrals"]], ["owner/tool"])
+        self.command("mark", "other/tool", "known")
+        self.assertEqual(json.loads(self.command("deferrals", "--due", "--json"))["due_count"], 0)
+        self.command("mark", "other/tool", "known", "--clear")
+        self.command("mark", "owner/tool", "useful")
+        self.assertIn("no due deferrals", self.command("deferrals", "--due"))
+        help_text = self.command("--help").split("Commands:")[1]
+        self.assertIn("  defer ", help_text)
+        self.assertIn("  deferrals ", help_text)
 
     def test_invalid_combinations_and_targets(self):
         for args in (["a/.."], ["a/b", "--bogus"], ["a/b", "--days", "1", "--until", "2026-01-01"],

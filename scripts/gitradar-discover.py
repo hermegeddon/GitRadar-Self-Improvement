@@ -2291,9 +2291,22 @@ def _outcome_time(text):
     return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
 
 
+def valid_outcome_stamp(value):
+    if not isinstance(value, str) or not 1 <= len(value) <= 64:
+        return False
+    try:
+        datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return True
+
+
 def _normalise_deferral(entry):
     if not isinstance(entry, dict):
         raise ValueError("a deferral must be an object")
+    for key in ("created_at", "updated_at"):
+        if key in entry and not valid_outcome_stamp(entry[key]):
+            raise ValueError(f"{key} must be an ISO timestamp")
     until = entry.get("until")
     if isinstance(until, str):
         until = until.strip() or None
@@ -2326,7 +2339,11 @@ def set_outcome_deferral(finding, deferral, now=None):
             old = entries.get(ident, {})
             if any(old.get(key) != value for key, value in fields.items()):
                 stamp = _outcome_stamp(now)
-                entries[ident] = dict(fields, created_at=old.get("created_at") or stamp, updated_at=stamp)
+                if ident in entries:
+                    fields.update(created_at=old.get("created_at") or stamp, updated_at=stamp)
+                else:
+                    fields.update(created_at=deferral.get("created_at", stamp), updated_at=deferral.get("updated_at", stamp))
+                entries[ident] = fields
         return resolve_repo_marks(data, ident)
 
 
@@ -2338,6 +2355,12 @@ def _newer_stamp(current, reference):
     return _outcome_time(current) > _outcome_time(reference)
 
 
+def _later_stamp(first, second):
+    if not first or not second:
+        return first or second
+    return first if _newer_stamp(first, second) else second
+
+
 def evaluate_deferral(deferral, *, today=None, pushed_at=None, activity_kind=None,
                       activity_changed_at=None, weekly_activity=None):
     if not deferral:
@@ -2345,8 +2368,8 @@ def evaluate_deferral(deferral, *, today=None, pushed_at=None, activity_kind=Non
     today_str = (today or datetime.now(timezone.utc).date().isoformat())[:10]
     # A first enrichment can report activity from before the watch began.
     start = deferral.get("updated_at") or deferral.get("created_at")
-    push_ref = deferral.get("baseline_pushed_at") or start
-    act_ref = deferral.get("baseline_activity_changed_at") or start
+    push_ref = _later_stamp(deferral.get("baseline_pushed_at"), start)
+    act_ref = _later_stamp(deferral.get("baseline_activity_changed_at"), start)
     weekly = weekly_activity if isinstance(weekly_activity, dict) else {}
     reasons = []
     if deferral.get("until") and today_str >= deferral["until"]:
@@ -2358,8 +2381,10 @@ def evaluate_deferral(deferral, *, today=None, pushed_at=None, activity_kind=Non
             reasons.append("new_activity")
     elif trigger == "substantive_update":
         daily_due = activity_kind == trigger and _newer_stamp(activity_changed_at, act_ref)
-        weekly_stamp = weekly.get("recorded_at") or weekly.get("pushed_at")
-        if daily_due or (weekly.get("activity_kind") == trigger and _newer_stamp(weekly_stamp, act_ref)):
+        # Weekly collection can copy a sticky kind long after the actual update.
+        weekly_due = (not activity_changed_at and weekly.get("activity_kind") == trigger
+                      and _newer_stamp(weekly.get("pushed_at"), push_ref))
+        if daily_due or weekly_due:
             reasons.append(trigger)
     return {**deferral, "state": "due" if reasons else "active", "reasons": reasons}
 

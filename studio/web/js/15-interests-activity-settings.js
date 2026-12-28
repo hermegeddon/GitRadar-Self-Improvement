@@ -107,15 +107,19 @@ function actScores() {
     <section class="section"><h2 style="margin-bottom:6px">Earlier weeks</h2>${hist.length > 1 ? barChart(hist.map(h => ({v: h.found, l: fdate(h.date), t: `${fdate(h.date)}: ${h.found} of ${h.out_of}`})), {label: 'Weekly scores', unit: 'ideas', h: 150}) : `<p class="ink2" style="margin:0">${hist.length ? 'Only one week is recorded so far.' : 'No earlier weeks are recorded yet.'}</p>`}</section>
     <p class="muted small">Source: ${esc(s.source)}.</p></div>`;
 }
+const MARKS_UI = {all: false};
+ACT['marks-all'] = () => { MARKS_UI.all = !MARKS_UI.all; render(); };
 function actMarks() {
   const list = Object.values(S.marks).sort((a, b) => (b.at || '').localeCompare(a.at || ''));
+  const shown = MARKS_UI.all ? list : list.slice(0, 30);
+  const toggle = list.length > 30 ? `<button class="btn sm" data-act="marks-all">${MARKS_UI.all ? 'Show first 30' : 'Show all ' + list.length}</button>` : '';
   const count = m => list.filter(x => isMarked(x.name, m)).length;
   return `<div style="max-width:820px"><div class="section-head"><h2>Marks towards learning</h2>${tip('marks')}</div>
     ${marksMeter()}
     <p class="ink2">Only Useful and Not for me marks matched to a prior list count, once per repository. Training and activation are separate steps. Idea Check learning is ${D.settings.learning.enabled ? 'enabled' : 'off'}.</p>
     <h3>All current marks</h3>
     <table class="table" style="max-width:420px"><tbody>${MARKS.map(m => `<tr><td>${icon(m.icon)} ${m.label}</td><td class="num">${count(m)}</td></tr>`).join('')}</tbody></table>
-    <section class="section" style="margin-top:16px"><h2 style="margin-bottom:6px">${labelCount('Marked repos, newest first', list.length)}</h2>${list.length ? list.map(markedRow).join('') : `<p class="muted">${EMPTY} Open <a href="#/today">Today's finds</a> and press 1 to 5 on each find.</p>`}</section></div>`;
+    <section class="section" style="margin-top:16px"><h2 style="margin-bottom:6px">${labelCount('Marked repos, newest first', list.length)}</h2>${toggle}${list.length ? shown.map(markedRow).join('') : `<p class="muted">${EMPTY} Open <a href="#/today">Today's finds</a> and press 1 to 5 on each find.</p>`}</section></div>`;
 }
 /* Each mark and the note has its own clear button, so clearing one never takes another with it. */
 function markedRow(x) {
@@ -158,12 +162,12 @@ async function writeAction(path, body) {
     D.actions = (await api('POST', '/api/actions' + path, body)).actions;
     render();
     return true;
-  } catch (e) { toast(e.message, null); return false; }
+  } catch (e) { toast(body.restore ? restoreError(e) : e.message, null); return false; }
 }
 function routedAction(el) { return D.actions.find(a => a.id === el.dataset.id); }
 ACT['action-compare'] = el => {
   const a = routedAction(el);
-  openCompare([a.target, ...a.peers]);
+  openCompare([a.target, ...a.peers], null, {allowStubs: true});
 };
 ACT['action-status'] = el => {
   const a = routedAction(el);
@@ -171,7 +175,7 @@ ACT['action-status'] = el => {
 };
 ACT['action-remove'] = async el => {
   const a = routedAction(el);
-  if (await writeAction('/update', {id: a.id, delete: true})) toast('Action removed', () => writeAction('', a));
+  if (await writeAction('/update', {id: a.id, delete: true})) toast('Action removed', () => writeAction('', {...a, restore: true, created_at: a.created_at}));
 };
 async function copyActions(text) {
   if (!text) return toast('No open review URLs to copy', null);

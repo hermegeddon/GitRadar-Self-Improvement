@@ -9,6 +9,9 @@ python3 scripts/gitradar-studio.py data --settings config/settings.json       # 
 
 - **Live, not a copy.** Every page load reads the latest daily run, the run folders, the library pages (`index.library_dir`), the idea briefs (`studio.ideas_dir`) and the settings. A value that is not there shows as unknown, never as zero.
 - **Marks are real.** Marking a find (keys 1 to 4: useful, tried, not for me, already known) writes through the same outcome recorder as `mark`, with source `studio`. Undo takes the record back; changing a mark takes back the old one.
+- **Defer / Watch** (D) moves a find to Deferred until a date or fresh activity brings it back to Review queue.
+- **Route action** records an adoption spike, comparison or deep review under Activity → Routed actions. Queue for deep review leaves the discovery Review queue unchanged. Filing a task with the agent is optional.
+- **Compare** labels upstream facts, model-derived text and human decisions. Save a rationale to reopen the trade-off from either detail page. Routed actions and saved comparisons survive an arrangement reset.
 - **Idea checks are real.** Running a check runs `gitradar-index.py idea-check` in the background with the same settings; its answer becomes the idea's evidence and the latest check. One check runs at a time.
 - **Settings are real.** Interests (strong and light) and the radar's optional sources change the daily radar's settings file (`studio.radar_settings_path`); the "people asking" sources and "remember what idea checks showed" change the studio's own settings file. Every change is checked by the settings loader before it is written, a backup is kept, and undo writes the old value back.
 - **New ideas are files.** "New idea" writes a short brief into `studio.ideas_dir`; undo moves that file into `.removed/` there, never deletes it, and only an idea made in the studio can be taken back from it.

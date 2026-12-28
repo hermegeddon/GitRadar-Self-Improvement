@@ -23,6 +23,12 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from pathlib import Path
+
+TESTS_DIR = str(Path(__file__).resolve().parent)
+if TESTS_DIR not in sys.path:
+    sys.path.insert(0, TESTS_DIR)
+
 from test_gitradar import ROOT, load_module
 
 STUDIO = "scripts/gitradar-studio.py"
@@ -649,6 +655,97 @@ class ServerTests(StudioCase):
         self.assertEqual(self.studio.data()["comparisons"], changed["comparisons"])
         self.assertFalse(self.post_record("comparisons/delete", saved)["comparisons"])
         self.post_record("comparisons/delete", saved, 404)
+
+    def test_rename_and_page_keys_deduplicate_without_rewriting_members(self):
+        write(os.path.join(self.library, "friendly.md"), "---\nupstream_url: https://github.com/new/tool\n---\n")
+        with patch.object(self.module, "DisplayData") as display:
+            display.return_value.signals = {
+                "old/tool": dict(lineage_kind="renamed_or_transferred", canonical_repo="mid/tool"),
+                "mid/tool": dict(lineage_kind="renamed_or_transferred", canonical_repo="new/tool")}
+            action = dict(intent="adoption_spike", target="old/tool")
+            original = self.post_record("actions", action)["action"]
+            saved = self.post_record("actions", dict(action, target="page:friendly"))
+            self.assertEqual([a["id"] for a in saved["actions"]], [original["id"]])
+            self.post_record("actions", dict(action, peers=["new/tool"]), 400)
+            self.post_record("actions", dict(action, peers=["page:outside", "outside"]), 400)
+            body = dict(relation="supersedes", repos=["old/tool", "other"], subject="old/tool",
+                        target="other", rationale="First")
+            first = self.post_record("comparisons", body)["comparison"]
+            for target in ("New/Tool", "page:friendly", "friendly"):
+                edited = dict(body, repos=[target, "page:other"], subject=target, target="page:other")
+                saved = self.post_record("comparisons", edited)
+                self.assertEqual([c["id"] for c in saved["comparisons"]], [first["id"]])
+                self.assertEqual(saved["comparison"]["repos"], edited["repos"])
+            for pair in (["old/tool", "new/tool"], ["page:outside", "outside"], ["friendly", "old/tool"]):
+                self.post_record("comparisons", dict(repos=pair, relation="complements", rationale="why"), 400)
+
+    def test_edit_collisions_restore_conflicts_and_reopening_an_action(self):
+        first = dict(repos=["a", "b"], relation="complements", rationale="first")
+        a = self.post_record("comparisons", first)["comparison"]
+        b = self.post_record("comparisons", dict(first, repos=["a", "c"]))["comparison"]
+        changed = self.post_record("comparisons", dict(first, id=b["id"], rationale="second"))
+        self.assertEqual([c["id"] for c in changed["comparisons"]], [b["id"]])
+        self.post_record("comparisons", dict(a, restore=True), 409)
+        self.assertEqual(self.studio.state()["comparisons"][0]["rationale"], "second")
+        self.post_record("comparisons/delete", b)
+        restored = self.post_record("comparisons", dict(a, restore=True))["comparison"]
+        self.assertEqual(restored["created_at"], a["created_at"])
+        self.post_record("comparisons", dict(a, restore=True, repos=["c", "d"]), 409)
+
+        body = dict(intent="send_to_review_queue", target="owner/tool", note="first")
+        old = self.post_record("actions", body)["action"]
+        self.post_record("actions/update", dict(id=old["id"], status="done"))
+        newer = self.post_record("actions", dict(body, note="second"))["action"]
+        self.post_record("actions/update", dict(id=old["id"], status="open"), 409)
+        self.post_record("actions/update", dict(id=old["id"], delete=True))
+        self.post_record("actions", dict(old, restore=True), 409)
+        self.assertEqual(self.studio.state()["actions"], [newer])
+        self.post_record("actions/update", dict(id=newer["id"], delete=True))
+        self.assertEqual(self.post_record("actions", dict(old, restore=True))["action"]["created_at"], old["created_at"])
+        self.post_record("actions", dict(body, created_at="invalid"), 400)
+        self.post_record("comparisons", dict(first, restore="yes"), 400)
+
+    def test_credentialed_urls_never_reach_agent(self):
+        with patch.object(self.server.RequestHandlerClass.agent, "file_handoff") as handoff:
+            result = self.post_record("actions", dict(intent="adoption_spike", target="a/b", file_with_agent=True,
+                                                     url="https://example:fixture@example.org/item"), 400)
+            self.assertIn("credentials", result["error"])
+            handoff.assert_not_called()
+
+    def test_corrupt_state_is_readable_but_all_writes_fail_closed(self):
+        path = Path(self.studio.state_path)
+        studio = self.studio
+        before = set(os.listdir(self.ideas))
+        for raw in ("{", "[]", '{"actions":null}', '{"comparisons":{}}',
+                    '{"actions":[null,{}],"comparisons":[{"repos":[1]}]}'):
+            path.write_text(raw)
+            self.assertEqual(self.call("GET", "/")[0], 200)
+            self.assertFalse(studio.data()["actions"])
+            self.assertFalse(studio.data()["comparisons"])
+            for operation, args in (
+                (studio.save_state, ({},)), (studio.save_check, ({},)),
+                (studio.create_idea, ("Fresh idea", "", "")), (studio.remove_idea, ("unknown",)),
+                (studio.upsert_action, (dict(intent="adoption_spike", target="a/b"),)),
+                (studio.update_action, (dict(id="missing", delete=True),)),
+                (studio.upsert_comparison, (dict(repos=["a", "b"], relation="complements", rationale="pair"),)),
+                (studio.delete_comparison, (dict(id="missing"),))):
+                with self.subTest(raw=raw, operation=operation.__name__):
+                    with self.assertRaises(self.module.StudioError) as caught:
+                        operation(*args)
+                    self.assertEqual(caught.exception.status, 500)
+                    self.assertEqual(path.read_text(), raw)
+            self.assertEqual(set(os.listdir(self.ideas)), before)
+
+    def test_legacy_explanations_and_saved_repo_by_upstream_url(self):
+        self.assertTrue(self.studio.data()["finds"]["2026-12-09"][0]["why_enriched"])
+        listing = os.path.join(self.root, "example.txt")
+        write(listing, "[REPO] owner/tool | score:85\n  Why it matters: fit (score 85.00, PLUGIN/SKILL)\n")
+        self.assertFalse(self.module.parse_repo_list(listing)[1][0]["why_enriched"])
+        write(os.path.join(self.library, "friendly.md"), '---\ntitle: Friendly\nupstream_url: "https://github.com/Far/Tool"\n---\n')
+        write(os.path.join(self.library, "far-tool.md"), "---\ntitle: Different\n---\n")
+        self.studio.upsert_comparison(dict(repos=["far/tool", "owner/repo1"], relation="complements", rationale="Pair"))
+        with patch.object(self.module, "LIBRARY_LOADED", 0):
+            self.assertIn("friendly", [p["slug"] for p in self.studio.data()["library"]])
 
     def test_saved_pages_remain_available_beyond_the_library_window(self):
         write(os.path.join(self.library, "outside.md"), "---\ntitle: Outside\n---\nPage\n")

@@ -12,11 +12,12 @@ const history = {
 };
 const record = (name, marks) => ({name, verdict: null, want: false, tried: false, known: false, note: '', deferral: null, at: '', ...marks});
 // With an api, changes are really sent to it; without one, saving does nothing.
-function app(finds = history, {api, marks = {}, library = [], renamedAliases = {}} = {}) {
+function app(finds = history, {api, marks = {}, library = [], renamedAliases = {}, deferredSignals = {}} = {}) {
   const window = {GR_ICONS: {}, addEventListener() {}, GR_DATA: {finds, today: latest, runs: [{}],
     refreshes: [], duplicates: [], score: {}, interests: [], ideas: [], library: [], libraryTotal: 0,
     settings: {sources: [], demandSources: [], learning: {}}}};
   window.GR_DATA.library = library;
+  window.GR_DATA.deferredSignals = deferredSignals;
   window.GR_DATA.renamedAliases = renamedAliases;
   window.GR_DATA.marks = Object.fromEntries(Object.entries(marks).map(([name, m]) => [name, record(name, m)]));
   const toasts = [];
@@ -480,6 +481,37 @@ const five = {[latest]: ['a/1', 'b/2', 'c/3', 'd/4', 'e/5'].map((name, i) => row
 (async () => {
   const settle = () => new Promise(resolve => setImmediate(resolve));
   {
+    const marks = Object.fromEntries(Array.from({length: 30}, (_, k) => ['other/' + k, {known: true}]));
+    marks['old/tool'] = {deferral: {on_activity: 'any_push', updated_at: first}};
+    const a = app({}, {marks, renamedAliases: {'new/tool': ['old/tool']},
+      deferredSignals: {'old/tool': {}, 'new/tool': {signal_pushed_at: latest}}});
+    a.open('view=deferred');
+    assert.deepEqual(names(a), ['new/tool']);
+    assert.match(a.html, /Due for review/);
+    assert.equal(a.repo('old/tool'), undefined);
+    assert.equal(a.repo('new/tool'), undefined);
+    a.go('activity', 'marks');
+    assert.equal((a.html.match(/class="row dense"/g) || []).length, 30);
+    assert.match(a.html, /Show all 31/);
+    a.open();
+    a.ACT['marks-all']();
+    a.go('activity', 'marks');
+    assert.equal((a.html.match(/class="row dense"/g) || []).length, 31);
+    assert.match(a.html, /Show first 30/);
+  }
+  {
+    const a = app({}, {library: [
+      {slug: 'mine', title: 'Mine', desc: 'Written by hand', tags: []},
+      {slug: 'auto', title: 'Auto', desc: 'From metadata', summary_source: 'metadata', tags: []},
+      {slug: 'model', title: 'Model', desc: 'Model text', summary_source: 'local', has_research: true, tags: []}
+    ]});
+    a.openCompare(['mine', 'auto', 'model']);
+    assert.match(a.modal, /Written by hand<div><span [^>]+data-provenance="human_curated"/);
+    assert.match(a.modal, /From metadata<div><span [^>]+data-provenance="upstream_fact"/);
+    assert.match(a.modal, /Model text<div><span [^>]+data-provenance="llm_derived"/);
+    assert.match(a.modal, /Pinned Research appendix<div><span [^>]+data-provenance="llm_derived"/);
+  }
+  {
     const writes = [];
     const watch = {until: '2026-04-10', on_activity: 'any_push', reason: 'wait', baseline_pushed_at: first,
       baseline_activity_changed_at: null};
@@ -507,6 +539,9 @@ const five = {[latest]: ['a/1', 'b/2', 'c/3', 'd/4', 'e/5'].map((name, i) => row
     page.window.GR_DATA.now = latest;
     page.repo('a/tool').signal_pushed_at = middle;
     page.open('view=queue');
+    assert.deepEqual(names(page), ['b/other']);
+    page.repo('a/tool').signal_pushed_at = '2026-04-04';
+    page.open('view=queue');
     assert.match(page.html, /Due for review/);
     assert.ok(page.notifications().some(n => n.href === '#/today?view=deferred'));
     page.undoLast();
@@ -517,7 +552,18 @@ const five = {[latest]: ['a/1', 'b/2', 'c/3', 'd/4', 'e/5'].map((name, i) => row
     assert.equal(page.evaluateDeferral(fallback, {pushed: middle}).state, 'active');
     assert.equal(page.evaluateDeferral(fallback, {signal_pushed_at: latest + 'T19:00:00Z'}).state, 'active');
     assert.equal(page.evaluateDeferral({...fallback, on_activity: 'substantive_update'},
-      {weekly_activity: {activity_kind: 'substantive_update', recorded_at: '2026-04-04'}}).state, 'due');
+      {weekly_activity: {activity_kind: 'substantive_update', recorded_at: '2026-04-04'}}).state, 'active');
+    const weekly = {activity_kind: 'substantive_update', pushed_at: '2026-12-22', recorded_at: '2026-12-27'};
+    const daily = {activity_kind: 'substantive_update', activity_changed_at: '2026-12-23', weekly_activity: weekly};
+    for (const start of ['2026-12-24', '2026-12-28']) {
+      const saved = {on_activity: 'substantive_update', baseline_pushed_at: weekly.pushed_at,
+        baseline_activity_changed_at: daily.activity_changed_at, updated_at: start};
+      assert.equal(page.evaluateDeferral(saved, daily).state, 'active');
+      const fresh = {...weekly, pushed_at: '2026-12-29'};
+      assert.equal(page.evaluateDeferral(saved, {...daily, weekly_activity: fresh}).state, 'active');
+      assert.equal(page.evaluateDeferral(saved, {weekly_activity: fresh}).state, 'due');
+      assert.equal(page.evaluateDeferral({...saved, on_activity: 'any_push'}, {pushed: '2026-12-24'}).state, 'active');
+    }
 
     writes.length = 0;
     const renamedAliases = {'a/tool': ['old/tool']};
@@ -530,7 +576,7 @@ const five = {[latest]: ['a/1', 'b/2', 'c/3', 'd/4', 'e/5'].map((name, i) => row
     moved.undoLast();
     await settle();
     assert.deepEqual(writes.map(w => w.name), ['a/tool', 'old/tool', 'old/tool', 'a/tool']);
-    assert.equal(writes[2].deferral.created_at, undefined);
+    assert.equal(writes[2].deferral.created_at, first);
     assert.equal(moved.marks('old/tool').deferral.reason, 'wait');
     assert.equal(moved.S.marks['a/tool'], undefined);
     moved.window.GR_DATA.comparisons = [

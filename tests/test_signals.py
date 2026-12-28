@@ -18,6 +18,10 @@ from urllib.error import HTTPError
 from urllib.request import Request
 
 
+TESTS_DIR = str(Path(__file__).resolve().parent)
+if TESTS_DIR not in sys.path:
+    sys.path.insert(0, TESTS_DIR)
+
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 spec = importlib.util.spec_from_file_location("signals_cli", SCRIPTS / "gitradar-signals.py")
 cli = importlib.util.module_from_spec(spec)
@@ -812,10 +816,28 @@ class EnrichmentTests(unittest.TestCase):
             self.invoke("--dry-run")
         self.assertEqual(before, {p: p.read_bytes() for p in self.data.iterdir()})
 
+    def test_watch_follows_renames_and_settlement_on_sibling_names(self):
+        radar = cli.load_radar(str(self.settings), "weekly")
+        radar.set_outcome_deferral("old/tool", {}, now="2026-01-01")
+        moved = dict(lineage_kind="renamed_or_transferred", canonical_repo="new/tool")
+        rows = {"old/tool": moved, "other/tool": moved, "new/tool": {"pushed_at": "2026-01-02"}}
+        self.assertEqual(set(cli.select_targets(radar, [], rows, 0)[0]), {"new/tool"})
+        with patch.object(cli.signals, "read_repo_signals_map", return_value=rows), patch("builtins.print") as output:
+            cli.report_due(radar)
+            output.assert_called_once_with("Due deferrals: 1 (new/tool)")
+            output.reset_mock()
+            radar.set_outcome_state("other/tool", "already-known", True)
+            self.assertFalse(cli.select_targets(radar, [], rows, 0)[0])
+            cli.report_due(radar)
+            radar.set_outcome_state("other/tool", "already-known", False)
+            radar.set_verdict("new/tool", "useful")
+            cli.report_due(radar)
+            output.assert_not_called()
+
     def test_watch_polling_and_due_summary_do_not_invent_weekly_activity(self):
         radar = cli.load_radar(str(self.settings), "daily")
         for name in ("a/b", "a/c", "a/d", "a/e", "a/f"):
-            radar.set_outcome_deferral(name, {"baseline_pushed_at": "2025-12-30"})
+            radar.set_outcome_deferral(name, {"baseline_pushed_at": "2025-12-30"}, now="2025-12-31")
         radar.set_verdict("a/e", "useful")
         radar.set_outcome_state("a/f", "already-known", True)
         previous = {"a/b": {"vitality_stale": False}, "a/c": {"vitality_stale": True}}
