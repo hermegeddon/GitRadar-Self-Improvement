@@ -107,7 +107,6 @@ function ideaBrief(i) {
       <section class="section"><label class="field">Your notes<textarea class="input" id="idea-notes" data-input="idea-notes" data-id="${i.id}" rows="7" placeholder="What you think, what changed, what to test">${esc(notes)}</textarea><span class="help">Saved as you type. Searchable.</span></label></section></aside></div>`;
 }
 INP['idea-notes'] = el => { ideaState(el.dataset.id).notes = el.value; save(); };
-function evidenceTarget(e) { return e.page ? 'page:' + e.page : e.name; }
 function evName(e) {
   const r = e.kind === 'repo' ? compareRecord(evidenceTarget(e)) : null;
   if (r) return `<a href="${repoHref(recordId(r))}" data-peek="${attr(recordId(r))}">${esc(e.name)}</a>`;

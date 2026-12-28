@@ -482,6 +482,9 @@ function ideasOrdered() {
 }
 function ideaRank(id) { return ideasOrdered().findIndex(i => i.id === id) + 1; }
 function ideaStatus(i) { return (S.ideas[i.id] && S.ideas[i.id].status) || i.status || 'exploring'; }
+function evidenceTarget(e) { return e.page ? 'page:' + e.page : e.name; }
+function evidenceKey(e) { return canonicalCompareKey(evidenceTarget(e)); }
+function recordEvidenceKey(r) { return canonicalCompareKey(r.noRepo ? 'page:' + r.libSlugs[0] : recordId(r)); }
 function ideaEvidence(i) {
   const st = S.ideas[i.id] || {};
   return (i.evidence || []).concat((st.added || []).map(a => ({...a, added: true})));

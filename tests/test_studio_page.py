@@ -482,9 +482,15 @@ class PageTests(StudioCase):
         self.assertIn("notes-a details", self.browser.drawn(tab))
         add = """$('[data-act="add-idea"]').click(); $('[data-act="idea-add"]').click()"""
         self.browser.evaluate(tab, add)
+        self.assertIn("In your ideas:", self.browser.evaluate(tab, "$('main').innerText"))
         self.browser.evaluate(tab, "location.hash = '#/library/page/notes-b'")
         self.wait_js(tab, """$('[data-act="add-idea"][data-name="notes-b"]')""")
-        self.browser.evaluate(tab, add)
+        self.assertNotIn("In your ideas:", self.browser.evaluate(tab, "$('main').innerText"))
+        self.browser.evaluate(tab, """$('[data-act="route-repo"]').click();
+            $('#route-idea').value = ideasOrdered()[0].id; $('[form="route-form"]').click()""")
+        self.wait_js(tab, "D.actions.some(a => a.intent === 'adoption_spike' && a.target === 'notes-b')")
+        pages = self.browser.evaluate(tab, "ideaState(ideasOrdered()[0].id).added.map(e => e.page)")
+        self.assertEqual(pages, ["notes-a", "notes-b"])
         self.browser.evaluate(tab, "location.hash = '#/ideas/' + ideasOrdered()[0].id + '/evidence'")
         self.wait_js(tab, """$('.ev-item a[data-peek="notes-b"]')""")
         links = self.browser.evaluate(tab, """$$('.ev-item a').filter(a => a.textContent === 'Notes').map(a => a.hash)""")

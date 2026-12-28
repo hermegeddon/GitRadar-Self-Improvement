@@ -319,7 +319,8 @@ function findPane(row, total) {
   const f = {...repo(name), ...row};
   const text = repoText(f);
   const hits = interestHits(text); const ideas = ideaMatches(text); const slug = mainSlug(f);
-  const inIdeas = allIdeas().filter(i => ideaEvidence(i).some(e => repoKey(e.name) === repoKey(name)));
+  const key = canonicalCompareKey(name);
+  const inIdeas = allIdeas().filter(i => ideaEvidence(i).some(e => e.kind === 'repo' && evidenceKey(e) === key));
   return `<div class="pane-head"><div class="muted small">Find ${row.pos} of ${total} · First seen ${fdate(row.first)}${stackPoints(row) ? ' · ' + stackPoints(row) : ''}</div>
     ${Number.isFinite(row.original_score) ? `<div class="small ink2">Rescored with the current stack at scan time · saved score ${row.original_score.toFixed(2)}</div>` : ''}
     <h1 style="margin:2px 0 6px">${esc(f.full_name)}</h1>

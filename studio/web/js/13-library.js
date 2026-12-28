@@ -114,7 +114,9 @@ function repoPage(name) {
 function repoDetail(r, p, twin) {
   const name = r.full_name;
   const id = recordId(r);
-  const cols = inCollections('repo', id); const ideas = allIdeas().filter(i => ideaEvidence(i).some(e => repoKey(e.name) === repoKey(name)));
+  const cols = inCollections('repo', id);
+  const key = recordEvidenceKey(r);
+  const ideas = allIdeas().filter(i => ideaEvidence(i).some(e => e.kind === 'repo' && evidenceKey(e) === key));
   const tags = p ? pageTags(p) : [];
   const merged = p ? ((S.lib[p.slug] || {}).mergedFrom || []).concat(p.merged_from || []) : [];
   return `<div class="page"><div class="page-head"><div class="titles"><h1>${esc(name)}</h1><p class="sub">${esc(r.description || (p && p.desc) || 'No description.')}</p></div>

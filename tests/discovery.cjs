@@ -57,7 +57,7 @@ function app(finds = history, {api, marks = {}, library = [], renamedAliases = {
         document.querySelector = s => s === 'input[name=idea]:checked' ? {value:id} : s === '#rel-pick' ? {value:'build'} : null;
         try { ACT['idea-add'](); } finally { document.querySelector = query; }
       },
-      UNDO, evName, ideaMap, mapOpen, markedOrWatchedRepo, deferredRows, deferralOf,
+      UNDO, evName, ideaMap, mapOpen, addSpike, compareRecord, markedOrWatchedRepo, deferredRows, deferralOf,
       repo, repoHref, repoItemKey, inCollections, collectionPage, searchAll, SEARCH_UI, LIB_UI,
       openCompare, openCollectPicker, agentActs, peekHtml, ACT, CHG, INP, S, placeCount, VIEWS,
       window, effectiveEffects, setEffects, arrangement, queueCount})`, ctx);
@@ -109,6 +109,39 @@ const names = a => Array.from(a.html.matchAll(/data-act="today-sel" data-name="(
     assert.equal(map.split(`data-name="${target}"`).length - 1, 2); // Both the dot and the list item.
     assert.equal(a.mapOpen({dataset: {name: target}}), item.page);
   }
+}
+{
+  const library = ['notes-a', 'notes-b'].map(slug => ({slug, title: 'Notes', tags: []}));
+  const a = app(history, {library});
+  a.window.GR_DATA.ideas.push({id: 'demo', title: 'Demo'});
+  const spike = slug => a.addSpike(a.compareRecord(slug), {idea_id: 'demo'});
+  spike('notes-a');
+  a.go('library', 'page', 'notes-a');
+  assert.match(a.html, /In your ideas:/);
+  a.go('library', 'page', 'notes-b');
+  assert.doesNotMatch(a.html, /In your ideas:/);
+  spike('notes-b');
+  spike('notes-a');
+  assert.deepEqual(Array.from(a.S.ideas.demo.added, e => e.page), ['notes-a', 'notes-b']);
+  const facts = a.agentContext({kind: 'idea', id: 'demo'}).idea;
+  assert.deepEqual(Array.from(facts.evidence, e => e.page), ['notes-a', 'notes-b']);
+}
+{
+  const a = app({[latest]: [row('new/tool')]}, {renamedAliases: {'new/tool': ['old/tool']}});
+  a.window.GR_DATA.ideas.push({id: 'demo', title: 'Demo'},
+    {id: 'memo', title: 'Memo', evidence: [{kind: 'note', name: 'new/tool'}]});
+  a.go('library', 'repo', 'new', 'tool');
+  assert.doesNotMatch(a.html, /In your ideas:/);
+  a.open();
+  assert.doesNotMatch(a.html, /Already added to:/);
+  for (const name of ['old/tool', 'new/tool', 'OLD/TOOL']) a.addSpike(row(name), {idea_id: 'demo'});
+  const facts = a.agentContext({kind: 'idea', id: 'demo'}).idea;
+  assert.deepEqual(Array.from(facts.evidence, e => e.name), ['old/tool']);
+  assert.ok(!('page' in facts.evidence[0]));
+  a.go('library', 'repo', 'new', 'tool');
+  assert.match(a.html, /In your ideas: <a href="#\/ideas\/demo\/evidence">Demo<\/a>\./);
+  a.open();
+  assert.match(a.html, /Already added to: <a href="#\/ideas\/demo\/evidence">Demo<\/a>\./);
 }
 for (const target of ['old/tool', 'new/tool']) {
   const marks = {[target]: {deferral: {on_activity: 'any_push', updated_at: first}}};

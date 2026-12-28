@@ -289,8 +289,10 @@ function addSpike(r, action) {
   if (!i) return;
   const st = ideaState(i.id);
   st.added ||= [];
-  if (!st.added.some(a => a.name === r.full_name)) {
+  const key = recordEvidenceKey(r);
+  if (!st.added.some(a => evidenceKey(a) === key)) {
     st.added.push({id: 'add-' + uid(), rel: 'build', name: r.full_name, kind: 'repo', stars: r.stars,
+      ...(r.noRepo ? {page: r.libSlugs[0]} : {}),
       why: r.description || '', source: 'Added by you from an adoption spike', link: action.url});
   }
   const text = action.note || 'Try ' + r.full_name;
@@ -572,11 +574,11 @@ function openIdeaPicker(names) {
     closeModal();
     const st = ideaState(id);
     const before = (st.added || []).slice();
-    const seen = new Set(before.map(a => canonicalCompareKey(evidenceTarget(a))));
+    const seen = new Set(before.map(evidenceKey));
     const resolved = names.map(compareRecord).filter(Boolean);
     const toAdd = [];
     for (const r of resolved) {
-      const key = canonicalCompareKey(r.noRepo ? 'page:' + r.libSlugs[0] : recordId(r));
+      const key = recordEvidenceKey(r);
       if (seen.has(key)) continue;
       seen.add(key);
       toAdd.push(r);

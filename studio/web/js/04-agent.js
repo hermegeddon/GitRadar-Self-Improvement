@@ -91,7 +91,8 @@ function agentContext(s) {
   };
   const ideaFacts = i => i && {title: i.title, direction: i.direction, pitch: i.pitch, problem: i.problem, mvp: i.mvp,
     competition: i.competition, risk: i.risk, gonogo: i.gonogo, status: ideaStatus(i), rank: ideaRank(i.id),
-    steps: ideaTasks(i).map(t => ({text: t.text, done: t.done})), evidence: ideaEvidence(i).slice(0, 40).map(e => ({rel: e.rel, name: e.name, why: e.why}))};
+    steps: ideaTasks(i).map(t => ({text: t.text, done: t.done})),
+    evidence: ideaEvidence(i).slice(0, 40).map(e => ({rel: e.rel, name: e.name, why: e.why, ...(e.page ? {page: e.page} : {})}))};
   const base = {today: D.today};
   if (s.kind === 'repo') return Object.assign(base, {repo: pick(s.id)});
   if (s.kind === 'repos') return Object.assign(base, {repos: s.ids.map(pick)});
