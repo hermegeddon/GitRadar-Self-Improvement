@@ -735,7 +735,12 @@ class ServerTests(StudioCase):
         first = dict(repos=["a", "b"], relation="complements", rationale="first")
         a = self.post_record("comparisons", first)["comparison"]
         b = self.post_record("comparisons", dict(first, repos=["a", "c"]))["comparison"]
-        changed = self.post_record("comparisons", dict(first, id=b["id"], rationale="second"))
+        edit = dict(first, id=b["id"], rationale="second")
+        before = Path(self.studio.state_path).read_bytes()
+        self.post_record("comparisons", edit, 409)
+        self.post_record("comparisons", dict(edit, overwrite="yes"), 400)
+        self.assertEqual(Path(self.studio.state_path).read_bytes(), before)
+        changed = self.post_record("comparisons", dict(edit, overwrite=True))
         self.assertEqual([c["id"] for c in changed["comparisons"]], [b["id"]])
         self.post_record("comparisons", dict(a, restore=True), 409)
         self.assertEqual(self.studio.state()["comparisons"][0]["rationale"], "second")
@@ -756,6 +761,19 @@ class ServerTests(StudioCase):
         self.assertEqual(self.post_record("actions", dict(old, restore=True))["action"]["created_at"], old["created_at"])
         self.post_record("actions", dict(body, created_at="invalid"), 400)
         self.post_record("comparisons", dict(first, restore="yes"), 400)
+
+    def test_action_edit_needs_explicit_overwrite_on_collision(self):
+        body = dict(intent="adoption_spike", target="owner/one", note="first")
+        a = self.post_record("actions", body)["action"]
+        b = self.post_record("actions", dict(body, target="owner/two"))["action"]
+        edit = dict(body, id=b["id"], note="second")
+        self.post_record("actions", edit, 409)
+        self.post_record("actions", dict(edit, overwrite="yes"), 400)
+        self.assertEqual(self.studio.state()["actions"], [b, a])
+        result = self.post_record("actions", dict(edit, overwrite=True))
+        self.assertEqual(result["actions"], [result["action"]])
+        self.assertEqual(result["action"]["id"], b["id"])
+        self.assertEqual(result["action"]["note"], "second")
 
     def test_credentialed_urls_never_reach_agent(self):
         with patch.object(self.server.RequestHandlerClass.agent, "file_handoff") as handoff:

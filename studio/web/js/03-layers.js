@@ -330,7 +330,16 @@ function provBadge(kind) {
 function comparisonRows(rs) {
   const fact = 'upstream_fact', model = 'llm_derived', human = 'human_curated';
   const prose = r => !r.summary_source ? human : r.summary_source === 'metadata' ? fact : model;
-  const why = r => r.libraryWhy ? prose(r) : (r.why_enriched || r.judge_model) && r.why ? model : fact;
+  const description = r => {
+    if (!r.description || r.unresolved) return null;
+    return r.descriptionFromPage || r.noRepo ? prose(r) : fact;
+  };
+  const why = r => {
+    if (r.unresolved) return null;
+    if (r.libraryWhy) return prose(r);
+    if (r.why) return r.why_enriched || r.judge_model ? model : fact;
+    return interestHits(repoText(r)).length ? fact : null;
+  };
   const summary = r => [r.has_research ? 'Pinned Research appendix' : '', r.hook, r.doubt, r.saturated ? 'Saturated' : '', r.execution_doubt ? 'Execution doubt' : '']
     .filter(Boolean).join(' · ');
   const credibility = r => [
@@ -339,7 +348,7 @@ function comparisonRows(rs) {
     r.test_count != null ? plural(r.test_count, 'test') : '', r.commit_count != null ? plural(r.commit_count, 'commit') : ''
   ].filter(Boolean).join(' · ');
   const rows = [
-    ['What it is', r => r.description || 'No description', r => r.descriptionFromPage || r.noRepo ? prose(r) : fact],
+    ['What it is', r => r.description || 'No description', description],
     ['Vitality', r => vitality(r) + (r.vitality_stale ? ' (stale)' : '')],
     ['Readiness & relevance', r => `Readiness ${r.readiness_score ?? 'unknown'} · Relevance ${r.relevance_score ?? 'unknown'}`],
     ['Platform fit', r => r.platform_fit], ['Buy-in', r => r.buy_in],
@@ -365,12 +374,16 @@ function comparisonRows(rs) {
     ['Your note', r => r.noRepo ? EMPTY : marksOf(r.full_name).note || EMPTY, human]
   ];
   return rows.map(([label, read, source = fact]) => {
-    const kinds = rs.map(r => typeof source === 'function' ? source(r) : source);
+    const kinds = rs.map(r => {
+      const rawKind = typeof source === 'function' ? source(r) : source;
+      const personal = rawKind === human && !r.noRepo && label.startsWith('Your ');
+      return r.unresolved && !personal ? null : rawKind;
+    });
     const values = rs.map(r => read(r) || 'unknown');
     const same = values.every((v, i) => v === values[0] && kinds[i] === kinds[0]);
-    return `<tr class="${same ? 'same' : ''}"><th>${esc(label)}<div>${[...new Set(kinds)].map(provBadge).join('')}</div>
+    return `<tr class="${same ? 'same' : ''}"><th>${esc(label)}<div>${[...new Set(kinds.filter(Boolean))].map(provBadge).join('')}</div>
       ${same ? '<div class="small muted">Same for all</div>' : ''}</th>
-      ${values.map((v, i) => `<td>${esc(v)}<div>${provBadge(kinds[i])}</div></td>`).join('')}</tr>`;
+      ${values.map((v, i) => `<td>${esc(v)}${kinds[i] ? `<div>${provBadge(kinds[i])}</div>` : ''}</td>`).join('')}</tr>`;
   }).join('');
 }
 function savedTradeoffs(id, names = null) {
@@ -409,7 +422,14 @@ function comparisonForm(names, edit = {}) {
     <div id="cmp-preference" ${relation === 'competes_with' ? '' : 'hidden'}><label class="field">Preferred pick<select class="input" id="cmp-winner">
       <option value="">No preference</option>${options(edit.winner)}</select></label></div></div>
     <label class="field">Rationale<textarea id="cmp-rationale" required maxlength="2000" class="input">${esc(edit.rationale)}</textarea></label>
+    <div id="cmp-conflict" role="alert" hidden><p class="note warn">Another saved rationale already covers this relation. Click Replace existing rationale to overwrite it.</p></div>
     <button type="submit" class="btn primary">Save rationale</button></form>`;
+}
+function comparisonOverwrite(form, armed) {
+  if (armed) form.dataset.overwrite = '1';
+  else delete form.dataset.overwrite;
+  $('#cmp-conflict', form).hidden = !armed;
+  $('button[type="submit"]', form).textContent = armed ? 'Replace existing rationale' : 'Save rationale';
 }
 CHG['cmp-relation'] = el => {
   $('#cmp-direction').hidden = el.value !== 'supersedes';
@@ -458,6 +478,9 @@ function openCompare(names, edit = null, opts = {}) {
   const el = openModal(html, {cls: 'dialog wide', label: 'Compare repos', name: 'compare', onClose: rememberDraft});
   el.addEventListener('change', e => {
     if (e.target.id === 'cmp-diff') $$('.compare tr.same', el).forEach(row => { row.hidden = e.target.checked; });
+    if (['cmp-relation', 'cmp-subject', 'cmp-target', 'cmp-winner'].includes(e.target.id)) {
+      comparisonOverwrite(e.target.form, false);
+    }
   });
   function refreshSaved(res) {
     D.comparisons = res.comparisons;
@@ -486,12 +509,20 @@ function openCompare(names, edit = null, opts = {}) {
   };
   SUB['cmp-save'] = async form => {
     const body = {repos: names, ...comparisonInput(form)};
+    if (form.dataset.overwrite === '1') body.overwrite = true;
+    const controls = $$('select, button', form);
+    controls.forEach(control => { control.disabled = true; });
     try {
       refreshSaved(await api('POST', '/api/comparisons', body));
       if (!edit || comparisonDrafts.get(draftKey)?.id === body.id) comparisonDrafts.delete(draftKey);
       form.outerHTML = comparisonForm(names, comparisonDrafts.get(draftKey));
       $('#cmp-saved', el)?.scrollIntoView({block: 'nearest'});
-    } catch (e) { toast(e.message, null); }
+    } catch (e) {
+      if (body.id && e.status === 409) comparisonOverwrite(form, true);
+      else toast(e.message, null);
+    } finally {
+      controls.forEach(control => { control.disabled = false; });
+    }
   };
   ACT['cmp-open'] = a => { closeModal(true); go(a.dataset.to); };
   ACT['cmp-ask'] = () => { closeModal(true); AGENT.scope = {kind: 'repos', ids: names}; toggleAgent(true); };

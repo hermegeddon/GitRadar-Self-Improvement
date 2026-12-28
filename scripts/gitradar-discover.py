@@ -2366,19 +2366,23 @@ def evaluate_deferral(deferral, *, today=None, pushed_at=None, activity_kind=Non
     today_str = (today or datetime.now(timezone.utc).date().isoformat())[:10]
     # A first enrichment can report activity from before the watch began.
     start = deferral.get("updated_at") or deferral.get("created_at")
-    push_ref = _later_stamp(deferral.get("baseline_pushed_at"), start)
+    base_pushed = deferral.get("baseline_pushed_at")
+    push_ref = _later_stamp(base_pushed, start)
     act_ref = _later_stamp(deferral.get("baseline_activity_changed_at"), start)
+    # A late poll can first see an older push. An unchanged push still allows metadata edits.
+    fresh_push = _newer_stamp(pushed_at, push_ref)
+    activity_is_post_watch = _newer_stamp(activity_changed_at, act_ref) and (
+        fresh_push or not pushed_at or (bool(base_pushed) and not _newer_stamp(pushed_at, base_pushed)))
     weekly = weekly_activity if isinstance(weekly_activity, dict) else {}
     reasons = []
     if deferral.get("until") and today_str >= deferral["until"]:
         reasons.append("date_reached")
     trigger = deferral.get("on_activity")
     if trigger == "any_push":
-        if (_newer_stamp(pushed_at, push_ref) or _newer_stamp(activity_changed_at, act_ref)
-                or _newer_stamp(weekly.get("pushed_at"), push_ref)):
+        if fresh_push or activity_is_post_watch or _newer_stamp(weekly.get("pushed_at"), push_ref):
             reasons.append("new_activity")
     elif trigger == "substantive_update":
-        daily_due = activity_kind == trigger and _newer_stamp(activity_changed_at, act_ref)
+        daily_due = activity_kind == trigger and activity_is_post_watch
         # Weekly collection can copy a sticky kind long after the actual update.
         weekly_due = (not activity_changed_at and weekly.get("activity_kind") == trigger
                       and _newer_stamp(weekly.get("pushed_at"), push_ref))

@@ -442,6 +442,43 @@ class PageTests(StudioCase):
         self.wait_js(tab, "!marking && deferralOf('owner/repo1')?.state === 'due'")
         self.assertEqual(self.studio.marks()[name]["deferral"], watch)
 
+    def test_watch_only_repo_can_launch_comparison_and_return_to_its_detail(self):
+        self.radar.set_outcome_deferral("un/listed", {})
+        tab = self.browser.open(f"http://127.0.0.1:{self.port}/#/library/repo/un/listed")
+        self.assertIn("Compare with...", self.browser.drawn(tab))
+        self.browser.evaluate(tab, """$('[data-act="compare-with"]').click()""")
+        self.wait_js(tab, """$('input[name=cw][value="owner/repo1"]')""")
+        self.browser.evaluate(tab, """$('input[name=cw][value="owner/repo1"]').click(); $('[data-act="cw-go"]').click()""")
+        self.wait_js(tab, """$('.compare a[href="#/library/repo/un/listed"]')""")
+        self.assertIn("Compare 2 repos", self.browser.evaluate(tab, "LAYER.modal.el.innerText"))
+        self.browser.evaluate(tab, """$('.compare a[href="#/library/repo/un/listed"]').click()""")
+        self.wait_js(tab, """!$('.compare') && !repo('un/listed') && $('main h1').textContent === 'un/listed'""")
+
+    def test_conflicting_edit_requires_confirmation_for_the_selected_relation(self):
+        pair = ["owner/repo1", "old/one"]
+        a = self.studio.upsert_comparison(dict(repos=pair, relation="competes_with", rationale="First"))["comparison"]
+        b = self.studio.upsert_comparison(dict(repos=pair, relation="complements", rationale="Second"))["comparison"]
+        tab, _ = self.open_queue()
+        self.browser.evaluate(tab, """openCompare(['owner/repo1', 'old/one']);
+            $('[data-act="cmp-edit"]').click();
+            $('#cmp-relation').value = 'competes_with';
+            $('#cmp-relation').dispatchEvent(new Event('change', {bubbles:true}));
+            $('#cmp-rationale').value = 'Revised'""")
+        save = """$('[data-submit="cmp-save"] button')"""
+        for attempt in range(2):
+            self.browser.evaluate(tab, save + ".click()")
+            self.wait_js(tab, save + ".textContent === 'Replace existing rationale'")
+            self.assertIn("Another saved rationale", self.browser.evaluate(tab, "LAYER.modal.el.innerText"))
+            self.assertEqual(self.studio.state()["comparisons"], [b, a])
+            if attempt == 0:
+                self.browser.evaluate(tab, """$('#cmp-winner').value = 'old/one';
+                    $('#cmp-winner').dispatchEvent(new Event('change', {bubbles:true}))""")
+                self.wait_js(tab, save + ".textContent === 'Save rationale' && $('#cmp-conflict').hidden")
+        self.browser.evaluate(tab, save + ".click()")
+        self.wait_js(tab, "D.comparisons.length === 1")
+        result, = self.studio.state()["comparisons"]
+        self.assertEqual((result["id"], result["rationale"], result["winner"]), (b["id"], "Revised", "old/one"))
+
     def test_compare_provenance_and_saved_direction_survive_reload(self):
         tab, _ = self.open_queue()
         self.browser.evaluate(tab, "openCompare(['owner/repo1', 'old/one'])")

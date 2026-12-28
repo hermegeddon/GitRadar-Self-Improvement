@@ -29,10 +29,11 @@ function app(finds = history, {api, marks = {}, library = [], renamedAliases = {
     toast = (text, undo) => toasts.push({text, undo});
     save = stubApi ? syncMarks : () => {};
     if (stubApi) api = stubApi;
-    let html, href, modal, boxes = [];
+    let html, href, modal, modalChange, boxes = [];
     openModal = content => {
       modal = content;
-      return {addEventListener() {}, querySelectorAll() {return boxes;}};
+      return {addEventListener(type, fn) { if (type === 'change') modalChange = fn; },
+        querySelector() {return null;}, querySelectorAll() {return boxes;}};
     };
     go = hash => href = hash;
     render = () => html = VIEWS.today.render(ROUTE);
@@ -46,6 +47,8 @@ function app(finds = history, {api, marks = {}, library = [], renamedAliases = {
       SYNCED_MARKS, NOTE_DRAFTS, evaluateDeferral, sameAxisValue, changeMarks, comparisonsFor, notifications,
       get href() { return href; }, get html() { return html; }, get sel() { return TODAY_UI.sel; },
       get modal() { return modal; },
+      changeChoice(form, id) { modalChange({target: {form, id}}); },
+      saveComparison(form) { return SUB['cmp-save'](form); },
       chooseCollection(value, checked) { boxes = [{value, checked}]; ACT['col-save'](); },
       repo, repoHref, repoItemKey, inCollections, collectionPage, searchAll, SEARCH_UI, LIB_UI,
       openCompare, openCollectPicker, agentActs, peekHtml, ACT, CHG, INP, S, placeCount, VIEWS,
@@ -483,7 +486,8 @@ const five = {[latest]: ['a/1', 'b/2', 'c/3', 'd/4', 'e/5'].map((name, i) => row
   {
     const marks = {'un/listed': {deferral: {on_activity: 'any_push', updated_at: first, reason: 'Check later'}},
       'note/only': {note: 'Worth keeping'}};
-    const a = app({}, {marks, deferredSignals: {'un/listed': {signal_pushed_at: latest, readiness_score: 73}}});
+    const a = app({[latest]: [row('owner/repo1')]}, {marks,
+      deferredSignals: {'un/listed': {signal_pushed_at: latest, readiness_score: 73}}});
     a.go('library', 'repo', 'Un', 'Listed');
     assert.match(a.html, /your saved marks/);
     assert.match(a.html, /Your marks/);
@@ -492,11 +496,80 @@ const five = {[latest]: ['a/1', 'b/2', 'c/3', 'd/4', 'e/5'].map((name, i) => row
     assert.match(a.html, /Readiness 73/);
     assert.match(a.html, /data-act="defer-repo"/);
     assert.match(a.html, /data-act="route-repo"/);
+    assert.equal(a.repoHref('un/listed'), '#/library/repo/un/listed');
+    a.ACT['compare-with']({dataset: {name: 'un/listed'}});
+    assert.match(a.modal, /Compare un\/listed with/);
+    assert.match(a.modal, /value="owner\/repo1"/);
+    a.openCompare(['un/listed', 'owner/repo1']);
+    assert.match(a.modal, /Compare 2 repos/);
+    assert.match(a.modal, /href="#\/library\/repo\/un\/listed"/);
+    assert.match(a.modal, /Readiness 73/);
     assert.equal(a.repo('un/listed'), undefined);
     a.go('library', 'repo', 'note', 'only');
     assert.match(a.html, /Worth keeping/);
     a.go('library', 'repo', 'never', 'seen');
     assert.match(a.html, /GitRadar has no record/);
+  }
+  {
+    const a = app({[latest]: [row('a/empty'), {...row('b/full'), description: 'Database tools'}]});
+    a.S.interests = [{word: 'database'}];
+    a.openCompare(['a/empty', 'b/full', 'page:absent'], null, {allowStubs: true});
+    assert.match(a.modal, /<td>No description<\/td>/);
+    assert.match(a.modal, /<td>No reason is recorded for it\.<\/td>/);
+    assert.match(a.modal, /<td>Not in current scan window or loaded library\.<\/td>/);
+    assert.match(a.modal, /Database tools<div><span [^>]+data-provenance="upstream_fact"/);
+    assert.match(a.modal, /It matches your interest database\.<div><span [^>]+data-provenance="upstream_fact"/);
+    const stubs = a.modal.split('<tbody>')[1].split('</tbody>')[0].split('</tr>').filter(s => s.trim())
+      .map(tr => tr.split('<td>').at(-1));
+    assert.ok(stubs.includes('unknown</td>'));
+    for (const cell of stubs) assert.doesNotMatch(cell, /data-provenance/);
+  }
+  {
+    const a = app();
+    for (const on_activity of ['any_push', 'substantive_update']) {
+      for (const [baseline_pushed_at, pushed_at, expected] of [
+        [null, '2026-12-20', 'active'], ['2026-12-01', '2026-12-20', 'active'],
+        ['2026-12-20', '2026-12-20', 'due'], [null, '2026-12-25', 'due'], [null, null, 'due']
+      ]) {
+        const watch = {on_activity, baseline_pushed_at, updated_at: '2026-12-24'};
+        const signals = {pushed_at, activity_changed_at: '2026-12-27', activity_kind: 'substantive_update'};
+        assert.equal(a.evaluateDeferral(watch, signals).state, expected);
+      }
+    }
+  }
+  {
+    const requests = [];
+    const api = async (method, path, body) => {
+      requests.push(body);
+      if (!body.overwrite) throw Object.assign(new Error('Conflict'), {status: 409});
+      return {comparisons: [body]};
+    };
+    const a = app(history, {api});
+    a.open();
+    const repos = ['a/old', 'd/new'];
+    const original = {id: 'a', repos, relation: 'complements', rationale: 'First'};
+    const edit = {id: 'b', repos, relation: 'competes_with', rationale: 'Second'};
+    a.window.GR_DATA.comparisons = [original, edit];
+    a.openCompare(repos, edit);
+    assert.match(a.modal, /Another saved rationale already covers this relation/);
+    const warning = {hidden: true}, button = {};
+    const fields = {'#cmp-relation': {value: 'complements'}, '#cmp-rationale': {value: 'Revised'},
+      '#cmp-conflict': warning, 'button[type="submit"]': button};
+    const form = {dataset: {id: 'b'}, querySelector: key => fields[key], querySelectorAll: () => [button]};
+    for (const id of ['cmp-relation', 'cmp-subject', 'cmp-target', 'cmp-winner']) {
+      await a.saveComparison(form);
+      assert.equal(requests.at(-1).overwrite, undefined);
+      assert.equal(warning.hidden, false);
+      assert.equal(button.textContent, 'Replace existing rationale');
+      a.changeChoice(form, id);
+      assert.equal(warning.hidden, true);
+      assert.equal(button.textContent, 'Save rationale');
+    }
+    assert.deepEqual(a.window.GR_DATA.comparisons, [original, edit]);
+    await a.saveComparison(form);
+    await a.saveComparison(form);
+    assert.equal(requests.at(-1).overwrite, true);
+    assert.deepEqual(a.window.GR_DATA.comparisons.map(c => c.id), ['b']);
   }
   {
     const marks = Object.fromEntries(Array.from({length: 30}, (_, k) => ['other/' + k, {known: true}]));
@@ -508,6 +581,8 @@ const five = {[latest]: ['a/1', 'b/2', 'c/3', 'd/4', 'e/5'].map((name, i) => row
     assert.match(a.html, /Due for review/);
     assert.equal(a.repo('old/tool'), undefined);
     assert.equal(a.repo('new/tool'), undefined);
+    a.ACT['compare-with']({dataset: {name: 'old/tool'}});
+    assert.match(a.modal, /Compare new\/tool with/);
     a.go('activity', 'marks');
     assert.equal((a.html.match(/class="row dense"/g) || []).length, 30);
     assert.match(a.html, /Show all 31/);
@@ -519,12 +594,13 @@ const five = {[latest]: ['a/1', 'b/2', 'c/3', 'd/4', 'e/5'].map((name, i) => row
   }
   {
     const a = app({}, {library: [
-      {slug: 'mine', title: 'Mine', desc: 'Written by hand', tags: []},
+      {slug: 'mine', title: 'Mine', desc: 'Written by hand', why: 'My reason', tags: []},
       {slug: 'auto', title: 'Auto', desc: 'From metadata', summary_source: 'metadata', tags: []},
       {slug: 'model', title: 'Model', desc: 'Model text', summary_source: 'local', has_research: true, tags: []}
     ]});
     a.openCompare(['mine', 'auto', 'model']);
     assert.match(a.modal, /Written by hand<div><span [^>]+data-provenance="human_curated"/);
+    assert.match(a.modal, /My reason<div><span [^>]+data-provenance="human_curated"/);
     assert.match(a.modal, /From metadata<div><span [^>]+data-provenance="upstream_fact"/);
     assert.match(a.modal, /Model text<div><span [^>]+data-provenance="llm_derived"/);
     assert.match(a.modal, /Pinned Research appendix<div><span [^>]+data-provenance="llm_derived"/);

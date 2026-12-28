@@ -107,14 +107,7 @@ function libPage(p) {
   return repoDetail(r, p, twin ? PAGES.get(twin.find(s => s !== p.slug)) : null);
 }
 function repoPage(name) {
-  let r = repo(name);
-  if (!r) {
-    const signals = D.deferredSignals?.[repoKey(name)], marks = marksOf(name);
-    if (signals || AXES.some(axis => marks[axis])) {
-      r = {full_name: marks.name || name, description: '', libSlugs: [], findDays: []};
-      if (signals) copySignals(r, signals);
-    }
-  }
+  const r = repo(name) || markedOrWatchedRepo(name);
   if (!r) return `<div class="page"><div class="note">${icon('info')}<div class="grow">GitRadar has no record of ${esc(name)}.</div><a class="btn sm" href="#/library">Back to the library</a></div></div>`;
   return repoDetail(r, null, null);
 }
@@ -158,15 +151,16 @@ ACT['tag-del'] = el => { const p = PAGES.get(el.dataset.slug); const prev = page
 SUB['tag-add'] = f => { const p = PAGES.get(f.dataset.slug); const t = $('#tag-new').value.trim().toLowerCase().replace(/\s+/g, '-'); if (!t) return; const prev = pageTags(p).slice(); if (prev.includes(t)) { toast('That tag is already there', null); return; } doAction(`Added tag ${t}`, () => { pageState(p.slug).tags = prev.concat(t); }, () => { pageState(p.slug).tags = prev; }); setTimeout(() => { const i = $('#tag-new'); if (i) i.focus(); }, 0); };
 ACT['compare-with'] = el => {
   const base = el.dataset.name;
-  const r = repoOrPage(base);
+  const r = compareRecord(base);
   if (!r) return;
   const similar = libraryMatches(r.full_name, r.full_name + ' ' + (r.description || ''));
-  const candidates = similar.map(x => libraryItemId(x.p.slug)).concat(D.finds[D.today].slice(0, 12).map(f => f.full_name));
-  const byKey = new Map(candidates.map(id => [repoItemKey(id), id]));
-  byKey.delete(repoItemKey(base));
+  const today = D.finds[D.today] || [];
+  const candidates = similar.map(x => libraryItemId(x.p.slug)).concat(today.slice(0, 12).map(f => f.full_name));
+  const byKey = new Map(candidates.map(id => [canonicalCompareKey(id), id]));
+  byKey.delete(canonicalCompareKey(base));
   const uniq = [...byKey.values()].slice(0, 14);
   openModal(`<div class="dialog-head"><h2>Compare ${esc(r.full_name)} with...</h2><button class="btn ghost icon" data-act="close" aria-label="Close">${icon('x')}</button></div>
-    <div class="dialog-body"><p class="muted" style="margin-top:0">Pick up to three. Similar library pages are listed first, then today's top finds.</p><div class="picker-list">${uniq.map(x => `<label><input type="checkbox" name="cw" value="${attr(x)}"> ${esc(repoOrPage(x)?.full_name || x)}</label>`).join('')}</div></div>
+    <div class="dialog-body"><p class="muted" style="margin-top:0">Pick up to three. Similar library pages are listed first, then today's top finds.</p><div class="picker-list">${uniq.map(x => `<label><input type="checkbox" name="cw" value="${attr(x)}"> ${esc(compareRecord(x)?.full_name || x)}</label>`).join('')}</div></div>
     <div class="dialog-foot"><button class="btn" data-act="close">Cancel</button><button class="btn primary" data-act="cw-go">Compare</button></div>`, {label: 'Compare with', center: true});
   ACT['cw-go'] = () => { const pick = $$('input[name=cw]:checked').map(i => i.value).slice(0, 3); closeModal(true); openCompare([base].concat(pick)); };
 };

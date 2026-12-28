@@ -330,9 +330,21 @@ function canonicalCompareKey(id) {
   const key = repoItemKey(String(id).replace(/^page:/i, ''));
   return aliasToCanonical.get(key) || key;
 }
+function markedOrWatchedRepo(id) {
+  if (typeof id !== 'string' || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(id)) return null;
+  const key = repoKey(id), canon = aliasToCanonical.get(key) || key;
+  const signals = D.deferredSignals?.[key] || D.deferredSignals?.[canon];
+  const marks = marksOf(id);
+  if (!signals && !AXES.some(axis => marks[axis])) return null;
+  const rec = {full_name: marks.name || id, description: '', libSlugs: [], findDays: []};
+  if (signals) copySignals(rec, signals);
+  return rec;
+}
 function compareRecord(id) {
   const key = canonicalCompareKey(id);
-  return repoOrPage(key.replace(/^page:/, '')) || repoOrPage(id);
+  const found = repoOrPage(key.replace(/^page:/, '')) || repoOrPage(id);
+  if (found || key.startsWith('page:')) return found;
+  return markedOrWatchedRepo(key) || markedOrWatchedRepo(id);
 }
 function comparisonsFor(id) {
   const key = canonicalCompareKey(id);
@@ -342,7 +354,7 @@ function sameCollectionItem(aKind, aId, bKind, bId) {
   return aKind === bKind && (aKind === 'repo' ? repoItemKey(aId) === repoItemKey(bId) : aId === bId);
 }
 function repoHref(name) {
-  const r = repoOrPage(name); if (!r) return '#/library';
+  const r = repoOrPage(name) || compareRecord(name); if (!r) return '#/library';
   const s = mainSlug(r) || (r.noRepo && r.libSlugs[0]);
   return s ? '#/library/page/' + encodeURIComponent(s) : '#/library/repo/' + r.full_name.split('/').map(encodeURIComponent).join('/');
 }
@@ -382,16 +394,20 @@ function laterStamp(first, second) {
 function evaluateDeferral(deferral, row = {}, today = D.now || D.today) {
   if (!deferral) return null;
   const start = deferral.updated_at || deferral.created_at;
-  const pushRef = laterStamp(deferral.baseline_pushed_at, start);
+  const pushed = row?.signal_pushed_at || row?.pushed_at || row?.pushed;
+  const basePushed = deferral.baseline_pushed_at;
+  const pushRef = laterStamp(basePushed, start);
   const actRef = laterStamp(deferral.baseline_activity_changed_at, start);
+  const freshPush = newerStamp(pushed, pushRef);
+  const activityIsPostWatch = newerStamp(row?.activity_changed_at, actRef)
+    && (freshPush || !pushed || (!!basePushed && !newerStamp(pushed, basePushed)));
   const weekly = row?.weekly_activity || {};
   const reasons = [];
   if (deferral.until && today.slice(0, 10) >= deferral.until) reasons.push('date_reached');
   if (deferral.on_activity === 'any_push') {
-    if (newerStamp(row?.signal_pushed_at || row?.pushed_at || row?.pushed, pushRef)
-        || newerStamp(row?.activity_changed_at, actRef) || newerStamp(weekly.pushed_at, pushRef)) reasons.push('new_activity');
+    if (freshPush || activityIsPostWatch || newerStamp(weekly.pushed_at, pushRef)) reasons.push('new_activity');
   } else if (deferral.on_activity === 'substantive_update') {
-    const dailyDue = row?.activity_kind === 'substantive_update' && newerStamp(row.activity_changed_at, actRef);
+    const dailyDue = row?.activity_kind === 'substantive_update' && activityIsPostWatch;
     const weeklyDue = !row?.activity_changed_at && weekly.activity_kind === 'substantive_update'
       && newerStamp(weekly.pushed_at, pushRef);
     if (dailyDue || weeklyDue) reasons.push('substantive_update');

@@ -846,7 +846,7 @@ def _record_id(body):
     return ident
 
 
-def _upsert(records, fields, ident, prefix, matches, limit, *, restore=False, created_at=None):
+def _upsert(records, fields, ident, prefix, matches, limit, *, restore=False, created_at=None, overwrite=False):
     existing = next((r for r in records if r["id"] == ident), None)
     if existing is None:
         existing = next((r for r in records if matches(r)), None)
@@ -859,8 +859,11 @@ def _upsert(records, fields, ident, prefix, matches, limit, *, restore=False, cr
         records.insert(0, existing)
         del records[limit:]
     else:
-        # An explicit edit can move a record onto an existing logical key.
-        records[:] = [r for r in records if r is existing or not matches(r)]
+        collisions = [r for r in records if r is not existing and matches(r)]
+        if collisions and ident == existing["id"] and not overwrite:
+            raise StudioError(409, "another saved record already covers that item; confirm overwrite to replace it")
+        for other in collisions:
+            records.remove(other)
     record = dict(fields, id=existing["id"], created_at=existing["created_at"], updated_at=stamp)
     if existing.get("agent_task"):
         record.setdefault("agent_task", existing["agent_task"])
@@ -1076,9 +1079,12 @@ class Studio:
         restore = body.get("restore", False)
         if not isinstance(restore, bool):
             raise StudioError(400, "restore must be true or false")
+        overwrite = body.get("overwrite", False)
+        if not isinstance(overwrite, bool):
+            raise StudioError(400, "overwrite must be true or false")
         if "created_at" in body and not self.radar.valid_outcome_stamp(body["created_at"]):
             raise StudioError(400, "created_at must be an ISO timestamp")
-        return {"restore": restore, "created_at": body.get("created_at")}
+        return {"restore": restore, "created_at": body.get("created_at"), "overwrite": overwrite}
 
     def save_state(self, arrangement):
         """Replace the page's own arrangement; the evidence and check results beside it stay."""

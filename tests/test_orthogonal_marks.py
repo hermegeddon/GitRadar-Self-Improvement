@@ -143,6 +143,20 @@ class DeferralTests(StoreCase):
         save(dict(prior, updated_at=at(5)), 5, "active")
         self.assertEqual(save(prior, 6, "due"), prior)
 
+    def test_late_poll_distinguishes_pre_watch_pushes_from_metadata_edits(self):
+        cases = [(None, "2026-12-20", "active"),
+                 ("2026-12-01", "2026-12-20", "active"),
+                 ("2026-12-20", "2026-12-20", "due"),
+                 (None, "2026-12-25", "due"),
+                 (None, None, "due")]
+        for trigger in ("any_push", "substantive_update"):
+            for baseline, pushed, expected in cases:
+                with self.subTest(trigger=trigger, baseline=baseline, pushed=pushed):
+                    watch = dict(on_activity=trigger, baseline_pushed_at=baseline, updated_at="2026-12-24")
+                    result = self.radar.evaluate_deferral(watch, pushed_at=pushed, activity_changed_at="2026-12-27",
+                                                         activity_kind="substantive_update")
+                    self.assertEqual(result["state"], expected)
+
     def test_utc_instants_dates_and_first_enrichment(self):
         evaluate = self.radar.evaluate_deferral
         self.assertIsNone(evaluate(None))
