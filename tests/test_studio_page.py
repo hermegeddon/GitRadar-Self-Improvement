@@ -474,6 +474,22 @@ class PageTests(StudioCase):
         self.browser.evaluate(tab, item + ".click()")
         self.wait_js(tab, "!$('#peek').hidden && $('#peek').innerText.includes('un/listed')")
 
+    def test_same_title_library_pages_have_distinct_idea_evidence_links(self):
+        for slug in ("notes-a", "notes-b"):
+            Path(self.library, slug + ".md").write_text(
+                f"---\ntitle: Notes\nupstream_url: https://gitlab.com/sample/{slug}\n---\n{slug} details.\n")
+        tab = self.browser.open(f"http://127.0.0.1:{self.port}/#/library/page/notes-a")
+        self.assertIn("notes-a details", self.browser.drawn(tab))
+        add = """$('[data-act="add-idea"]').click(); $('[data-act="idea-add"]').click()"""
+        self.browser.evaluate(tab, add)
+        self.browser.evaluate(tab, "location.hash = '#/library/page/notes-b'")
+        self.wait_js(tab, """$('[data-act="add-idea"][data-name="notes-b"]')""")
+        self.browser.evaluate(tab, add)
+        self.browser.evaluate(tab, "location.hash = '#/ideas/' + ideasOrdered()[0].id + '/evidence'")
+        self.wait_js(tab, """$('.ev-item a[data-peek="notes-b"]')""")
+        links = self.browser.evaluate(tab, """$$('.ev-item a').filter(a => a.textContent === 'Notes').map(a => a.hash)""")
+        self.assertCountEqual(links, ["#/library/page/notes-a", "#/library/page/notes-b"])
+
     def test_renamed_watch_uses_old_measurements_in_detail_and_agent_until_polled(self):
         from contextlib import closing
         from unittest.mock import patch
@@ -484,6 +500,10 @@ class PageTests(StudioCase):
                           (repo_norm, lineage_kind, canonical_repo, canonical_display_name, readiness_score, pushed_at)
                           VALUES ('old/tool', 'renamed_or_transferred', 'new/tool', 'New/Tool', 77, '2026-12-05T00:00:00Z')""")
             db.commit()
+        cache = self.module.scan_local_installs([])
+        cache["repos"]["new/tool"] = {"status": "cloned", "source_kind": "git_remote", "count": 1}
+        cache["stats"]["cloned"] = 1
+        self.module.write_installs_cache(Path(self.data, "local-installs.json"), cache)
         self.radar.set_outcome_deferral("new/tool", {"on_activity": "any_push"}, now="2026-12-01T00:00:00Z")
         agent = self.server.RequestHandlerClass.agent
         with patch.object(self.module.Agent, "status", return_value={"ready": True}), \
@@ -492,6 +512,7 @@ class PageTests(StudioCase):
             text = self.browser.drawn(tab)
             self.assertIn("New/Tool", text)
             self.assertIn("Readiness 77", text)
+            self.assertIn("cloned", self.browser.evaluate(tab, "$('.signals').innerText"))
             self.assertIn("Due for review", text)
             self.assertNotIn("Moved to", text)
             self.browser.evaluate(tab, """$('[data-act="ask-repo"]').click(); $('[data-act="agent-ask"]').click()""")
@@ -499,6 +520,8 @@ class PageTests(StudioCase):
             repo = ask.call_args.args[2]["repo"]
         self.assertEqual(repo["name"], "New/Tool")
         self.assertEqual(repo["readiness_score"], 77)
+        self.assertEqual(repo["install_status"], "cloned")
+        self.assertNotIn("install_source", repo)
         self.assertEqual(repo["pushed"], "2026-12-05T00:00:00Z")
         self.assertEqual(repo["deferral"]["state"], "due")
         self.assertNotIn("canonical_repo", repo)

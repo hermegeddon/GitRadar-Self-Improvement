@@ -572,11 +572,11 @@ function openIdeaPicker(names) {
     closeModal();
     const st = ideaState(id);
     const before = (st.added || []).slice();
-    const seen = new Set(before.map(a => canonicalCompareKey(a.name)));
+    const seen = new Set(before.map(a => canonicalCompareKey(evidenceTarget(a))));
     const resolved = names.map(compareRecord).filter(Boolean);
     const toAdd = [];
     for (const r of resolved) {
-      const key = canonicalCompareKey(recordId(r));
+      const key = canonicalCompareKey(r.noRepo ? 'page:' + r.libSlugs[0] : recordId(r));
       if (seen.has(key)) continue;
       seen.add(key);
       toAdd.push(r);
@@ -588,6 +588,7 @@ function openIdeaPicker(names) {
       for (const r of toAdd) {
         const origin = r.findDays.length ? "Today's finds" : r.libSlugs?.length ? 'the library' : 'your saved marks';
         st.added.push({id: 'add-' + uid(), rel, name: r.full_name, kind: 'repo', stars: r.stars,
+          ...(r.noRepo ? {page: r.libSlugs[0]} : {}),
           why: r.description || '', source: 'Added by you from ' + origin + ', ' + fdate(D.today),
           link: r.url || (r.noRepo ? '' : 'https://github.com/' + r.full_name)});
         logEvent(`Added ${r.full_name} (${REL[rel].label.toLowerCase()})`, id);

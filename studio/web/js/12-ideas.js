@@ -107,8 +107,9 @@ function ideaBrief(i) {
       <section class="section"><label class="field">Your notes<textarea class="input" id="idea-notes" data-input="idea-notes" data-id="${i.id}" rows="7" placeholder="What you think, what changed, what to test">${esc(notes)}</textarea><span class="help">Saved as you type. Searchable.</span></label></section></aside></div>`;
 }
 INP['idea-notes'] = el => { ideaState(el.dataset.id).notes = el.value; save(); };
+function evidenceTarget(e) { return e.page ? 'page:' + e.page : e.name; }
 function evName(e) {
-  const r = e.kind === 'repo' ? compareRecord(e.name) : null;
+  const r = e.kind === 'repo' ? compareRecord(evidenceTarget(e)) : null;
   if (r) return `<a href="${repoHref(recordId(r))}" data-peek="${attr(recordId(r))}">${esc(e.name)}</a>`;
   if (e.link) return `<a href="${attr(e.link)}" target="_blank" rel="noopener">${esc(e.name)}</a>`;
   return esc(e.name);
@@ -178,11 +179,11 @@ function ideaMap(i) {
       ${nodes.map(nd => `<line class="ray" x1="${cx}" y1="${cy}" x2="${nd.x.toFixed(1)}" y2="${nd.y.toFixed(1)}"/>`).join('')}
       <rect class="centre" x="${cx - pw / 2}" y="${cy - ph / 2}" width="${pw}" height="${ph}" rx="${Math.min(22, ph / 2)}"/>
       ${lines.map((l, k) => `<text class="centre-t" x="${cx}" y="${(cy - (lines.length - 1) * 9 + k * 18 + 5).toFixed(1)}" text-anchor="middle">${esc(l)}</text>`).join('')}
-      ${nodes.map(nd => `<g class="node" tabindex="0" role="button" data-ev="${attr(nd.e.id)}" data-name="${attr(nd.e.name)}" aria-label="${attr(REL[nd.rel].label + ': ' + nd.e.name)}"><title>${esc(nd.e.name)}</title><circle cx="${nd.x.toFixed(1)}" cy="${nd.y.toFixed(1)}" r="6" class="${nd.e.kind === 'repo' ? 'dot-repo' : 'dot-other'}"/>
+      ${nodes.map(nd => `<g class="node" tabindex="0" role="button" data-ev="${attr(nd.e.id)}" data-name="${attr(evidenceTarget(nd.e))}" aria-label="${attr(REL[nd.rel].label + ': ' + nd.e.name)}"><title>${esc(nd.e.name)}</title><circle cx="${nd.x.toFixed(1)}" cy="${nd.y.toFixed(1)}" r="6" class="${nd.e.kind === 'repo' ? 'dot-repo' : 'dot-other'}"/>
         ${nd.labelled ? `<text x="${(nd.x + (nd.x < cx ? -12 : 12)).toFixed(1)}" y="${(nd.y + 4).toFixed(1)}" text-anchor="${nd.x < cx ? 'end' : 'start'}">${esc(cut(nd.e.name, nd.avail))}</text>` : ''}</g>`).join('')}
     </svg>
     <div class="map-legend"><span><svg viewBox="0 0 12 12" class="lg" aria-hidden="true"><circle cx="6" cy="6" r="5" class="dot-repo"/></svg>Repo</span><span><svg viewBox="0 0 12 12" class="lg" aria-hidden="true"><circle cx="6" cy="6" r="5" class="dot-other"/></svg>Product, post or note</span><span class="muted">Hover a dot or a name to see its pair.</span></div></div>
-    <div class="map-list" data-scroll="maplist"><h2 class="ml-head">${labelCount('All items', ev.length)}</h2>${RELS.map(rel => { const items = ev.filter(e => e.rel === rel.id); return `<h3>${labelCount(esc(rel.label), items.length)}</h3>${items.length ? items.map(e => `<div class="row dense" data-ev="${attr(e.id)}" data-act="map-open" data-name="${attr(e.name)}" tabindex="0"><span class="mdot ${e.kind === 'repo' ? 'dot-repo' : 'dot-other'}" aria-hidden="true"></span><div class="main"><div class="t" style="font-size:13px">${esc(e.name)}</div></div></div>`).join('') : `<p class="empty-line small">${EMPTY}</p>`}`; }).join('')}</div></div>`;
+    <div class="map-list" data-scroll="maplist"><h2 class="ml-head">${labelCount('All items', ev.length)}</h2>${RELS.map(rel => { const items = ev.filter(e => e.rel === rel.id); return `<h3>${labelCount(esc(rel.label), items.length)}</h3>${items.length ? items.map(e => `<div class="row dense" data-ev="${attr(e.id)}" data-act="map-open" data-name="${attr(evidenceTarget(e))}" tabindex="0"><span class="mdot ${e.kind === 'repo' ? 'dot-repo' : 'dot-other'}" aria-hidden="true"></span><div class="main"><div class="t" style="font-size:13px">${esc(e.name)}</div></div></div>`).join('') : `<p class="empty-line small">${EMPTY}</p>`}`; }).join('')}</div></div>`;
 }
 function bindMap() {
   const hl = (id, on) => $$(`[data-ev="${CSS.escape(id)}"]`).forEach(x => x.classList.toggle(x.tagName === 'g' ? 'hl' : 'sel', on));

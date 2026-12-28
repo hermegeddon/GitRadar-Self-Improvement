@@ -241,11 +241,12 @@ function mergeReplacements(target, row) {
 }
 const LINEAGE_FIELDS = ['lineage_kind', 'canonical_repo', 'canonical_display_name', 'parent_repo',
   'parent_display_name', 'parent_stars', 'fork_count', 'post_fork_commit_days'];
-const SIGNAL_FIELDS = ['vitality_tier', 'vitality_stale', 'days_since_last_commit', 'last_commit_date',
+const POLLED_FIELDS = ['vitality_tier', 'vitality_stale', 'days_since_last_commit', 'last_commit_date',
   'commit_days_14d', 'relevance_score', 'readiness_score', 'star_farm_penalty', 'platform_fit', 'buy_in',
   'caution_flags', 'activity_kind', 'activity_changed_at', 'pitch_similarity', 'weekly_activity',
   'signal_pushed_at', 'head_sha', 'is_archived', 'has_license', 'license_spdx', 'test_count', 'commit_count',
-  'hook', 'doubt', 'saturated', 'execution_doubt', 'install_status', 'install_source'];
+  'hook', 'doubt', 'saturated', 'execution_doubt'];
+const SIGNAL_FIELDS = [...POLLED_FIELDS, 'install_status', 'install_source'];
 function copySignals(target, row) {
   mergeReplacements(target, row);
   for (const key of LINEAGE_FIELDS) {
@@ -334,19 +335,36 @@ function canonicalCompareKey(id) {
 }
 function hasSignalData(row) {
   return row != null && typeof row === 'object'
-    && (SIGNAL_FIELDS.some(key => row[key] != null) || LINEAGE_FIELDS.some(key => row[key] != null));
+    && (POLLED_FIELDS.some(key => row[key] != null) || LINEAGE_FIELDS.some(key => row[key] != null));
+}
+function latestAliasSignals(signals, key, canon) {
+  let latest = null;
+  for (const alias of new Set([key, ...(D.renamedAliases?.[canon] || [])])) {
+    const row = signals[alias];
+    if (!hasSignalData(row)) continue;
+    const pushed = row.signal_pushed_at;
+    if (!latest || (pushed && !latest.signal_pushed_at) || newerStamp(pushed, latest.signal_pushed_at)) latest = row;
+  }
+  return latest;
 }
 function deferredSignalRow(name, forTarget = null) {
   const key = repoKey(name), canon = aliasToCanonical.get(key) || key;
-  const signals = D.deferredSignals || {};
-  const candidates = new Set([canon, key, ...(D.renamedAliases?.[canon] || [])]);
-  const measured = [...candidates].find(k => hasSignalData(signals[k]));
-  const raw = signals[measured ?? canon] || signals[key] || null;
-  if (measured === canon || raw?.lineage_kind !== 'renamed_or_transferred' || repoKey(forTarget || canon) !== canon) return raw;
+  const signals = D.deferredSignals || {}, target = repoKey(forTarget || canon);
+  const own = signals[target];
+  const raw = hasSignalData(signals[canon]) ? signals[canon] : latestAliasSignals(signals, key, canon);
+  if (!raw) return signals[canon] || signals[key] || null;
+  if (raw === own) return raw;
 
-  // Borrow the last readings without showing the current repo as a move to itself.
+  // Inventory and move labels describe the requested name even when its readings came from another name.
+  const row = {...raw, install_status: own?.install_status ?? raw.install_status,
+    install_source: own?.install_source ?? raw.install_source};
+  if (target !== canon) return {...row, full_name: forTarget, lineage_kind: 'renamed_or_transferred',
+    canonical_repo: own?.canonical_repo || canon,
+    canonical_display_name: own?.canonical_display_name || raw.full_name || canon};
+  if (raw.lineage_kind !== 'renamed_or_transferred') return row;
+
   const display = raw.canonical_display_name;
-  return {...raw, full_name: repoKey(display) === canon ? display : canon,
+  return {...row, full_name: repoKey(display) === canon ? display : canon,
     lineage_kind: 'canonical', canonical_repo: null, canonical_display_name: null};
 }
 function markedOrWatchedRepo(id) {

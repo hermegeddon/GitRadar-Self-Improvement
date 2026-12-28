@@ -57,7 +57,7 @@ function app(finds = history, {api, marks = {}, library = [], renamedAliases = {
         document.querySelector = s => s === 'input[name=idea]:checked' ? {value:id} : s === '#rel-pick' ? {value:'build'} : null;
         try { ACT['idea-add'](); } finally { document.querySelector = query; }
       },
-      UNDO, evName, mapOpen, markedOrWatchedRepo, deferredRows, deferralOf,
+      UNDO, evName, ideaMap, mapOpen, markedOrWatchedRepo, deferredRows, deferralOf,
       repo, repoHref, repoItemKey, inCollections, collectionPage, searchAll, SEARCH_UI, LIB_UI,
       openCompare, openCollectPicker, agentActs, peekHtml, ACT, CHG, INP, S, placeCount, VIEWS,
       window, effectiveEffects, setEffects, arrangement, queueCount})`, ctx);
@@ -90,6 +90,26 @@ const names = a => Array.from(a.html.matchAll(/data-act="today-sel" data-name="(
   a.undoLast();
   assert.equal(st.added.length, 0);
 }
+{
+  const library = ['notes-a', 'notes-b'].map(slug => ({slug, title: 'Notes', tags: []}));
+  const a = app(history, {library});
+  const idea = {id: 'demo', title: 'Demo'};
+  a.window.GR_DATA.ideas.push(idea);
+  a.open();
+  a.chooseIdea(['notes-a'], idea.id);
+  a.chooseIdea(['notes-b'], idea.id);
+  a.chooseIdea(['page:notes-a'], idea.id);
+  assert.equal(a.toasts.at(-1).text, 'Already in Demo');
+  const items = a.S.ideas.demo.added;
+  assert.deepEqual(Array.from(items, e => e.page), ['notes-a', 'notes-b']);
+  const map = a.ideaMap(idea);
+  for (const item of items) {
+    assert.ok(a.evName(item).includes(`href="#/library/page/${item.page}" data-peek="${item.page}"`));
+    const target = 'page:' + item.page;
+    assert.equal(map.split(`data-name="${target}"`).length - 1, 2); // Both the dot and the list item.
+    assert.equal(a.mapOpen({dataset: {name: target}}), item.page);
+  }
+}
 for (const target of ['old/tool', 'new/tool']) {
   const marks = {[target]: {deferral: {on_activity: 'any_push', updated_at: first}}};
   const old = {lineage_kind: 'renamed_or_transferred', canonical_repo: 'new/tool', canonical_display_name: 'New/Tool',
@@ -119,6 +139,54 @@ for (const target of ['old/tool', 'new/tool']) {
   deferredSignals['new/tool'] = {readiness_score: 0, vitality_stale: false};
   assert.equal(a.markedOrWatchedRepo('new/tool').readiness_score, 0);
   assert.equal(a.deferralOf('new/tool').state, 'active');
+}
+{
+  const marks = {'inst/old': {deferral: {on_activity: 'any_push', updated_at: first}}};
+  const deferredSignals = {
+    'inst/old': {lineage_kind: 'renamed_or_transferred', canonical_repo: 'inst/new', canonical_display_name: 'Inst/New',
+      signal_pushed_at: latest, readiness_score: 77},
+    'inst/new': {install_status: 'cloned', install_source: 'local'},
+  };
+  const a = app(history, {marks, deferredSignals, renamedAliases: {'inst/new': ['inst/old']}});
+  for (const name of ['inst/new', 'inst/old']) {
+    assert.equal(a.markedOrWatchedRepo(name).readiness_score, 77);
+    assert.equal(a.deferralOf(name).state, 'due');
+  }
+  const current = a.markedOrWatchedRepo('inst/new');
+  assert.equal(current.install_status, 'cloned');
+  assert.equal(current.install_source, 'local');
+  a.go('library', 'repo', 'inst', 'old');
+  assert.match(a.html, /Moved to Inst\/New/);
+}
+{
+  const marks = {'multi/new': {deferral: {on_activity: 'any_push', updated_at: '2026-12-01'}}};
+  const deferredSignals = {
+    'multi/aaa': {signal_pushed_at: '2026-10-01T00:00:00Z', readiness_score: 11},
+    'multi/zzz': {signal_pushed_at: '2026-12-20T00:00:00Z', readiness_score: 99},
+  };
+  const a = app(history, {marks, deferredSignals, renamedAliases: {'multi/new': ['multi/aaa', 'multi/zzz']}});
+  assert.equal(a.markedOrWatchedRepo('multi/new').readiness_score, 99);
+  assert.equal(a.deferralOf('multi/new').state, 'due');
+  deferredSignals['multi/aaa'].signal_pushed_at = '2026-12-20';
+  assert.equal(a.markedOrWatchedRepo('multi/new').readiness_score, 11);
+  assert.equal(a.markedOrWatchedRepo('multi/zzz').readiness_score, 99);
+}
+{
+  const marks = {'both/old': {deferral: {on_activity: 'any_push', updated_at: middle}}};
+  const deferredSignals = {
+    'both/old': {lineage_kind: 'renamed_or_transferred', canonical_repo: 'both/new', canonical_display_name: 'Both/New',
+      signal_pushed_at: first, readiness_score: 11, install_status: 'installed'},
+    'both/new': {full_name: 'Both/New', signal_pushed_at: latest, readiness_score: 99, install_status: 'cloned'},
+  };
+  const a = app(history, {marks, deferredSignals, renamedAliases: {'both/new': ['both/old']}});
+  const old = a.markedOrWatchedRepo('both/old');
+  assert.equal(old.full_name, 'both/old');
+  assert.equal(old.install_status, 'installed');
+  assert.equal(old.readiness_score, 99);
+  assert.equal(old.canonical_repo, 'both/new');
+  a.go('library', 'repo', 'both', 'old');
+  assert.match(a.html, /Moved to Both\/New/);
+  assert.match(a.html, /Due for review/);
 }
 {
   const replaced = (name, kind) => ({full_name: name, lineage_kind: kind});
