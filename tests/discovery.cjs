@@ -543,6 +543,13 @@ const five = {[latest]: ['a/1', 'b/2', 'c/3', 'd/4', 'e/5'].map((name, i) => row
     assert.match(moved.modal, /First/);
     assert.match(moved.modal, /Second/);
     assert.match(moved.modal, /Cautions unknown/);
+    moved.repo('a/tool').why = 'Measured';
+    moved.repo('b/other').why = 'Inferred';
+    moved.repo('b/other').why_enriched = true;
+    moved.openCompare(['a/tool', 'b/other']);
+    const whyRow = moved.modal.split('<th>Why it matters')[1].split('</tr>')[0];
+    assert.match(whyRow, /Measured<div><span [^>]+data-provenance="upstream_fact"/);
+    assert.match(whyRow, /Inferred<div><span [^>]+data-provenance="llm_derived"/);
     moved.ACT['cmp-reopen']({dataset: {id: 'one'}});
     assert.match(moved.modal, /Compare 2 repos/);
   }

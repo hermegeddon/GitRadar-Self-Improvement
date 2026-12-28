@@ -330,8 +330,9 @@ function provBadge(kind) {
 function comparisonRows(rs) {
   const fact = 'upstream_fact', model = 'llm_derived', human = 'human_curated';
   const prose = r => r.summary_source && r.summary_source !== 'metadata' ? model : fact;
-  const why = r => r.why && (!r.summary_source || r.judge_model) ? model : prose(r);
-  const summary = r => [r.hook, r.doubt, r.saturated, r.execution_doubt].filter(Boolean).join(' · ');
+  const why = r => r.libraryWhy ? prose(r) : (r.why_enriched || r.judge_model) && r.why ? model : fact;
+  const summary = r => [r.hook, r.doubt, r.saturated ? 'Saturated' : '', r.execution_doubt ? 'Execution doubt' : '']
+    .filter(Boolean).join(' · ');
   const credibility = r => [
     r.caution_flags == null ? 'Cautions unknown' : r.caution_flags.join(', ') || 'No cautions',
     r.is_archived ? 'Archived' : '', r.star_farm_penalty ? 'Star farm penalty ' + r.star_farm_penalty : '',
@@ -348,7 +349,7 @@ function comparisonRows(rs) {
     ['Language', r => r.language], ['Created', r => fdate(r.created)],
     ['Last push', r => fdate(r.signal_pushed_at || r.pushed)], ['Open issues', r => n(r.issues)],
     ['Licence', r => r.license_spdx || r.license || (r.has_license === 0 ? 'None detected' : 'unknown')],
-    ['Kind', r => classWord(r.classification)], ['Why it matters', pickedBecause, why],
+    ['Kind', r => classWord(r.classification)], ['Why it matters', r => r.libraryWhy || pickedBecause(r), why],
     ['LLM trade-off notes', summary, model],
     ['Local install', r => [r.install_status, r.install_source].filter(Boolean).join(' · ')],
     ['Your marks', r => {
@@ -416,7 +417,7 @@ function openCompare(names, edit) {
   const known = rs.filter(r => r.stars != null).sort((a, b) => b.stars - a.stars);
   const newest = rs.filter(r => r.created).sort((a, b) => b.created.localeCompare(a.created));
   const summary = [known.length ? `${known[0].full_name} has the most stars (${n(known[0].stars)}).` : '', newest.length > 1 ? `${newest[0].full_name} is the newest (created ${fdate(newest[0].created)}).` : '',
-    rs.some(r => r.stars == null) ? 'Some figures are unknown because those repos came from a daily list, not the GitHub API.' : ''].filter(Boolean).join(' ');
+    rs.some(r => r.stars == null) ? 'Some items have no recorded star count.' : ''].filter(Boolean).join(' ');
   const html = `<div class="dialog-head"><h2>Compare ${rs.length} repos ${tip('provenance')}</h2>
       <label class="actions small"><input type="checkbox" id="cmp-diff"> Show differences only</label>
       <button class="btn ghost icon" data-act="close" aria-label="Close">${icon('x')}</button></div>

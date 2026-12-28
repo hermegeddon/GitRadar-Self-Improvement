@@ -379,6 +379,18 @@ class PageTests(StudioCase):
         self.browser.evaluate(tab, """$('[data-act="action-remove"]').click()""")
         self.wait_js(tab, "D.actions.length === 0")
         self.assertFalse(self.studio.state()["actions"])
+        self.browser.evaluate(tab, """$('#toasts .toast .btn:not(.ghost)').click()""")
+        self.wait_js(tab, "D.actions.length === 1 && D.actions[0].status === 'done'")
+
+    def test_local_spike_sets_want_and_adds_idea_evidence_and_step(self):
+        tab, _ = self.open_queue()
+        self.browser.evaluate(tab, """$('[data-act="route-repo"]').click();
+            $('#route-idea').selectedIndex = 1; $('#route-note').value = 'Try offline';
+            $('[form="route-form"]').click()""")
+        self.wait_js(tab, "D.actions.length === 1 && !marking")
+        self.assertTrue(self.record("owner/repo1")[1])
+        self.assertTrue(self.browser.evaluate(tab, """ideaState(D.actions[0].idea_id).added.some(a => a.name === 'owner/repo1')
+            && ideaState(D.actions[0].idea_id).tasks.some(t => t.text === 'Try offline')"""))
 
     def test_compare_provenance_and_saved_direction_survive_reload(self):
         tab, _ = self.open_queue()
@@ -389,6 +401,12 @@ class PageTests(StudioCase):
             $('#cmp-relation').dispatchEvent(new Event('change', {bubbles:true}));
             $('#cmp-rationale').value = 'Fewer dependencies'; $('[data-submit="cmp-save"] button').click()""")
         self.wait_js(tab, "$('#cmp-saved').innerText.includes('Fewer dependencies')")
+        self.browser.evaluate(tab, """$('[data-act="cmp-delete"]').click()""")
+        self.wait_js(tab, "D.comparisons.length === 0")
+        self.browser.evaluate(tab, """$('#toasts .toast .btn:not(.ghost)').click()""")
+        self.wait_js(tab, "D.comparisons.length === 1")
+        self.browser.evaluate(tab, """$('[data-act="cmp-route"]').click(); $('[form="route-form"]').click()""")
+        self.wait_js(tab, "D.actions[0]?.intent === 'compare_against_existing' && $('.compare')")
         text = self.page("library/page/owner-repo1")
         for expected in ("Saved trade-offs", "owner/repo1 supersedes old/one", "Fewer dependencies", "Reopen comparison"):
             self.assertIn(expected, text)

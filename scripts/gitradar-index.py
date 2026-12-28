@@ -2859,8 +2859,8 @@ def run_marks(radar, state, as_json):
     for watch in evaluated_deferrals(radar, records):
         label = "due" if watch["state"] == "due" else "until " + (watch.get("until") or "activity")
         tags[watch["name"]] = f"  [deferred {label}]"
-    note_only = [record for name, record in records.items() if name not in marked] if state is None else []
-    if not rows and not note_only:
+    without_events = [record for name, record in records.items() if name not in marked] if state is None else []
+    if not rows and not without_events:
         print("no marks recorded")
     for row in rows:
         line = f"{row['finding']:32} {row['state']:12} x{row.get('count', 0):<3} {row.get('last_at', '')}"
@@ -2868,8 +2868,8 @@ def run_marks(radar, state, as_json):
         note = records.get(name, {}).get("note")
         line += tags.get(name, "")
         print(line + (f"  {one_line(note)}" if note else ""))
-    for record in note_only:
-        label = "note only" if record["note"] else "deferred"
+    for record in without_events:
+        label = "deferred" if record["deferral"] else "note only"
         print(f"{record['name']:32} {label:12} {'':4} {record['at']}{tags.get(record['name'], '')}  {one_line(record['note'])}")
     print("summary: " + ", ".join(f"{name} {summary[name]}" for name in MARK_STATES))
     return 0

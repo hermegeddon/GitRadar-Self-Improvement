@@ -650,6 +650,12 @@ class ServerTests(StudioCase):
         self.assertFalse(self.post_record("comparisons/delete", saved)["comparisons"])
         self.post_record("comparisons/delete", saved, 404)
 
+    def test_saved_pages_remain_available_beyond_the_library_window(self):
+        write(os.path.join(self.library, "outside.md"), "---\ntitle: Outside\n---\nPage\n")
+        self.studio.upsert_comparison(dict(repos=["page:outside", "owner/repo1"], relation="complements", rationale="Pair"))
+        with patch.object(self.module, "LIBRARY_LOADED", 0):
+            self.assertIn("outside", [p["slug"] for p in self.studio.data()["library"]])
+
     def test_page_exposes_prose_origin_and_research(self):
         write(os.path.join(self.library, "p.md"), "---\nsummary_source: metadata\n---\n## Research \u2014 today\n")
         page = self.module.parse_page(self.library, "p.md")

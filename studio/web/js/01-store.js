@@ -259,6 +259,7 @@ function addLibraryPage(p) {
   if (!r.description && p.desc) { r.description = p.desc; r.descriptionFromPage = true; }
   if (r.stars == null && p.stars != null) r.stars = p.stars;
   r.language = r.language || p.language; r.classification = r.classification || p.classification;
+  if (p.why && !r.libraryWhy) r.libraryWhy = p.why;
   r.why = r.why || p.why; r.url = r.url || p.url;
   REPOS.set(k, r);
 }
@@ -270,7 +271,7 @@ var PAGES = null;
       const r = REPOS.get(k) || {full_name: f.full_name, libSlugs: [], findDays: []};
       copySignals(r, f);
       if (!r.findDays.includes(day)) r.findDays.push(day);
-      for (const key of ['description', 'stars', 'forks', 'language', 'topics', 'created', 'pushed', 'issues', 'license', 'classification', 'score', 'why']) {
+      for (const key of ['description', 'stars', 'forks', 'language', 'topics', 'created', 'pushed', 'issues', 'license', 'classification', 'score', 'why', 'why_enriched', 'judge_model']) {
         if (r[key] == null && f[key] != null) r[key] = f[key];
       }
       r.url = r.url || f.html_url;
@@ -295,7 +296,7 @@ function mainSlug(r) { return (r.libSlugs || []).find(s => !pageMerged(PAGES.get
 function pageToRecord(p) {
   const rec = {full_name: p.title, description: p.desc || '', stars: p.stars, language: p.language,
     classification: p.classification, created: p.created, pushed: null, why: p.why, url: p.url || '',
-    summary_source: p.summary_source, has_research: p.has_research,
+    summary_source: p.summary_source, has_research: p.has_research, libraryWhy: p.why,
     topics: [], libSlugs: [p.slug], findDays: [], noRepo: !p.repo};
   copySignals(rec, p);
   return rec;

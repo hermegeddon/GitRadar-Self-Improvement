@@ -266,7 +266,7 @@ def projected_scores(radar, folder, prefix, day, radar_settings=None):
             detail = details[row["full_name"]]
             if any(f["score"] != old or f["classification"] != label for f in (row, detail)):
                 return None
-            result.append(dict(detail, score=score, original_score=old,
+            result.append(dict(detail, score=score, original_score=old, why_enriched=False,
                                why=f"{radar.CLASSIFICATION_REASONS[label]} (score {score:.2f}, {label})"))
         if any(f["score"] != f["original_score"] for f in result):
             return sorted(result, key=lambda f: -f["score"])
@@ -298,7 +298,7 @@ def canonical_scorer(radar, settings):
             score = round(scorer.scale_score(scorer.raw_score(repo, stack), ceiling), 2)
             label = scorer.classify_repo(score)
             why = f"{radar.CLASSIFICATION_REASONS[label]} (score {score:.2f}, {label})"
-            return dict(score=score, classification=label, why=why)
+            return dict(score=score, classification=label, why=why, why_enriched=False)
         except (KeyError, TypeError, ValueError, ArithmeticError, AttributeError):
             return {}
 
@@ -347,7 +347,7 @@ def _snapshot_finds(doc):
             "pushed": (r.get("pushed_at") or "")[:10], "issues": r.get("open_issues"),
             "license": r.get("license"), "html_url": r.get("html_url"),
             "classification": r.get("classification"), "score": r.get("score"),
-            "why": tidy(r.get("why"))})
+            "why": tidy(r.get("why")), "why_enriched": bool(r.get("why_enriched") or r.get("judge_model"))})
     return day, finds, len(repos)
 
 
@@ -829,7 +829,7 @@ class Studio:
 
     # -- reading
     def marks(self):
-        """{repo: {name, verdict, want, tried, known, note, at}} for every repo with a mark or a note."""
+        """Current marks, notes and deferrals by repository."""
         return self.radar.resolve_all_marks(self.radar.load_outcomes())
 
     def mark_summary(self):
@@ -885,7 +885,16 @@ class Studio:
         start = date.fromisoformat(today) - timedelta(days=RUN_HISTORY_DAYS - 1)
         runs = [run_record(self.output_dir, (start + timedelta(days=n)).isoformat(), prefix)
                 for n in range(RUN_HISTORY_DAYS)]
-        library = self.library.get(self.library_dir, [f["full_name"] for f in finds_today])
+        state = self.state()
+        # A saved route or comparison can refer to a page beyond the recent Library window.
+        wanted = {f["full_name"] for f in finds_today}
+        actions = state.get("actions") if isinstance(state.get("actions"), list) else []
+        comparisons = state.get("comparisons") if isinstance(state.get("comparisons"), list) else []
+        for action in actions:
+            wanted.update([action["target"], *action.get("peers", [])])
+        for comparison in comparisons:
+            wanted.update(comparison["repos"])
+        library = self.library.get(self.library_dir, sorted(item.removeprefix("page:") for item in wanted))
         ideas = read_ideas(self.ideas_dir)
         texts = [(f["full_name"], (f["full_name"] + " " + f["description"] + " "
                                    + " ".join(f["topics"])).lower()) for f in finds_today]
@@ -937,7 +946,8 @@ class Studio:
                                             "extract": radar_settings.get("scoring.bands.extract")}}
         score = read_score(self.score_path)
         marks = self.marks()
-        state = self.state()
+        watched = {key for key, mark in marks.items() if mark.get("deferral")}
+        watched.update(name for name, old in aliases.items() if watched.intersection(old))
         check = state.get("lastCheck") if isinstance(state.get("lastCheck"), dict) else None
         evidence = state.get("evidence") if isinstance(state.get("evidence"), dict) else {}
         for idea in ideas:
@@ -952,8 +962,8 @@ class Studio:
                 "duplicates": library["duplicates"], "ideas": ideas, "check": check,
                 "interests": interests, "settings": config, "score": score, "todayListed": len(listed_texts),
                 "realMarks": self.mark_summary(), "marks": marks,
-                "deferredSignals": {key: display.fields(key) for key, mark in marks.items() if mark.get("deferral")},
-                "actions": state.get("actions", []), "comparisons": state.get("comparisons", []),
+                "deferredSignals": {key: display.fields(key) for key in sorted(watched)},
+                "actions": actions, "comparisons": comparisons,
                 "renamedAliases": aliases,
                 "hideWords": list(settings.get("studio.hide_words") or []),
                 "editable": {"radar": bool(self.settings.get("studio.radar_settings_path")) and self.radar_settings() is not None,
@@ -1497,9 +1507,14 @@ class Agent:
             idea = clean.get("idea", clean)
             if not isinstance(idea, dict) or not isinstance(idea.get("title"), str) or not idea["title"].strip():
                 raise StudioError(400, "give the idea a title")
+            steps = clean.get("steps", [])
             title = "Build: " + idea["title"]
+            clean = {key: idea.get(key) for key in ("title", "pitch", "mvp")}
+            clean["steps"] = steps
         else:
+            # Route only the public action fields, even when a caller submits the whole Studio record.
             action = _action_fields({**clean, "intent": intent})
+            clean = {key: action[key] for key in ("target", "peers", "url", "pinned_sha", "idea_id")}
             target = action["target"]
             if intent == "compare_against_existing":
                 title = f"Compare: {target} vs {', '.join(action['peers']) or 'existing alternatives'}"
