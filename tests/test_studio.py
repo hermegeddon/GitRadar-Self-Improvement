@@ -127,6 +127,35 @@ class StudioCase(unittest.TestCase):
 
 
 class DataTests(StudioCase):
+    def test_watch_signals_follow_multi_hop_renames_in_both_directions(self):
+        from contextlib import closing
+        from gitradar_signals_core import open_writer
+
+        with closing(open_writer(Path(self.data, "repo-signals.sqlite"))) as db:
+            db.executemany("""INSERT INTO repo_signals (repo_norm, lineage_kind, canonical_repo, readiness_score)
+                              VALUES (?, ?, ?, ?)""", [
+                # Include a chain longer than the three-hop display limit.
+                ("z/start", "renamed_or_transferred", "y/pre", 12),
+                ("y/pre", "renamed_or_transferred", "a/old", 25),
+                ("a/old", "renamed_or_transferred", "b/mid", 77),
+                ("b/mid", "renamed_or_transferred", "c/new", 42),
+                ("other/unmarked", "canonical", None, 99),
+                ("note/only", "canonical", None, 88),
+            ])
+            db.commit()
+        self.radar.set_outcome_note("note/only", "Keep for later")
+        for name in ("c/new", "a/old"):
+            with self.subTest(name=name):
+                self.radar.set_outcome_deferral(name, {})
+                data = self.studio.data()
+                aliases = ["a/old", "b/mid", "y/pre", "z/start"]
+                self.assertEqual(data["renamedAliases"]["c/new"], aliases)
+                signals = data["deferredSignals"]
+                self.assertEqual(set(signals), {"c/new", *aliases})
+                self.assertEqual(signals["a/old"]["readiness_score"], 77)
+                self.assertIsNone(signals["c/new"]["readiness_score"])
+                self.radar.set_outcome_deferral(name, None)
+
     def test_old_alias_refreshed_after_current_identity_still_produces_one_card(self):
         from contextlib import closing
         from datetime import datetime, timezone

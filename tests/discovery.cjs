@@ -22,7 +22,7 @@ function app(finds = history, {api, marks = {}, library = [], renamedAliases = {
   window.GR_DATA.marks = Object.fromEntries(Object.entries(marks).map(([name, m]) => [name, record(name, m)]));
   const toasts = [];
   const ctx = vm.createContext({window, URLSearchParams, stubApi: api, toasts, document: {addEventListener() {}, querySelector() {return null;}}});
-  for (const file of ['00-util', '01-store', '02-shell', '03-layers', '04-agent', '09-signals', '10-home', '11-today', '13-library', '14-search-collections', '15-interests-activity-settings']) {
+  for (const file of ['00-util', '01-store', '02-shell', '03-layers', '04-agent', '09-signals', '10-home', '11-today', '12-ideas', '13-library', '14-search-collections', '15-interests-activity-settings']) {
     vm.runInContext(fs.readFileSync(path.join(__dirname, '../studio/web/js', file + '.js'), 'utf8'), ctx);
   }
   return vm.runInContext(`
@@ -36,6 +36,7 @@ function app(finds = history, {api, marks = {}, library = [], renamedAliases = {
         querySelector() {return null;}, querySelectorAll() {return boxes;}};
     };
     go = hash => href = hash;
+    showPeek = (el, id) => id;
     render = () => html = VIEWS.today.render(ROUTE);
     ({open(query='') { ROUTE = {place:'today', q:new URLSearchParams(query)}; render(); },
       act(id, dataset={}) { ACT['today-' + id]({dataset}); },
@@ -50,11 +51,75 @@ function app(finds = history, {api, marks = {}, library = [], renamedAliases = {
       changeChoice(form, id) { modalChange({target: {form, id}}); },
       saveComparison(form) { return SUB['cmp-save'](form); },
       chooseCollection(value, checked) { boxes = [{value, checked}]; ACT['col-save'](); },
+      chooseIdea(names, id) {
+        openIdeaPicker(names);
+        const query = document.querySelector;
+        document.querySelector = s => s === 'input[name=idea]:checked' ? {value:id} : s === '#rel-pick' ? {value:'build'} : null;
+        try { ACT['idea-add'](); } finally { document.querySelector = query; }
+      },
+      UNDO, evName, mapOpen, markedOrWatchedRepo, deferredRows, deferralOf,
       repo, repoHref, repoItemKey, inCollections, collectionPage, searchAll, SEARCH_UI, LIB_UI,
       openCompare, openCollectPicker, agentActs, peekHtml, ACT, CHG, INP, S, placeCount, VIEWS,
       window, effectiveEffects, setEffects, arrangement, queueCount})`, ctx);
 }
 const names = a => Array.from(a.html.matchAll(/data-act="today-sel" data-name="([^"]+)/g), m => m[1]);
+{
+  const marks = {'un/listed': {deferral: {on_activity: 'any_push', updated_at: first}}};
+  const library = [{slug: 'outside', title: 'Outside Tool', tags: []}];
+  const a = app(history, {marks, library, renamedAliases: {'un/listed': ['old/watch']}});
+  a.window.GR_DATA.ideas.push({id: 'demo', title: 'Demo'});
+  a.open();
+  a.chooseIdea(['un/listed', 'old/watch', 'UN/LISTED', 'page:outside', 'outside'], 'demo');
+  const st = a.S.ideas.demo;
+  assert.equal(st.added.length, 2);
+  const [watch, page] = st.added;
+  assert.match(watch.source, /from your saved marks/);
+  assert.equal(watch.link, 'https://github.com/un/listed');
+  assert.match(page.source, /from the library/);
+  assert.equal(page.link, '');
+  for (const [item, id, path] of [[watch, 'un/listed', 'repo/un/listed'], [page, 'outside', 'page/outside']]) {
+    assert.ok(a.evName(item).includes(`href="#/library/${path}" data-peek="${id}"`));
+    assert.equal(a.mapOpen({dataset: {name: item.name}}), id);
+  }
+  a.chooseIdea(['old/watch', 'outside'], 'demo');
+  assert.deepEqual({...a.toasts.at(-1)}, {text: 'Already in Demo', undo: null});
+  a.chooseIdea(['never/seen'], 'demo');
+  assert.deepEqual({...a.toasts.at(-1)}, {text: 'Could not find that repo', undo: null});
+  assert.equal(st.added.length, 2);
+  assert.equal(a.UNDO.length, 1);
+  a.undoLast();
+  assert.equal(st.added.length, 0);
+}
+for (const target of ['old/tool', 'new/tool']) {
+  const marks = {[target]: {deferral: {on_activity: 'any_push', updated_at: first}}};
+  const old = {lineage_kind: 'renamed_or_transferred', canonical_repo: 'new/tool', canonical_display_name: 'New/Tool',
+    signal_pushed_at: latest, readiness_score: 77};
+  const deferredSignals = {'old/tool': old, 'new/tool': {lineage_kind: null, signal_pushed_at: null, readiness_score: null}};
+  const a = app(history, {marks, deferredSignals, renamedAliases: {'new/tool': ['old/tool']}});
+  const current = a.markedOrWatchedRepo('new/tool');
+  assert.equal(current.full_name, 'New/Tool');
+  assert.equal(current.lineage_kind, 'canonical');
+  assert.equal(current.canonical_repo, null);
+  assert.equal(current.readiness_score, 77);
+  assert.equal(a.deferralOf('new/tool').state, 'due');
+  const [deferred] = a.deferredRows(false);
+  assert.equal(deferred.watch.state, 'due');
+  assert.equal(deferred.readiness_score, 77);
+  const context = a.agentContext({kind: 'repo', id: 'new/tool'}).repo;
+  assert.equal(context.pushed, latest);
+  assert.equal(context.readiness_score, 77);
+  assert.equal(context.deferral.state, 'due');
+  assert.equal(context.canonical_repo, undefined);
+  a.go('library', 'repo', 'new', 'tool');
+  assert.doesNotMatch(a.html, /Moved to/);
+  assert.match(a.html, /Readiness 77/);
+  assert.equal(a.repo('new/tool'), undefined);
+  assert.equal(a.repo('old/tool'), undefined);
+  assert.equal(old.lineage_kind, 'renamed_or_transferred');
+  deferredSignals['new/tool'] = {readiness_score: 0, vitality_stale: false};
+  assert.equal(a.markedOrWatchedRepo('new/tool').readiness_score, 0);
+  assert.equal(a.deferralOf('new/tool').state, 'active');
+}
 {
   const replaced = (name, kind) => ({full_name: name, lineage_kind: kind});
   const fork = replaced('copy/tool', 'trivial_fork');

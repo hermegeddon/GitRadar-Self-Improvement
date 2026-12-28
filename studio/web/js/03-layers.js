@@ -240,7 +240,7 @@ ACT['defer-clear'] = el => {
   changeMarks([name], 'deferral', null, 'Cleared deferral on ' + name);
 };
 SUB['defer-save'] = form => {
-  const name = form.dataset.name, row = repo(name) || D.deferredSignals?.[repoKey(name)];
+  const name = form.dataset.name, row = compareRecord(name) || deferredSignalRow(name);
   const until = $('#defer-until').value || null, on_activity = $('#defer-activity').value;
   if (!until && on_activity === 'none') return toast('Choose a date or an activity trigger', null);
   const reason = normalizeNote($('#defer-reason').value);
@@ -570,15 +570,26 @@ function openIdeaPicker(names) {
   ACT['idea-add'] = () => {
     const id = $('input[name=idea]:checked').value, rel = $('#rel-pick').value; const i = idea(id);
     closeModal();
-    const st = ideaState(id); const before = (st.added || []).slice();
+    const st = ideaState(id);
+    const before = (st.added || []).slice();
+    const seen = new Set(before.map(a => canonicalCompareKey(a.name)));
+    const resolved = names.map(compareRecord).filter(Boolean);
+    const toAdd = [];
+    for (const r of resolved) {
+      const key = canonicalCompareKey(recordId(r));
+      if (seen.has(key)) continue;
+      seen.add(key);
+      toAdd.push(r);
+    }
+    if (!toAdd.length) return toast(resolved.length ? 'Already in ' + i.title : 'Could not find that repo', null);
+
     doAction(`Added to ${i.title} as ${REL[rel].label.toLowerCase()}`, () => {
       st.added = before.slice();
-      for (const name of names) {
-        const r = repoOrPage(name);
-        if (!r || st.added.some(a => a.name === r.full_name)) continue;
-        const origin = r.findDays.length ? "Today's finds" : 'the library';
+      for (const r of toAdd) {
+        const origin = r.findDays.length ? "Today's finds" : r.libSlugs?.length ? 'the library' : 'your saved marks';
         st.added.push({id: 'add-' + uid(), rel, name: r.full_name, kind: 'repo', stars: r.stars,
-          why: r.description || '', source: 'Added by you from ' + origin + ', ' + fdate(D.today), link: r.url});
+          why: r.description || '', source: 'Added by you from ' + origin + ', ' + fdate(D.today),
+          link: r.url || (r.noRepo ? '' : 'https://github.com/' + r.full_name)});
         logEvent(`Added ${r.full_name} (${REL[rel].label.toLowerCase()})`, id);
       }
     }, () => { st.added = before; });

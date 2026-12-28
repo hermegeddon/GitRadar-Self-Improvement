@@ -454,6 +454,60 @@ class PageTests(StudioCase):
         self.browser.evaluate(tab, """$('.compare a[href="#/library/repo/un/listed"]').click()""")
         self.wait_js(tab, """!$('.compare') && !repo('un/listed') && $('main h1').textContent === 'un/listed'""")
 
+    def test_watch_only_repo_can_be_added_once_to_idea_evidence_and_opened_on_map(self):
+        self.radar.set_outcome_deferral("un/listed", {})
+        tab = self.browser.open(f"http://127.0.0.1:{self.port}/#/library/repo/un/listed")
+        self.assertIn("Add to idea", self.browser.drawn(tab))
+        add = """$('[data-act="add-idea"]').click(); $('[data-act="idea-add"]').click()"""
+        self.browser.evaluate(tab, add)
+        self.browser.evaluate(tab, add)
+        self.assertIn("Already in ", self.browser.evaluate(tab, "$('#toasts').innerText"))
+        added = self.browser.evaluate(tab, "ideaState(ideasOrdered()[0].id).added")
+        self.assertEqual([item["name"] for item in added], ["un/listed"])
+        self.assertEqual(added[0]["link"], "https://github.com/un/listed")
+        self.browser.evaluate(tab, "location.hash = '#/ideas/' + ideasOrdered()[0].id + '/evidence'")
+        self.wait_js(tab, """$('.ev-item a[data-peek="un/listed"][href="#/library/repo/un/listed"]')""")
+        self.assertIn("your saved marks", self.browser.evaluate(tab, "$('main').innerText"))
+        self.browser.evaluate(tab, "location.hash = '#/ideas/' + ideasOrdered()[0].id + '/map'")
+        item = """$('[data-act="map-open"][data-name="un/listed"]')"""
+        self.wait_js(tab, item)
+        self.browser.evaluate(tab, item + ".click()")
+        self.wait_js(tab, "!$('#peek').hidden && $('#peek').innerText.includes('un/listed')")
+
+    def test_renamed_watch_uses_old_measurements_in_detail_and_agent_until_polled(self):
+        from contextlib import closing
+        from unittest.mock import patch
+        from gitradar_signals_core import open_writer
+
+        with closing(open_writer(Path(self.data, "repo-signals.sqlite"))) as db:
+            db.execute("""INSERT INTO repo_signals
+                          (repo_norm, lineage_kind, canonical_repo, canonical_display_name, readiness_score, pushed_at)
+                          VALUES ('old/tool', 'renamed_or_transferred', 'new/tool', 'New/Tool', 77, '2026-12-05T00:00:00Z')""")
+            db.commit()
+        self.radar.set_outcome_deferral("new/tool", {"on_activity": "any_push"}, now="2026-12-01T00:00:00Z")
+        agent = self.server.RequestHandlerClass.agent
+        with patch.object(self.module.Agent, "status", return_value={"ready": True}), \
+                patch.object(agent, "ask", return_value={"html": "<p>Received</p>"}) as ask:
+            tab = self.browser.open(f"http://127.0.0.1:{self.port}/#/library/repo/new/tool")
+            text = self.browser.drawn(tab)
+            self.assertIn("New/Tool", text)
+            self.assertIn("Readiness 77", text)
+            self.assertIn("Due for review", text)
+            self.assertNotIn("Moved to", text)
+            self.browser.evaluate(tab, """$('[data-act="ask-repo"]').click(); $('[data-act="agent-ask"]').click()""")
+            self.wait_js(tab, "$('#agent-log').innerText.includes('Received')")
+            repo = ask.call_args.args[2]["repo"]
+        self.assertEqual(repo["name"], "New/Tool")
+        self.assertEqual(repo["readiness_score"], 77)
+        self.assertEqual(repo["pushed"], "2026-12-05T00:00:00Z")
+        self.assertEqual(repo["deferral"]["state"], "due")
+        self.assertNotIn("canonical_repo", repo)
+        self.browser.evaluate(tab, """$('[data-act="agent-close"]').click(); $('[data-act="defer-repo"]').click();
+            $('#defer-reason').value = 'Wait for another push'; $('[form="defer-form"]').click()""")
+        self.wait_js(tab, "!marking && deferralOf('new/tool')?.state === 'active'")
+        watch = self.studio.marks()["new/tool"]["deferral"]
+        self.assertEqual(watch["baseline_pushed_at"], repo["pushed"])
+
     def test_ask_about_comparison_sends_public_watch_signals_only(self):
         from contextlib import closing
         from unittest.mock import patch

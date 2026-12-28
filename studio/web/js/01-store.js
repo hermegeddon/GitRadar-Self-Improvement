@@ -239,17 +239,19 @@ function mergeReplacements(target, row) {
   for (const item of row.replaced_repos) items.set(repoKey(item.full_name), item);
   target.replaced_repos = [...items.values()];
 }
+const LINEAGE_FIELDS = ['lineage_kind', 'canonical_repo', 'canonical_display_name', 'parent_repo',
+  'parent_display_name', 'parent_stars', 'fork_count', 'post_fork_commit_days'];
+const SIGNAL_FIELDS = ['vitality_tier', 'vitality_stale', 'days_since_last_commit', 'last_commit_date',
+  'commit_days_14d', 'relevance_score', 'readiness_score', 'star_farm_penalty', 'platform_fit', 'buy_in',
+  'caution_flags', 'activity_kind', 'activity_changed_at', 'pitch_similarity', 'weekly_activity',
+  'signal_pushed_at', 'head_sha', 'is_archived', 'has_license', 'license_spdx', 'test_count', 'commit_count',
+  'hook', 'doubt', 'saturated', 'execution_doubt', 'install_status', 'install_source'];
 function copySignals(target, row) {
   mergeReplacements(target, row);
-  for (const key of ['lineage_kind', 'canonical_repo', 'canonical_display_name', 'parent_repo',
-    'parent_display_name', 'parent_stars', 'fork_count', 'post_fork_commit_days']) {
+  for (const key of LINEAGE_FIELDS) {
     if (row[key] != null || target[key] == null) target[key] = row[key];
   }
-  for (const key of ['vitality_tier', 'vitality_stale', 'days_since_last_commit', 'last_commit_date',
-    'commit_days_14d', 'relevance_score', 'readiness_score', 'star_farm_penalty', 'platform_fit', 'buy_in',
-    'caution_flags', 'activity_kind', 'activity_changed_at', 'pitch_similarity', 'weekly_activity',
-    'signal_pushed_at', 'head_sha', 'is_archived', 'has_license', 'license_spdx', 'test_count', 'commit_count',
-    'hook', 'doubt', 'saturated', 'execution_doubt', 'install_status', 'install_source']) target[key] = row[key];
+  for (const key of SIGNAL_FIELDS) target[key] = row[key];
 }
 function addLibraryPage(p) {
   /* A library page: registered once, from the loaded set at start or from a full-library search later. */
@@ -330,13 +332,29 @@ function canonicalCompareKey(id) {
   const key = repoItemKey(String(id).replace(/^page:/i, ''));
   return aliasToCanonical.get(key) || key;
 }
+function hasSignalData(row) {
+  return row != null && typeof row === 'object'
+    && (SIGNAL_FIELDS.some(key => row[key] != null) || LINEAGE_FIELDS.some(key => row[key] != null));
+}
+function deferredSignalRow(name, forTarget = null) {
+  const key = repoKey(name), canon = aliasToCanonical.get(key) || key;
+  const signals = D.deferredSignals || {};
+  const candidates = new Set([canon, key, ...(D.renamedAliases?.[canon] || [])]);
+  const measured = [...candidates].find(k => hasSignalData(signals[k]));
+  const raw = signals[measured ?? canon] || signals[key] || null;
+  if (measured === canon || raw?.lineage_kind !== 'renamed_or_transferred' || repoKey(forTarget || canon) !== canon) return raw;
+
+  // Borrow the last readings without showing the current repo as a move to itself.
+  const display = raw.canonical_display_name;
+  return {...raw, full_name: repoKey(display) === canon ? display : canon,
+    lineage_kind: 'canonical', canonical_repo: null, canonical_display_name: null};
+}
 function markedOrWatchedRepo(id) {
   if (typeof id !== 'string' || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(id)) return null;
-  const key = repoKey(id), canon = aliasToCanonical.get(key) || key;
-  const signals = D.deferredSignals?.[key] || D.deferredSignals?.[canon];
+  const signals = deferredSignalRow(id, id);
   const marks = marksOf(id);
   if (!signals && !AXES.some(axis => marks[axis])) return null;
-  const rec = {full_name: marks.name || id, description: '', libSlugs: [], findDays: []};
+  const rec = {full_name: signals?.full_name || marks.name || id, description: '', libSlugs: [], findDays: []};
   if (signals) copySignals(rec, signals);
   return rec;
 }
@@ -416,7 +434,7 @@ function evaluateDeferral(deferral, row = {}, today = D.now || D.today) {
 }
 function deferralOf(name) {
   const key = repoKey(name);
-  const row = repo(name) || D.deferredSignals?.[key] || D.deferredSignals?.[aliasToCanonical.get(key)];
+  const row = repo(name) || repo(aliasToCanonical.get(key)) || deferredSignalRow(name);
   return evaluateDeferral(marksOf(name).deferral, row);
 }
 function deferralLabel(d) {

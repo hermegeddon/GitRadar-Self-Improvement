@@ -46,7 +46,7 @@ if _SCRIPT_DIR not in sys.path:
 
 from gitradar_display import DisplayData, cache_path, install_summary
 from gitradar_local_installs import scan_local_installs, write_installs_cache
-from gitradar_signals_core import alias_map, repo_name, resolve_library_repo
+from gitradar_signals_core import alias_map, resolve_library_repo
 
 
 RUN_HISTORY_DAYS = 40
@@ -313,11 +313,8 @@ def canonicalize_finds(finds, display, scorer_fn):
     for day in sorted(finds, reverse=True):
         for row in finds[day]:
             native.setdefault(row["full_name"].lower(), row)
-    for name, row in display.signals.items():
-        canonical = repo_name(row.get("canonical_repo"))
-        if (row.get("lineage_kind") == "renamed_or_transferred" and canonical
-                and repo_name(name) and name.lower() != canonical):
-            aliases.setdefault(canonical, set()).add(name.lower())
+    for old, canonical in alias_map(display.signals).items():
+        aliases.setdefault(canonical, set()).add(old)
 
     for day, rows in finds.items():
         cards = {}
@@ -1013,7 +1010,10 @@ class Studio:
         score = read_score(self.score_path)
         marks = self.marks()
         watched = {key for key, mark in marks.items() if mark.get("deferral")}
-        watched.update(name for name, old in aliases.items() if watched.intersection(old))
+        for name, old in aliases.items():
+            if name in watched or watched.intersection(old):
+                watched.add(name)
+                watched.update(alias for alias in old if alias in display.signals)
         check = state.get("lastCheck") if isinstance(state.get("lastCheck"), dict) else None
         evidence = state.get("evidence") if isinstance(state.get("evidence"), dict) else {}
         for idea in ideas:

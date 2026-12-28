@@ -108,8 +108,8 @@ function ideaBrief(i) {
 }
 INP['idea-notes'] = el => { ideaState(el.dataset.id).notes = el.value; save(); };
 function evName(e) {
-  const r = e.kind === 'repo' ? repo(e.name) : null;
-  if (r) return `<a href="${repoHref(e.name)}" data-peek="${attr(e.name)}">${esc(e.name)}</a>`;
+  const r = e.kind === 'repo' ? compareRecord(e.name) : null;
+  if (r) return `<a href="${repoHref(recordId(r))}" data-peek="${attr(recordId(r))}">${esc(e.name)}</a>`;
   if (e.link) return `<a href="${attr(e.link)}" target="_blank" rel="noopener">${esc(e.name)}</a>`;
   return esc(e.name);
 }
@@ -194,7 +194,12 @@ function bindMap() {
     g.addEventListener('click', () => mapOpen(g)); g.addEventListener('keydown', e => { if (e.key === 'Enter') mapOpen(g); });
   });
 }
-function mapOpen(el) { const nm = el.dataset.name; if (repo(nm)) showPeek(el, nm); else { const row = $(`.map-list [data-ev="${CSS.escape(el.dataset.ev)}"]`); if (row) { row.scrollIntoView({block: 'nearest'}); row.focus(); } } }
+function mapOpen(el) {
+  const r = compareRecord(el.dataset.name);
+  if (r) return showPeek(el, recordId(r));
+  const row = $(`.map-list [data-ev="${CSS.escape(el.dataset.ev)}"]`);
+  if (row) { row.scrollIntoView({block: 'nearest'}); row.focus(); }
+}
 ACT['map-open'] = el => mapOpen(el);
 
 function ideaPlan(i) {
