@@ -53,7 +53,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 SCRIPT_NAME = os.path.basename(__file__)
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -149,6 +149,9 @@ USAGE = f"""Usage: {SCRIPT_NAME} build [--settings PATH]
                          [--note TEXT | --clear] [--settings PATH]
        {SCRIPT_NAME} mark <owner/name> --note TEXT [--settings PATH]
        {SCRIPT_NAME} marks [--state STATE] [--json] [--settings PATH]
+       {SCRIPT_NAME} defer OWNER/NAME [--days N | --until YYYY-MM-DD] [--on-activity none|any_push|substantive_update]
+                           [--reason TEXT] [--clear] [--settings PATH]
+       {SCRIPT_NAME} deferrals [--due] [--json] [--settings PATH]
 
 Commands:
   build          Rebuild the whole index from the configured sources.
@@ -2516,9 +2519,46 @@ def parse_mark_args(args):
     return {"name": name, "mark": mark, "note": note, "clear": clear}
 
 
+def parse_defer_args(args):
+    days, args = _take(args, "--days")
+    until, args = _take(args, "--until")
+    trigger, args = _take(args, "--on-activity")
+    reason, args = _take(args, "--reason")
+    clear = "--clear" in args
+    if clear:
+        args.remove("--clear")
+        if any(value is not None for value in (days, until, trigger, reason)):
+            raise IndexToolError("--clear takes no deferral options")
+    if len(args) != 1 or args[0].startswith("-") or not REPO_SHAPE.fullmatch(args[0]) or any(
+            part in (".", "..") for part in args[0].split("/")):
+        raise IndexToolError("defer needs owner/name and recognised options only")
+    if clear:
+        return {"name": args[0], "deferral": None}
+    if days is not None and until is not None:
+        raise IndexToolError("choose --days or --until")
+    if days is None and until is None and trigger is None:
+        days, trigger = "30", "any_push"
+    if days is not None:
+        if not re.fullmatch("[0-9]{1,4}", days) or not 1 <= int(days) <= 3650:
+            raise IndexToolError("--days needs an integer between 1 and 3650")
+        until = (date.today() + timedelta(days=int(days))).isoformat()
+    if until is not None and not until.strip():
+        raise IndexToolError("--until needs a date")
+    fields = {"until": until, "reason": reason or ""}
+    if trigger is not None:
+        fields["on_activity"] = trigger
+    return {"name": args[0], "deferral": fields}
+
+
 def parse_args(args):
     """(command, options, settings_path). Raises IndexToolError on a bad line."""
     settings_path, args = _take(args, "--settings")
+    if args and args[0] == "defer":
+        return "defer", parse_defer_args(args[1:]), settings_path
+    if args and args[0] == "deferrals":
+        if any(arg not in ("--due", "--json") for arg in args[1:]):
+            raise IndexToolError("deferrals accepts only --due, --json and --settings")
+        return "deferrals", {"due": "--due" in args, "as_json": "--json" in args}, settings_path
     if args and args[0] == "mark":
         return "mark", parse_mark_args(args[1:]), settings_path
     state, args = _take(args, "--state")
@@ -2763,6 +2803,48 @@ def clear_mark(radar, name, mark):
     return f"cleared {mark} on {ident}"
 
 
+def run_defer(radar, name, deferral):
+    if deferral is not None:
+        fields = DisplayData(radar.SETTINGS, radar.DATA_DIR).fields(name)
+        deferral.update(baseline_pushed_at=fields["signal_pushed_at"],
+                        baseline_activity_changed_at=fields["activity_changed_at"])
+    try:
+        saved = radar.set_outcome_deferral(name, deferral)["deferral"]
+    except (ValueError, radar.OutcomesUnreadable, OSError) as exc:
+        print(f"{SCRIPT_NAME}: {exc}", file=sys.stderr)
+        return 2
+    if saved:
+        print(f"{name} deferred until {saved['until'] or 'activity'} (on activity: {saved['on_activity']})")
+    else:
+        print(f"{name} deferral cleared")
+    return 0
+
+
+def evaluated_deferrals(radar, records):
+    display = None
+    for name, record in sorted(records.items()):
+        if record.get("deferral"):
+            display = display or DisplayData(radar.SETTINGS, radar.DATA_DIR)
+            status = radar.deferral_status(record["deferral"], display.fields(name), today=date.today().isoformat())
+            yield {"name": name, **status, "verdict": record["verdict"], "known": record["known"]}
+
+
+def run_deferrals(radar, due, as_json):
+    rows = list(evaluated_deferrals(radar, radar.resolve_all_marks(radar.load_outcomes())))
+    outstanding = [row for row in rows if row["state"] == "due" and not row["verdict"] and not row["known"]]
+    if due:
+        rows = outstanding
+    if as_json:
+        print(json.dumps({"deferrals": rows, "due_count": len(outstanding)}, indent=2))
+    elif not rows:
+        print("no due deferrals" if due else "no deferrals recorded")
+    else:
+        for row in rows:
+            print(f"{row['name']:32} {row['state']:7} {row.get('until') or '-':10} "
+                  f"{row.get('on_activity', 'none'):20} {one_line(row.get('reason', ''))}")
+    return 0
+
+
 def run_marks(radar, state, as_json):
     """List the recorded marks, newest first, with each repo's note and the recorder's summary."""
     rows = list(reversed(radar.read_outcomes(state=state)))
@@ -2773,15 +2855,22 @@ def run_marks(radar, state, as_json):
         shown = {name: record for name, record in records.items() if state is None or name in marked}
         print(json.dumps({"events": rows, "repos": shown, "summary": summary}, indent=2))
         return 0
+    tags = {}
+    for watch in evaluated_deferrals(radar, records):
+        label = "due" if watch["state"] == "due" else "until " + (watch.get("until") or "activity")
+        tags[watch["name"]] = f"  [deferred {label}]"
     note_only = [record for name, record in records.items() if name not in marked] if state is None else []
     if not rows and not note_only:
         print("no marks recorded")
     for row in rows:
         line = f"{row['finding']:32} {row['state']:12} x{row.get('count', 0):<3} {row.get('last_at', '')}"
-        note = records.get(radar.finding_identity(row["finding"]), {}).get("note")
+        name = radar.finding_identity(row["finding"])
+        note = records.get(name, {}).get("note")
+        line += tags.get(name, "")
         print(line + (f"  {one_line(note)}" if note else ""))
     for record in note_only:
-        print(f"{record['name']:32} {'note only':12} {'':4} {record['at']}  {one_line(record['note'])}")
+        label = "note only" if record["note"] else "deferred"
+        print(f"{record['name']:32} {label:12} {'':4} {record['at']}{tags.get(record['name'], '')}  {one_line(record['note'])}")
     print("summary: " + ", ".join(f"{name} {summary[name]}" for name in MARK_STATES))
     return 0
 
@@ -2813,6 +2902,10 @@ def main(argv):
         return 2
 
     # Marks are the recorder's, not the index's: they work before any build.
+    if command == "defer":
+        return run_defer(radar, **options)
+    if command == "deferrals":
+        return run_deferrals(radar, **options)
     if command == "mark":
         return run_mark(radar, options["name"], options["mark"], options["note"], options["clear"])
     if command == "marks":

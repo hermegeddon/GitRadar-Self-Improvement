@@ -1,9 +1,9 @@
 /* Discoveries: list + reading pane; one click or one key per mark; a note per repo; bulk mark; filters; add to idea. */
-const TODAY_UI = {signals: {}, sel: null, checked: new Set(), filter: 'all', withTried: false, kind: '', lang: '', day: null, page: [], total: 0, query: '', route: null};
+const TODAY_UI = {signals: {}, sel: null, checked: new Set(), filter: 'all', withTried: false, withSettled: false, kind: '', lang: '', day: null, page: [], total: 0, query: '', route: null};
 /* Undo and a failed save can only take back the latest edit of each repo's axis. */
 function changeMarks(names, axis, value, label) {
   const changes = names.map(name => ({name, key: repoKey(name), before: marksOf(name)[axis]}))
-    .filter(c => c.before !== value);
+    .filter(c => !sameAxisValue(axis, c.before, value));
   if (!changes.length) { toast('No change: that is already set', null); render(); return; }
 
   const listBefore = ROUTE.place === 'today' ? todayList() : [];
@@ -12,13 +12,13 @@ function changeMarks(names, axis, value, label) {
   const backToRow = c => { if (c.name === selected && TODAY_UI.sel === successor) TODAY_UI.sel = selected; };
   function restoreAliases(aliases, onFail) {
     for (const {alias, name, before, revision} of aliases) {
-      if (AXIS_REV.get(alias + '|' + axis) === revision && axisOf(S.marks, alias, axis) === BLANK_MARKS[axis]) {
+      if (AXIS_REV.get(alias + '|' + axis) === revision && sameAxisValue(axis, axisOf(S.marks, alias, axis), BLANK_MARKS[axis])) {
         setLocalAxis(alias, axis, before, {name}, onFail);
       }
     }
   }
   doAction(label, () => {
-    const stamp = axis === 'note' ? {} : {at: new Date().toISOString()};
+    const stamp = (axis === 'note' || axis === 'deferral') ? {} : {at: new Date().toISOString()};
     changes.forEach(c => {
       // Undo restores each value under the name that owned it before the edit.
       c.ownBefore = axisOf(S.marks, c.key, axis);
@@ -27,14 +27,14 @@ function changeMarks(names, axis, value, label) {
       const deferredAliases = [];
       c.saved = saved;
       c.deferredAliases = deferredAliases;
-      if (value === BLANK_MARKS[axis] || axis === 'verdict' || axis === 'note') {
+      if (sameAxisValue(axis, value, BLANK_MARKS[axis]) || ['verdict', 'note', 'deferral'].includes(axis)) {
         for (const alias of D.renamedAliases?.[c.key] || []) {
           const before = axisOf(S.marks, alias, axis);
-          if (before === BLANK_MARKS[axis]) {
+          if (sameAxisValue(axis, before, BLANK_MARKS[axis])) {
             // A pending edit may already have cleared this alias locally. Only a failed save
             // needs to recover that value. Undo belongs to the edit that cleared it.
             const original = axisOf(SYNCED_MARKS, alias, axis);
-            if (c.ownBefore !== saved && original !== BLANK_MARKS[axis]) {
+            if (!sameAxisValue(axis, c.ownBefore, saved) && !sameAxisValue(axis, original, BLANK_MARKS[axis])) {
               deferredAliases.push({alias, name: SYNCED_MARKS[alias].name || alias, before: original,
                 revision: AXIS_REV.get(alias + '|' + axis)});
             }
@@ -47,7 +47,7 @@ function changeMarks(names, axis, value, label) {
       }
       c.revision = setLocalAxis(c.key, axis, value, {name: c.name, ...stamp}, unsaved => {
         restoreAliases(c.aliases);
-        if (axisOf(SYNCED_MARKS, c.key, axis) === saved) restoreAliases(deferredAliases);
+        if (sameAxisValue(axis, axisOf(SYNCED_MARKS, c.key, axis), saved)) restoreAliases(deferredAliases);
         if (axis === 'note' && !NOTE_DRAFTS.has(c.key)) NOTE_DRAFTS.set(c.key, unsaved);
         backToRow(c);
       });
@@ -56,17 +56,17 @@ function changeMarks(names, axis, value, label) {
     successor = TODAY_UI.sel;
   }, () => {
     const current = changes.filter(c => AXIS_REV.get(c.key + '|' + axis) === c.revision
-      && axisOf(S.marks, c.key, axis) === value);
+      && sameAxisValue(axis, axisOf(S.marks, c.key, axis), value));
     current.forEach(c => {
       c.revision = setLocalAxis(c.key, axis, c.ownBefore, {name: c.name}, () => {
         // Undo can reinstate an earlier edit that was still waiting for its first save.
-        if (axisOf(SYNCED_MARKS, c.key, axis) === c.saved) restoreAliases(c.deferredAliases);
+        if (sameAxisValue(axis, axisOf(SYNCED_MARKS, c.key, axis), c.saved)) restoreAliases(c.deferredAliases);
       });
       restoreAliases(c.aliases, () => {
         // A refused restore must cancel the pending clear without undoing a newer edit.
         const savedNow = axisOf(SYNCED_MARKS, c.key, axis);
-        if (AXIS_REV.get(c.key + '|' + axis) === c.revision && c.ownBefore === BLANK_MARKS[axis]
-            && axisOf(S.marks, c.key, axis) === BLANK_MARKS[axis] && savedNow !== BLANK_MARKS[axis]) {
+        if (AXIS_REV.get(c.key + '|' + axis) === c.revision && sameAxisValue(axis, c.ownBefore, BLANK_MARKS[axis])
+            && sameAxisValue(axis, axisOf(S.marks, c.key, axis), BLANK_MARKS[axis]) && !sameAxisValue(axis, savedNow, BLANK_MARKS[axis])) {
           setLocalAxis(c.key, axis, savedNow, {name: c.name, at: SYNCED_MARKS[c.key]?.at || ''});
         }
       });
@@ -124,7 +124,7 @@ for (const day of scanDays) for (const f of D.finds[day]) {
   if (!firstSeen.has(key)) firstSeen.set(key, day);
 }
 const latestScan = scanDays[scanDays.length - 1] || D.today;
-const discoveryViews = {new: 'New discoveries', queue: 'Review queue', want: 'Want to try', all: 'All discoveries'};
+const discoveryViews = {new: 'New discoveries', queue: 'Review queue', deferred: 'Deferred', want: 'Want to try', all: 'All discoveries'};
 // Stable passes round-robin owners, then languages, without crossing a date or score boundary.
 function spreadTies(rows, group) {
   const counts = new Map();
@@ -152,7 +152,7 @@ const nonQuarantinedHistory = discoveryHistory.filter(f => !isQuarantined(f));
 function queueCount() {
   let count = 0;
   for (const f of nonQuarantinedHistory) if (needsReview(f.full_name)) count++;
-  return count;
+  return count + dueOutsideHistory().filter(r => !isQuarantined(r)).length;
 }
 const discoveryKeys = new Set(discoveryHistory.map(f => repoKey(f.full_name)));
 const aliasToCanonical = new Map();
@@ -172,11 +172,28 @@ function wantedRows(withTried) {
     return m.want && (withTried || !m.tried);
   });
 }
+function deferredRows(withSettled) {
+  const rows = new Map();
+  for (const [key, mark] of Object.entries(S.marks)) {
+    if (!mark.deferral) continue;
+    const name = aliasToCanonical.get(key) || key;
+    const current = marksOf(name);
+    if (!withSettled && (current.verdict || current.known)) continue;
+    const row = repo(name) || {full_name: name};
+    rows.set(name, {...row, first: firstSeen.get(name), watch: deferralOf(name)});
+  }
+  return [...rows.values()].sort((a, b) => (b.watch.state === 'due') - (a.watch.state === 'due')
+    || (a.watch.until || '9999-12-31').localeCompare(b.watch.until || '9999-12-31'));
+}
+function dueOutsideHistory() {
+  return deferredRows(false).filter(r => !discoveryKeys.has(repoKey(r.full_name)) && r.watch.state === 'due');
+}
 function showingQuarantined(filters = TODAY_UI.signals) {
   return !!(filters.quarantined || filters.flags === 'suspected_impersonator' || filters.lineage === 'suspected_impersonator');
 }
 function discoveryScope(view, day) {
-  if (view === 'queue') return discoveryHistory.filter(f => needsReview(f.full_name));
+  if (view === 'deferred') return deferredRows(TODAY_UI.withSettled);
+  if (view === 'queue') return discoveryHistory.filter(f => needsReview(f.full_name)).concat(dueOutsideHistory());
   if (view === 'want') return wantedRows(TODAY_UI.withTried);
   if (!day) return discoveryHistory;
   if (view === 'new' && day === latestScan) return discoveryHistory.filter(f => f.first === day);
@@ -184,10 +201,10 @@ function discoveryScope(view, day) {
   return view === 'new' ? rows.filter(f => f.first === day) : rows;
 }
 function discoveries(view, day, rows = discoveryScope(view, day)) {
-  return view === 'want' || showingQuarantined() ? rows : rows.filter(f => !isQuarantined(f));
+  return view === 'want' || view === 'deferred' || showingQuarantined() ? rows : rows.filter(f => !isQuarantined(f));
 }
 function todayList(all = discoveries(TODAY_UI.view, TODAY_UI.day)) {
-  const filters = TODAY_UI.view === 'want' ? {...TODAY_UI.signals, quarantined: true} : TODAY_UI.signals;
+  const filters = ['want', 'deferred'].includes(TODAY_UI.view) ? {...TODAY_UI.signals, quarantined: true} : TODAY_UI.signals;
   const terms = TODAY_UI.query.toLowerCase().split(/\s+/).filter(Boolean);
   const list = all.filter(f => {
     if (!matchesSignals(f, filters)) return false;
@@ -217,11 +234,12 @@ function revealSelection() {
 const TODAY_PAGE = 150;
 const viewHelp = {
   new: 'First seen in this scan, compared with earlier saved scans.',
+  deferred: 'Repos you put aside. Those due for review appear first and return to the review queue.',
   queue: 'Repos from all scans with no Verdict that you did not already know. Give a Verdict to move on.',
   want: 'What you set aside to try, from every scan and your library. Tried repos leave the list.',
   all: 'One entry per repo, newest discoveries first.',
 };
-const emptyView = {queue: 'Review queue is empty.', want: 'Nothing to try yet. Press 3 on a repo to add it here.'};
+const emptyView = {deferred: 'No deferred repos.', queue: 'Review queue is empty.', want: 'Nothing to try yet. Press 3 on a repo to add it here.'};
 VIEWS.today = {
   crumbs(r) { const day = r.q.get('day'); return scanDays.includes(day) && day !== latestScan ? [{label: fdate(day), href: '#/today?day=' + day}] : []; },
   render(r) {
@@ -231,7 +249,7 @@ VIEWS.today = {
     const day = byDay && scanDays.includes(r.q.get('day')) ? r.q.get('day') : view === 'new' ? latestScan : null;
     const route = r.q.toString();
     if (route !== TODAY_UI.route) {
-      Object.assign(TODAY_UI, {day, view, route, signals: {}, query: r.q.get('q') || '', sel: qsel, filter: 'all', withTried: false, lang: '', kind: ''});
+      Object.assign(TODAY_UI, {day, view, route, signals: {}, query: r.q.get('q') || '', sel: qsel, filter: 'all', withTried: false, withSettled: false, lang: '', kind: ''});
       TODAY_UI.checked.clear();
     }
     const scope = discoveryScope(view, day);
@@ -260,6 +278,7 @@ VIEWS.today = {
           <p class="help-line">${viewHelp[view]}</p>
           <div class="actions">
             <input type="search" id="today-search" class="input" style="flex:1;min-width:160px" data-input="today-search" value="${attr(TODAY_UI.query)}" aria-label="Search discoveries" placeholder="Search repos, descriptions, topics">
+            ${view === 'deferred' ? `<label class="actions small"><input type="checkbox" data-change="today-settled" ${TODAY_UI.withSettled ? 'checked' : ''}> Include settled</label>` : ''}
             ${view === 'want' ? `<label class="actions small"><input type="checkbox" data-change="today-tried" ${TODAY_UI.withTried ? 'checked' : ''}> Include tried</label>` : ''}
             ${!byDay ? '' : `<div class="seg" style="flex-wrap:wrap" role="tablist" aria-label="Show">${[['all', 'All', all.length], ['unmarked', 'Not marked', all.length - marked], ['marked', 'Marked', marked]].map(([id, l, c]) => `<button role="tab" aria-selected="${TODAY_UI.filter === id}" data-act="today-filter" data-f="${id}">${labelCount(l, c)}</button>`).join('')}</div>`}
             </div><div class="actions" style="margin-top:8px"><select class="input" data-change="today-kind" aria-label="Filter by kind" style="flex:1"><option value="">Any kind</option>${kinds.map(k => `<option value="${attr(k)}" ${TODAY_UI.kind === k ? 'selected' : ''}>${esc(classWord(k))}</option>`).join('')}</select>
@@ -309,7 +328,9 @@ function findPane(row, total) {
     ${markBar(name, true)}
     <p class="muted small" style="margin:0 0 16px">Keys 1 to 5 mark the selected find. ${esc(markWords(name))}.</p>
     ${noteEditor(name)}
+    ${deferralDetails(name)}${savedTradeoffs(name)}
     <div class="actions" style="margin-bottom:20px">
+      ${routeButtons(name, true)}
       <button class="btn" data-act="add-idea" data-name="${attr(name)}">${icon('ideas')}Add to idea</button>
       <button class="btn" data-act="collect-repo" data-name="${attr(name)}">${icon('folderplus')}Add to collection</button>
       <button class="btn" data-act="ask-repo" data-name="${attr(name)}">${icon('agent')}Ask agent</button>
@@ -361,6 +382,7 @@ INP['today-search'] = (el, e) => {
 };
 ACT['today-reset'] = () => { Object.assign(TODAY_UI, {signals: {}, sel: null, filter: 'all', kind: '', lang: '', query: ''}); render(); };
 CHG['today-kind'] = el => { TODAY_UI.kind = el.value; render(); };
+CHG['today-settled'] = el => { TODAY_UI.withSettled = el.checked; render(); };
 CHG['today-tried'] = el => { TODAY_UI.withTried = el.checked; render(); };
 CHG['today-lang'] = el => { TODAY_UI.lang = el.value; render(); };
 CHG['today-day'] = el => {
@@ -390,6 +412,7 @@ PLACE_KEYDOWN.today = e => {
     e.preventDefault(); setMark(TODAY_UI.sel, mark.id, {on: mark.axis === 'verdict'}); revealSelection();
   }
   else if (k === 'x' && TODAY_UI.sel) { if (TODAY_UI.checked.has(TODAY_UI.sel)) TODAY_UI.checked.delete(TODAY_UI.sel); else TODAY_UI.checked.add(TODAY_UI.sel); render(); }
+  else if (k === 'd' && TODAY_UI.sel) { e.preventDefault(); openDeferDialog(TODAY_UI.sel); }
   else if (k === 'c') { openCompare([...TODAY_UI.checked]); }
   else if (k === 'a' && TODAY_UI.sel) { openIdeaPicker([TODAY_UI.sel]); }
   else if (k === ' ' && TODAY_UI.sel) { e.preventDefault(); const r = $('.today [aria-selected=true] .t'); if (r) { if (!$('#peek').hidden) hidePeek(); else showPeek(r, TODAY_UI.sel); } }

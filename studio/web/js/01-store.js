@@ -9,7 +9,9 @@ const MARKS = [
   {id: 'known', label: 'Already known', key: '5', icon: 'known', axis: 'known', value: true},
 ];
 const MARK = Object.fromEntries(MARKS.map(m => [m.id, m]));
-const BLANK_MARKS = {verdict: null, want: false, tried: false, known: false, note: ''};
+const BLANK_MARKS = {verdict: null, want: false, tried: false, known: false, note: '', deferral: null};
+D.actions = Array.isArray(D.actions) ? D.actions : [];
+D.comparisons = Array.isArray(D.comparisons) ? D.comparisons : [];
 const AXES = Object.keys(BLANK_MARKS);
 const EFFECTS_MODES = ['auto', 'lite', 'full'];
 const STATUSES = [
@@ -65,10 +67,19 @@ const MARK_FAILED = new Map(); // what the page does if a change cannot be saved
 window.addEventListener?.('beforeunload', e => {
   if (marking || NOTE_DRAFTS.size) { e.preventDefault(); e.returnValue = true; }
 });
-function axisOf(store, key, axis) { return (store[key] || BLANK_MARKS)[axis]; }
+const DEFERRAL_FIELDS = ['until', 'on_activity', 'reason', 'baseline_pushed_at', 'baseline_activity_changed_at'];
+function cloneDeferral(d) { return d ? {...d} : null; }
+// Server timestamps are metadata. Only editable fields determine whether a save or undo is needed.
+function sameAxisValue(axis, a, b) {
+  if (axis !== 'deferral') return a === b;
+  if (!a || !b) return !a && !b;
+  return DEFERRAL_FIELDS.every(k => (a[k] ?? null) === (b[k] ?? null));
+}
+function axisOf(store, key, axis) { return store[key]?.[axis] ?? BLANK_MARKS[axis]; }
 function setAxis(store, key, axis, value, extra = {}) {
+  if (axis === 'deferral') value = cloneDeferral(value);
   const record = {...BLANK_MARKS, name: key, at: '', ...store[key], [axis]: value, ...extra};
-  if (AXES.some(a => record[a] !== BLANK_MARKS[a])) store[key] = record; else delete store[key];
+  if (AXES.some(a => !sameAxisValue(a, record[a], BLANK_MARKS[a]))) store[key] = record; else delete store[key];
 }
 function setLocalAxis(key, axis, value, extra, onFail) {
   const id = key + '|' + axis;
@@ -80,13 +91,14 @@ function setLocalAxis(key, axis, value, extra, onFail) {
 }
 function markRequest(name, axis, value) {
   if (axis === 'verdict') return {name, verdict: value === 'irrelevant' ? 'notforme' : value};
+  if (axis === 'deferral') return {name, deferral: value && Object.fromEntries(DEFERRAL_FIELDS.map(k => [k, value[k]]))};
   if (axis === 'note') return {name, note: value};
   return {name, toggle: axis, value};
 }
 /* The server's record wins on every axis except those changed here since the request went out. */
 function reconcile(key, sentAxis, sent, record) {
   for (const axis of AXES) {
-    const unchangedHere = axisOf(S.marks, key, axis) === (axis === sentAxis ? sent : axisOf(SYNCED_MARKS, key, axis));
+    const unchangedHere = sameAxisValue(axis, axisOf(S.marks, key, axis), axis === sentAxis ? sent : axisOf(SYNCED_MARKS, key, axis));
     setAxis(SYNCED_MARKS, key, axis, record[axis], {name: record.name, at: record.at});
     if (unchangedHere) setAxis(S.marks, key, axis, record[axis], {at: record.at});
   }
@@ -97,10 +109,10 @@ function nextUnsaved() {
   for (const [canonical, aliases] of Object.entries(D.renamedAliases || {})) {
     for (const axis of AXES) {
       const wanted = axisOf(S.marks, canonical, axis);
-      if (wanted === axisOf(SYNCED_MARKS, canonical, axis)) continue;
-      const restoringAlias = wanted === BLANK_MARKS[axis] && aliases.some(alias => {
+      if (sameAxisValue(axis, wanted, axisOf(SYNCED_MARKS, canonical, axis))) continue;
+      const restoringAlias = sameAxisValue(axis, wanted, BLANK_MARKS[axis]) && aliases.some(alias => {
         const restored = axisOf(S.marks, alias, axis);
-        return restored !== BLANK_MARKS[axis] && restored !== axisOf(SYNCED_MARKS, alias, axis);
+        return !sameAxisValue(axis, restored, BLANK_MARKS[axis]) && !sameAxisValue(axis, restored, axisOf(SYNCED_MARKS, alias, axis));
       });
       if (restoringAlias) {
         deferred.add(canonical + '|' + axis);
@@ -110,7 +122,7 @@ function nextUnsaved() {
     }
   }
   for (const key of new Set([...Object.keys(S.marks), ...Object.keys(SYNCED_MARKS)])) {
-    const axis = AXES.find(a => !deferred.has(key + '|' + a) && axisOf(S.marks, key, a) !== axisOf(SYNCED_MARKS, key, a));
+    const axis = AXES.find(a => !deferred.has(key + '|' + a) && !sameAxisValue(a, axisOf(S.marks, key, a), axisOf(SYNCED_MARKS, key, a)));
     if (axis) return {key, axis};
   }
   return null;
@@ -230,7 +242,8 @@ function copySignals(target, row) {
   for (const key of ['vitality_tier', 'vitality_stale', 'days_since_last_commit', 'last_commit_date',
     'commit_days_14d', 'relevance_score', 'readiness_score', 'star_farm_penalty', 'platform_fit', 'buy_in',
     'caution_flags', 'activity_kind', 'activity_changed_at', 'pitch_similarity', 'weekly_activity',
-    'install_status', 'install_source']) target[key] = row[key];
+    'signal_pushed_at', 'head_sha', 'is_archived', 'has_license', 'license_spdx', 'test_count', 'commit_count',
+    'hook', 'doubt', 'saturated', 'execution_doubt', 'install_status', 'install_source']) target[key] = row[key];
 }
 function addLibraryPage(p) {
   /* A library page: registered once, from the loaded set at start or from a full-library search later. */
@@ -241,8 +254,9 @@ function addLibraryPage(p) {
   const k = repoKey(name);
   const r = REPOS.get(k) || {full_name: name, libSlugs: [], findDays: []};
   copySignals(r, p);
+  r.summary_source = p.summary_source; r.has_research = p.has_research;
   if (!r.libSlugs.includes(p.slug)) r.libSlugs.push(p.slug);
-  if (!r.description && p.desc) r.description = p.desc;
+  if (!r.description && p.desc) { r.description = p.desc; r.descriptionFromPage = true; }
   if (r.stars == null && p.stars != null) r.stars = p.stars;
   r.language = r.language || p.language; r.classification = r.classification || p.classification;
   r.why = r.why || p.why; r.url = r.url || p.url;
@@ -264,6 +278,9 @@ var PAGES = null;
     });
   }
   D.library.forEach(addLibraryPage);
+  for (const [name, fields] of Object.entries(D.deferredSignals || {})) {
+    if (!REPOS.has(name)) REPOS.set(name, {full_name: name, libSlugs: [], findDays: [], ...fields});
+  }
 })();
 PAGES = new Map(D.library.map(p => [p.slug, p]));
 function repo(name) { return REPOS.get(repoKey(name)); }
@@ -278,6 +295,7 @@ function mainSlug(r) { return (r.libSlugs || []).find(s => !pageMerged(PAGES.get
 function pageToRecord(p) {
   const rec = {full_name: p.title, description: p.desc || '', stars: p.stars, language: p.language,
     classification: p.classification, created: p.created, pushed: null, why: p.why, url: p.url || '',
+    summary_source: p.summary_source, has_research: p.has_research,
     topics: [], libSlugs: [p.slug], findDays: [], noRepo: !p.repo};
   copySignals(rec, p);
   return rec;
@@ -304,6 +322,18 @@ function repoItemKey(id) {
   if (!p) return repoKey(id);
   return p.repo ? repoKey(p.repo) : 'page:' + repoKey(p.slug);
 }
+function canonicalCompareKey(id) {
+  const key = repoItemKey(String(id).replace(/^page:/i, ''));
+  return aliasToCanonical.get(key) || key;
+}
+function compareRecord(id) {
+  const key = canonicalCompareKey(id);
+  return repoOrPage(key.replace(/^page:/, '')) || repoOrPage(id);
+}
+function comparisonsFor(id) {
+  const key = canonicalCompareKey(id);
+  return D.comparisons.filter(c => c.repos.some(item => canonicalCompareKey(item) === key));
+}
 function sameCollectionItem(aKind, aId, bKind, bId) {
   return aKind === bKind && (aKind === 'repo' ? repoItemKey(aId) === repoItemKey(bId) : aId === bId);
 }
@@ -321,7 +351,7 @@ function marksOf(name) {
     const record = S.marks[alias];
     if (!record) continue;
     for (const axis of AXES) {
-      if (merged[axis] === BLANK_MARKS[axis] && record[axis] !== undefined) merged[axis] = record[axis];
+      if (sameAxisValue(axis, merged[axis], BLANK_MARKS[axis]) && record[axis] !== undefined) merged[axis] = record[axis];
     }
   }
   return merged;
@@ -331,9 +361,51 @@ function activeMarks(name) { return MARKS.filter(m => isMarked(name, m)); }
 /* The repo's record when it has any mark, else null; a note on its own is not a mark. */
 function markOf(name) { return activeMarks(name).length ? marksOf(name) : null; }
 function markWords(name) { return activeMarks(name).map(m => m.label).join(', ') || 'Not marked'; }
-function markBadges(name) { return activeMarks(name).map(m => `<span class="mark-word ${m.id}">${icon(m.icon)}${m.label}</span>`).join(''); }
-/* Still to review: no Verdict, and not set aside as already known. Want to try and Tried do not settle it. */
-function needsReview(name) { const r = marksOf(name); return !r.verdict && !r.known; }
+function newerStamp(current, reference) {
+  if (!current || !reference || typeof current !== 'string' || typeof reference !== 'string') return false;
+  if (current.length === 10 || reference.length === 10) return current.slice(0, 10) > reference.slice(0, 10);
+  const utc = stamp => {
+    const ms = Date.parse(/(Z|[+-]\d\d:?\d\d)$/i.test(stamp) ? stamp : stamp + 'Z');
+    const fraction = (stamp.match(/\.(\d+)/)?.[1] || '').padEnd(6, '0');
+    return Number.isNaN(ms) ? -Infinity : ms * 1000 + Number(fraction.slice(3, 6));
+  };
+  return utc(current) > utc(reference);
+}
+function evaluateDeferral(deferral, row = {}, today = D.now || D.today) {
+  if (!deferral) return null;
+  const start = deferral.updated_at || deferral.created_at;
+  const pushRef = deferral.baseline_pushed_at || start;
+  const actRef = deferral.baseline_activity_changed_at || start;
+  const weekly = row?.weekly_activity || {};
+  const reasons = [];
+  if (deferral.until && today.slice(0, 10) >= deferral.until) reasons.push('date_reached');
+  if (deferral.on_activity === 'any_push') {
+    if (newerStamp(row?.signal_pushed_at || row?.pushed_at || row?.pushed, pushRef)
+        || newerStamp(row?.activity_changed_at, actRef) || newerStamp(weekly.pushed_at, pushRef)) reasons.push('new_activity');
+  } else if (deferral.on_activity === 'substantive_update') {
+    if ((row?.activity_kind === 'substantive_update' && newerStamp(row.activity_changed_at, actRef))
+        || (weekly.activity_kind === 'substantive_update' && newerStamp(weekly.recorded_at || weekly.pushed_at, actRef))) {
+      reasons.push('substantive_update');
+    }
+  }
+  return {...deferral, state: reasons.length ? 'due' : 'active', reasons};
+}
+function deferralOf(name) { return evaluateDeferral(marksOf(name).deferral, repo(name)); }
+function deferralLabel(d) {
+  if (d.state === 'due') return 'Due for review';
+  return d.until ? 'Deferred until ' + d.until : 'Watching for activity';
+}
+function deferralChip(name) {
+  const d = deferralOf(name);
+  return d ? `<span class="chip defer-chip ${d.state}" title="${attr(d.reason || '')}">${esc(deferralLabel(d))}</span>` : '';
+}
+function markBadges(name) {
+  return activeMarks(name).map(m => `<span class="mark-word ${m.id}">${icon(m.icon)}${m.label}</span>`).join('') + deferralChip(name);
+}
+function needsReview(name) {
+  const r = marksOf(name);
+  return !r.verdict && !r.known && deferralOf(name)?.state !== 'active';
+}
 
 /* ---- ideas ---- */
 function ideaState(id) { return S.ideas[id] || (S.ideas[id] = {}); }
@@ -383,6 +455,9 @@ function notifications() {
   const run = D.runs[D.runs.length - 1];
   const ref = D.refreshes[D.refreshes.length - 1];
   const list = [];
+  const due = deferredRows(false).filter(r => deferralOf(r.full_name).state === 'due');
+  if (due.length) list.push({id: 'due-' + due.map(r => r.full_name).join(','), icon: 'warn', t: 'Due for review',
+    d: plural(due.length, 'deferred repo') + ' ready to review.', href: '#/today?view=deferred', when: fdate(D.now || D.today)});
   if (run && run.state !== 'missing') list.push({id: 'run-' + run.date, icon: run.state === 'ok' ? 'ok' : 'warn', t: run.state === 'ok' ? `Today's run finished at ${run.finished || run.time}` : `Today's run ${run.state === 'partial' ? 'finished part-way' : 'left no list'}`, d: `${n(run.listed || 0)} repos listed, ${(D.finds[D.today] || []).length} picked for you.`, href: '#/today', when: fdate(run.date)});
   if (ref) list.push({id: 'ref-' + ref.date, icon: 'library', t: ref.state === 'skipped' ? `Library refresh skipped on ${fdate(ref.date)}` : `Library refreshed: ${ref.added} repos added`, d: ref.state === 'skipped' ? (ref.note || 'GitRadar produced no repo list that day.') : (ref.stamp ? `Index stamped ${ref.stamp}.` : 'From the morning run.'), href: '#/activity/library', when: fdate(ref.date)});
   if (D.check) list.push({id: 'check-' + D.check.date + '-' + D.check.idea.length, icon: D.check.lanes.every(laneComplete) ? 'ok' : 'warn', t: `Idea check finished, ${D.check.lanes.filter(laneRan).length} of ${D.check.lanes.length} parts ran`, d: `${D.check.idea.slice(0, 60)}: ${D.check.found.exists} repos already exist, ${D.check.asking.people} people asking.`, href: D.check.ideaId ? '#/ideas/' + D.check.ideaId + '/evidence' : '#/activity', when: fdate(D.check.date)});

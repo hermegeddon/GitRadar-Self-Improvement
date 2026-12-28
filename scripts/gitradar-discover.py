@@ -40,7 +40,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import defaultdict
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 
 # Disabled / dry-run boundary. DRY_RUN=1 must stop the script before any
 # collection, tuning, state write or delivery, so it comes before everything
@@ -1996,6 +1996,9 @@ OUTCOMES_FILE = os.path.join(DATA_DIR, "outcomes.json")
 OUTCOME_STATES = ("irrelevant", "already-known", "investigate", "tried", "useful")
 VERDICT_STATES = ("useful", "irrelevant")  # one at most per repo; the other states are independent toggles
 OUTCOME_NOTE_MAX_CHARS = 2000
+DEFERRAL_TRIGGERS = ("none", "any_push", "substantive_update")
+DEFERRAL_REASON_MAX_CHARS = 500
+DEFERRAL_BASELINES = ("baseline_pushed_at", "baseline_activity_changed_at")
 
 METRIC_LABEL_NOTE = (
     "filter_accepted counts findings that passed filtering; it is not a "
@@ -2046,6 +2049,28 @@ def _valid_outcome_note(ident, entry):
             and isinstance(entry.get("text"), str) and isinstance(entry.get("updated_at", ""), str))
 
 
+def _valid_until(until):
+    if until is None or until == "":
+        return True
+    if not isinstance(until, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", until):
+        return False
+    try:
+        date.fromisoformat(until)
+    except ValueError:
+        return False
+    return True
+
+
+def _valid_outcome_deferral(ident, entry):
+    if not ident or finding_identity(ident) != ident or not isinstance(entry, dict):
+        return False
+    until = entry.get("until")
+    trigger = entry.get("on_activity", "none")
+    return (_valid_until(until) and trigger in DEFERRAL_TRIGGERS and (bool(until) or trigger != "none")
+            and all(entry.get(key) is None or isinstance(entry[key], str) for key in DEFERRAL_BASELINES)
+            and all(isinstance(entry.get(key, ""), str) for key in ("reason", "created_at", "updated_at")))
+
+
 def load_outcomes_strict():
     """The marks file for a write: a missing file is empty, a damaged one is refused.
 
@@ -2065,6 +2090,9 @@ def load_outcomes_strict():
         raise OutcomesUnreadable(f"{OUTCOMES_FILE} contains an invalid event, so nothing was changed")
     if not all(_valid_outcome_note(ident, entry) for ident, entry in data.get("notes", {}).items()):
         raise OutcomesUnreadable(f"{OUTCOMES_FILE} contains an invalid note, so nothing was changed")
+    deferrals = data.get("deferrals", {})
+    if not isinstance(deferrals, dict) or not all(_valid_outcome_deferral(k, v) for k, v in deferrals.items()):
+        raise OutcomesUnreadable(f"{OUTCOMES_FILE} contains invalid deferrals, so nothing was changed")
     return data
 
 
@@ -2263,7 +2291,87 @@ def _outcome_time(text):
     return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
 
 
-def _resolve_marks(ident, events, note_entry):
+def _normalise_deferral(entry):
+    if not isinstance(entry, dict):
+        raise ValueError("a deferral must be an object")
+    until = entry.get("until")
+    if isinstance(until, str):
+        until = until.strip() or None
+    if not _valid_until(until):
+        raise ValueError("until must be a valid YYYY-MM-DD date")
+    trigger = entry.get("on_activity", "none" if until else "any_push")
+    if trigger not in DEFERRAL_TRIGGERS or (not until and trigger == "none"):
+        raise ValueError("choose a date or a valid activity trigger")
+    reason = normalize_outcome_note(entry.get("reason", ""))[:DEFERRAL_REASON_MAX_CHARS].rstrip()
+    fields = {"until": until, "on_activity": trigger, "reason": reason}
+    for key in DEFERRAL_BASELINES:
+        value = entry.get(key)
+        if value is not None:
+            if not isinstance(value, str) or not 1 <= len(value.strip()) <= 64:
+                raise ValueError(f"{key} must be a non-empty timestamp of at most 64 characters")
+            value = value.strip()
+        fields[key] = value
+    return fields
+
+
+def set_outcome_deferral(finding, deferral, now=None):
+    """Keep watch settings separate from counted outcomes, including on a retry."""
+    ident = _outcome_identity(finding)
+    with _outcomes_edit() as data:
+        if deferral is None:
+            data.get("deferrals", {}).pop(ident, None)
+        else:
+            fields = _normalise_deferral(deferral)
+            entries = data.setdefault("deferrals", {})
+            old = entries.get(ident, {})
+            if any(old.get(key) != value for key, value in fields.items()):
+                stamp = _outcome_stamp(now)
+                entries[ident] = dict(fields, created_at=old.get("created_at") or stamp, updated_at=stamp)
+        return resolve_repo_marks(data, ident)
+
+
+def _newer_stamp(current, reference):
+    if not current or not reference or not isinstance(current, str) or not isinstance(reference, str):
+        return False
+    if len(current) == 10 or len(reference) == 10:
+        return current[:10] > reference[:10]
+    return _outcome_time(current) > _outcome_time(reference)
+
+
+def evaluate_deferral(deferral, *, today=None, pushed_at=None, activity_kind=None,
+                      activity_changed_at=None, weekly_activity=None):
+    if not deferral:
+        return None
+    today_str = (today or datetime.now(timezone.utc).date().isoformat())[:10]
+    # A first enrichment can report activity from before the watch began.
+    start = deferral.get("updated_at") or deferral.get("created_at")
+    push_ref = deferral.get("baseline_pushed_at") or start
+    act_ref = deferral.get("baseline_activity_changed_at") or start
+    weekly = weekly_activity if isinstance(weekly_activity, dict) else {}
+    reasons = []
+    if deferral.get("until") and today_str >= deferral["until"]:
+        reasons.append("date_reached")
+    trigger = deferral.get("on_activity")
+    if trigger == "any_push":
+        if (_newer_stamp(pushed_at, push_ref) or _newer_stamp(activity_changed_at, act_ref)
+                or _newer_stamp(weekly.get("pushed_at"), push_ref)):
+            reasons.append("new_activity")
+    elif trigger == "substantive_update":
+        daily_due = activity_kind == trigger and _newer_stamp(activity_changed_at, act_ref)
+        weekly_stamp = weekly.get("recorded_at") or weekly.get("pushed_at")
+        if daily_due or (weekly.get("activity_kind") == trigger and _newer_stamp(weekly_stamp, act_ref)):
+            reasons.append(trigger)
+    return {**deferral, "state": "due" if reasons else "active", "reasons": reasons}
+
+
+def deferral_status(deferral, signal, weekly=None, today=None):
+    """Evaluate either a raw signals row or its read-only display projection."""
+    return evaluate_deferral(deferral, today=today, pushed_at=signal.get("signal_pushed_at", signal.get("pushed_at")),
+                             activity_kind=signal.get("activity_kind"), activity_changed_at=signal.get("activity_changed_at"),
+                             weekly_activity=weekly or signal.get("weekly_activity"))
+
+
+def _resolve_marks(ident, events, note_entry, deferral):
     """One repo's marks from its events, oldest first, and its entry in "notes" (None without one)."""
     verdict_rank, verdict = None, None
     at, note = "", ""
@@ -2285,8 +2393,10 @@ def _resolve_marks(ident, events, note_entry):
     if note_entry is not None:
         note = str(note_entry.get("text") or "")
         at = at or (str(note_entry.get("updated_at") or "") if note else "")
+    if deferral and not at:
+        at = deferral.get("updated_at") or deferral.get("created_at") or ""
     return {"name": ident, "verdict": verdict, "want": "investigate" in toggles, "tried": "tried" in toggles,
-            "known": "already-known" in toggles, "note": note, "at": at}
+            "known": "already-known" in toggles, "note": note, "deferral": copy.deepcopy(deferral), "at": at}
 
 
 def _normalize_event_row(key, event):
@@ -2330,23 +2440,32 @@ def _note_entries(data):
     return {ident: entry for ident, entry in notes.items() if isinstance(entry, dict)}
 
 
+def _deferral_entries(data):
+    entries = data.get("deferrals")
+    if not isinstance(entries, dict):
+        return {}
+    return {key: value for key, value in entries.items() if _valid_outcome_deferral(key, value)}
+
+
 def resolve_repo_marks(data, finding):
     """The current marks of one repo in the loaded marks file; never changes the file.
 
-    {name, verdict: "useful" | "irrelevant" | None, want, tried, known, note, at}. A repo holding both
+    {name, verdict: "useful" | "irrelevant" | None, want, tried, known, note, deferral, at}. A repo holding both
     verdicts (possible before they were exclusive) reads as the learner's real_marks() reads it: the
     newest one, and on a tie the later event.
     """
     ident = finding_identity(finding)
-    return _resolve_marks(ident, _events_by_repo(data).get(ident, ()), _note_entries(data).get(ident))
+    return _resolve_marks(ident, _events_by_repo(data).get(ident, ()), _note_entries(data).get(ident),
+                          _deferral_entries(data).get(ident))
 
 
 def resolve_all_marks(data):
-    """{repo: its current marks} for every repo with a mark or a note."""
-    events, notes = _events_by_repo(data), _note_entries(data)
-    records = {ident: _resolve_marks(ident, events.get(ident, ()), notes.get(ident))
-               for ident in {**events, **notes}}
-    return {ident: record for ident, record in records.items() if ident in events or record["note"]}
+    """Current marks, including repos with just a note or a deferral."""
+    events, notes, deferrals = _events_by_repo(data), _note_entries(data), _deferral_entries(data)
+    records = {ident: _resolve_marks(ident, events.get(ident, ()), notes.get(ident), deferrals.get(ident))
+               for ident in {**events, **notes, **deferrals}}
+    return {ident: record for ident, record in records.items()
+            if ident in events or record["note"] or record["deferral"]}
 
 
 def read_outcomes(ident=None, state=None):

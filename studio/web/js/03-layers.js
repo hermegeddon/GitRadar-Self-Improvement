@@ -68,6 +68,7 @@ function peekHtml(name) {
   return `<h3>${esc(r.full_name)}</h3><div class="d">${esc(r.description || 'No description.')}</div>
     <dl class="facts small"><dt>Stars</dt><dd>${n(r.stars)}</dd><dt>Language</dt><dd>${esc(r.language || 'unknown')}</dd>
     <dt>Kind</dt><dd>${esc(classWord(r.classification))}</dd><dt>Your marks</dt><dd>${esc(r.noRepo ? EMPTY : markWords(r.full_name))}</dd>${note ? `<dt>Your note</dt><dd class="note-text">${esc(note)}</dd>` : ''}
+    ${!r.noRepo && deferralOf(r.full_name) ? `<dt>Deferral</dt><dd>${deferralDetails(r.full_name)}</dd>` : ''}
     <dt>In your library</dt><dd>${mainSlug(r) ? 'Yes' : 'Not yet'}</dd></dl>
     <p class="small ink2" style="margin:8px 0 0">Why it was picked: ${esc(pickedBecause(r))}</p>`;
 }
@@ -195,30 +196,270 @@ function setTheme(t) { S.settings.theme = t; save(); render(); }
 function setEffects(mode) { if (!EFFECTS_MODES.includes(mode)) return; S.settings.effects = mode; save(); render(); }
 
 /* ---- compare 2 to 4 repos ---- */
-function openCompare(names) {
-  const unique = new Map(names.map(id => [repoItemKey(id), id]));
-  const rs = [...unique.values()].map(repoOrPage).filter(Boolean).slice(0, 4);
+function routeButtons(id, canDefer) {
+  const name = attr(id);
+  return `${canDefer ? `<button class="btn" data-act="defer-repo" data-name="${name}">Defer / Watch</button>` : ''}
+    <button class="btn" data-act="route-repo" data-name="${name}">Route action...</button>`;
+}
+function deferralDetails(name) {
+  const d = deferralOf(name);
+  return d ? `<p class="note-text">${deferralChip(name)} ${esc(d.reason)}</p>` : '';
+}
+function deferDate(days) {
+  const date = new Date((D.now || D.today) + 'T00:00:00Z');
+  date.setUTCDate(date.getUTCDate() + days);
+  return date.toISOString().slice(0, 10);
+}
+function openDeferDialog(name) {
+  const d = marksOf(name).deferral;
+  const until = d ? d.until || '' : deferDate(30);
+  const trigger = d?.on_activity || (d ? 'none' : 'any_push');
+  const triggers = {any_push: 'Any push', substantive_update: 'Substantive update', none: 'Date only'};
+  openModal(`<div class="dialog-head"><h2>Defer / Watch</h2></div>
+    <form class="dialog-body" id="defer-form" data-submit="defer-save" data-name="${attr(name)}">
+      <strong>${esc(name)}</strong><p class="ink2">Return to review on the first matching date or activity.</p>
+      <div class="defer-presets">${[14, 30, 60, 90].map(days => `<button type="button" class="btn sm" data-act="defer-days" data-days="${days}">${days}d</button>`).join('')}
+        <button type="button" class="btn sm" data-act="defer-days" data-days="0">Activity only</button></div>
+      <label class="field">Custom date<input class="input" type="date" id="defer-until" value="${attr(until)}"></label>
+      <label class="field">Wake on activity<select class="input" id="defer-activity">${Object.entries(triggers).map(([key, label]) =>
+        `<option value="${key}" ${trigger === key ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
+      <label class="field">Reason (optional)<textarea class="input" id="defer-reason" maxlength="500">${esc(d?.reason)}</textarea></label>
+    </form><div class="dialog-foot">${d ? `<button class="btn" data-act="defer-clear" data-name="${attr(name)}">Clear deferral</button>` : ''}
+      <button class="btn" data-act="close">Cancel</button><button class="btn primary" type="submit" form="defer-form">Save deferral</button></div>`,
+    {label: 'Defer / Watch', center: true});
+}
+ACT['defer-repo'] = el => openDeferDialog(el.dataset.name);
+ACT['defer-days'] = el => {
+  const days = Number(el.dataset.days);
+  $('#defer-until').value = days ? deferDate(days) : '';
+  if (!days && $('#defer-activity').value === 'none') $('#defer-activity').value = 'any_push';
+};
+ACT['defer-clear'] = el => {
+  const name = el.dataset.name;
+  closeModal();
+  changeMarks([name], 'deferral', null, 'Cleared deferral on ' + name);
+};
+SUB['defer-save'] = form => {
+  const name = form.dataset.name, row = repo(name);
+  const until = $('#defer-until').value || null, on_activity = $('#defer-activity').value;
+  if (!until && on_activity === 'none') return toast('Choose a date or an activity trigger', null);
+  const reason = normalizeNote($('#defer-reason').value);
+  const watch = {until, on_activity, reason, baseline_pushed_at: row?.signal_pushed_at || row?.pushed || null,
+    baseline_activity_changed_at: row?.activity_changed_at || null};
+  closeModal();
+  changeMarks([name], 'deferral', watch, 'Deferred ' + name);
+};
+
+const ROUTE_LABELS = {adoption_spike: 'Adoption spike', compare_against_existing: 'Compare against existing',
+  send_to_review_queue: 'Send to review queue'};
+ACT['route-repo'] = el => openRouteDialog(el.dataset.name);
+function openRouteDialog(targetId, initialPeers = []) {
+  const r = compareRecord(targetId) || {full_name: targetId};
+  const choices = new Map();
+  for (const id of [...initialPeers, ...livePages().map(p => p.repo || p.slug), ...REPOS.keys()]) {
+    const key = canonicalCompareKey(id);
+    if (!choices.has(key)) choices.set(key, id);
+  }
+  choices.delete(canonicalCompareKey(targetId));
+  const selected = new Set(initialPeers.map(canonicalCompareKey));
+  const intent = selected.size ? 'compare_against_existing' : 'adoption_spike';
+  openModal(`<div class="dialog-head"><h2>Route action</h2></div>
+    <form class="dialog-body" data-submit="route-save" id="route-form" data-name="${attr(targetId)}">
+      <strong>${esc(r.full_name)}</strong>
+      <label class="field">Action<select class="input" id="route-intent" data-change="route-intent">
+        ${Object.entries(ROUTE_LABELS).map(([id, label]) => `<option value="${id}" ${id === intent ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
+      <div id="route-spike" ${selected.size ? 'hidden' : ''}><label class="field">Add to idea (optional)<select class="input" id="route-idea">
+        <option value="">No idea</option>${ideasOrdered().map(i => `<option value="${attr(i.id)}">${esc(i.title)}</option>`).join('')}</select></label></div>
+      <div id="route-compare" ${selected.size ? '' : 'hidden'}><label class="field">Compare with up to three items
+        <select class="input" id="route-peers" multiple size="6">${[...choices].map(([key, id]) =>
+          `<option value="${attr(id)}" ${selected.has(key) ? 'selected' : ''}>${esc(compareRecord(id)?.full_name || id)}</option>`).join('')}</select></label></div>
+      <label class="field">Note or next step (optional)<textarea class="input" id="route-note" maxlength="1000"></textarea></label>
+      <label class="actions"><input id="route-agent" type="checkbox" ${D.agent?.ready ? '' : 'disabled'}> File task with agent</label>
+      <p class="muted small">Your note stays in Studio.</p></form>
+    <div class="dialog-foot"><button class="btn" data-act="close">Cancel</button>
+      <button class="btn primary" type="submit" form="route-form">Save action</button></div>`, {label: 'Route action', center: true});
+}
+CHG['route-intent'] = el => {
+  $('#route-spike').hidden = el.value !== 'adoption_spike';
+  $('#route-compare').hidden = el.value !== 'compare_against_existing';
+};
+function addSpike(r, action) {
+  if (!r.noRepo) setMark(r.full_name, 'want', {on: true});
+  const i = idea(action.idea_id);
+  if (!i) return;
+  const st = ideaState(i.id);
+  st.added ||= [];
+  if (!st.added.some(a => a.name === r.full_name)) {
+    st.added.push({id: 'add-' + uid(), rel: 'build', name: r.full_name, kind: 'repo', stars: r.stars,
+      why: r.description || '', source: 'Added by you from an adoption spike', link: action.url});
+  }
+  const text = action.note || 'Try ' + r.full_name;
+  if (!ideaTasks(i).some(task => task.text === text)) st.tasks.push({id: uid(), text, done: false});
+  save();
+}
+SUB['route-save'] = async form => {
+  const target = form.dataset.name, intent = $('#route-intent').value;
+  const r = compareRecord(target) || {full_name: target};
+  const peers = intent === 'compare_against_existing' ? [...$('#route-peers').selectedOptions].map(o => o.value) : [];
+  if (intent === 'compare_against_existing' && (!peers.length || peers.length > 3)) return toast('Choose one to three peers', null);
+  const url = r.url || (r.noRepo ? null : 'https://github.com/' + r.full_name);
+  const body = {intent, target, peers, url: /^https?:\/\//.test(url) ? url : null,
+    idea_id: intent === 'adoption_spike' ? $('#route-idea').value || null : null,
+    note: $('#route-note').value, file_with_agent: $('#route-agent').checked, pinned_sha: r.head_sha || null};
+  const submit = $('[form="route-form"]');
+  if (submit.disabled) return;
+  submit.disabled = true;
+  try {
+    const result = await api('POST', '/api/actions', body);
+    D.actions = result.actions;
+    if (form.isConnected) closeModal();
+    if (intent === 'adoption_spike') addSpike(r, result.action);
+    render();
+    if (peers.length) openCompare([target, ...peers]);
+    toast('Action saved in Activity', null);
+  } catch (e) { submit.disabled = false; toast(e.message, null); }
+};
+
+const PROVENANCE_META = {
+  upstream_fact: ['upstream', 'Upstream fact'], llm_derived: ['llm', 'LLM derived'], human_curated: ['human', 'Human curated']
+};
+function provBadge(kind) {
+  const [style, label] = PROVENANCE_META[kind];
+  return `<span class="prov-chip prov-${style}" data-provenance="${kind}">${label}</span>`;
+}
+function comparisonRows(rs) {
+  const fact = 'upstream_fact', model = 'llm_derived', human = 'human_curated';
+  const prose = r => r.summary_source && r.summary_source !== 'metadata' ? model : fact;
+  const why = r => r.why && (!r.summary_source || r.judge_model) ? model : prose(r);
+  const summary = r => [r.hook, r.doubt, r.saturated, r.execution_doubt].filter(Boolean).join(' · ');
+  const credibility = r => [
+    r.caution_flags == null ? 'Cautions unknown' : r.caution_flags.join(', ') || 'No cautions',
+    r.is_archived ? 'Archived' : '', r.star_farm_penalty ? 'Star farm penalty ' + r.star_farm_penalty : '',
+    r.test_count != null ? plural(r.test_count, 'test') : '', r.commit_count != null ? plural(r.commit_count, 'commit') : ''
+  ].filter(Boolean).join(' · ');
+  const rows = [
+    ['What it is', r => r.description || 'No description', r => r.descriptionFromPage || r.noRepo ? prose(r) : fact],
+    ['Vitality', r => vitality(r) + (r.vitality_stale ? ' (stale)' : '')],
+    ['Readiness & relevance', r => `Readiness ${r.readiness_score ?? 'unknown'} · Relevance ${r.relevance_score ?? 'unknown'}`],
+    ['Platform fit', r => r.platform_fit], ['Buy-in', r => r.buy_in],
+    ['Credibility & cautions', credibility],
+    ['Lineage', r => [r.lineage_kind, r.canonical_display_name || r.canonical_repo || r.parent_repo].filter(Boolean).join(' · ')],
+    ['Stars', r => n(r.stars)], ['Forks', r => n(r.forks ?? r.fork_count)],
+    ['Language', r => r.language], ['Created', r => fdate(r.created)],
+    ['Last push', r => fdate(r.signal_pushed_at || r.pushed)], ['Open issues', r => n(r.issues)],
+    ['Licence', r => r.license_spdx || r.license || (r.has_license === 0 ? 'None detected' : 'unknown')],
+    ['Kind', r => classWord(r.classification)], ['Why it matters', pickedBecause, why],
+    ['LLM trade-off notes', summary, model],
+    ['Local install', r => [r.install_status, r.install_source].filter(Boolean).join(' · ')],
+    ['Your marks', r => {
+      if (r.noRepo) return EMPTY;
+      const watch = deferralOf(r.full_name);
+      return markWords(r.full_name) + (watch ? ' · ' + deferralLabel(watch) : '');
+    }, human],
+    ['Library status & tags', r => {
+      const p = PAGES.get(mainSlug(r));
+      return p ? [LIB_STATUS_WORD[pageStatus(p)], ...pageTags(p)].join(' · ') : 'Outside library';
+    }, human],
+    ['Your note', r => r.noRepo ? EMPTY : marksOf(r.full_name).note || EMPTY, human]
+  ];
+  return rows.map(([label, read, source = fact]) => {
+    const kinds = rs.map(r => typeof source === 'function' ? source(r) : source);
+    const values = rs.map(r => read(r) || 'unknown');
+    const same = values.every((v, i) => v === values[0] && kinds[i] === kinds[0]);
+    return `<tr class="${same ? 'same' : ''}"><th>${esc(label)}<div>${[...new Set(kinds)].map(provBadge).join('')}</div>
+      ${same ? '<div class="small muted">Same for all</div>' : ''}</th>
+      ${values.map((v, i) => `<td>${esc(v)}<div>${provBadge(kinds[i])}</div></td>`).join('')}</tr>`;
+  }).join('');
+}
+function savedTradeoffs(id, names = null) {
+  const keys = new Set(names?.map(canonicalCompareKey));
+  const saved = names ? D.comparisons.filter(c => new Set(c.repos.map(canonicalCompareKey).filter(k => keys.has(k))).size >= 2)
+    : comparisonsFor(id);
+  if (!saved.length) return '';
+  return `<section class="cmp-section"><h3>Saved trade-offs</h3>${saved.map(c => {
+    const title = c.relation === 'supersedes' ? c.subject + ' supersedes ' + c.target
+      : c.repos.join(' · ') + ' (' + c.relation.replaceAll('_', ' ') + ')' + (c.winner ? ' · Preferred pick: ' + c.winner : '');
+    return `<div class="cmp-saved"><strong>${esc(title)}</strong> ${provBadge('human_curated')}
+      <p class="note-text">${esc(c.rationale)}</p>${names ?
+        `<button class="btn sm" data-act="cmp-edit" data-id="${attr(c.id)}">Edit</button>
+         <button class="btn sm" data-act="cmp-delete" data-id="${attr(c.id)}">Delete</button>` :
+        `<button class="btn sm" data-act="cmp-reopen" data-id="${attr(c.id)}">Reopen comparison</button>`}</div>`;
+  }).join('')}</section>`;
+}
+function comparisonForm(names, edit = {}) {
+  const relation = edit.relation || 'competes_with';
+  const options = chosen => names.map(id => `<option value="${attr(id)}" ${chosen && canonicalCompareKey(chosen) === canonicalCompareKey(id) ? 'selected' : ''}>${esc(compareRecord(id)?.full_name || id)}</option>`).join('');
+  return `<form class="cmp-section" data-submit="cmp-save" data-id="${attr(edit.id)}">
+    <div class="actions"><label class="field">Relation<select class="input" id="cmp-relation" data-change="cmp-relation">
+      ${['competes_with', 'supersedes', 'complements'].map(key => `<option value="${key}" ${key === relation ? 'selected' : ''}>${key.replaceAll('_', ' ')}</option>`).join('')}</select></label>
+    <div id="cmp-direction" ${relation === 'supersedes' ? '' : 'hidden'}><div class="actions">
+      <label class="field">Subject<select class="input" id="cmp-subject">${options(edit.subject)}</select></label>
+      <label class="field">Target<select class="input" id="cmp-target">${options(edit.target || names[1])}</select></label></div></div>
+    <div id="cmp-preference" ${relation === 'competes_with' ? '' : 'hidden'}><label class="field">Preferred pick<select class="input" id="cmp-winner">
+      <option value="">No preference</option>${options(edit.winner)}</select></label></div></div>
+    <label class="field">Rationale<textarea id="cmp-rationale" required maxlength="2000" class="input">${esc(edit.rationale)}</textarea></label>
+    <button type="submit" class="btn primary">Save rationale</button></form>`;
+}
+CHG['cmp-relation'] = el => {
+  $('#cmp-direction').hidden = el.value !== 'supersedes';
+  $('#cmp-preference').hidden = el.value !== 'competes_with';
+};
+ACT['cmp-reopen'] = el => {
+  const saved = D.comparisons.find(c => c.id === el.dataset.id);
+  if (saved) openCompare(saved.repos);
+};
+function openCompare(names, edit) {
+  const unique = new Map(names.map(id => [canonicalCompareKey(id), id]));
+  const rs = [...unique.values()].map(compareRecord).filter(Boolean).slice(0, 4);
   if (rs.length < 2) { toast('Pick two to four repos to compare', null); return; }
   names = rs.map(recordId);
-  const rows = [
-    ['What it is', r => r.description || 'No description'], ['Kind', r => classWord(r.classification)], ['Stars', r => n(r.stars)],
-    ['Forks', r => n(r.forks)], ['Language', r => r.language || 'unknown'], ['Created', r => fdate(r.created)], ['Last push', r => fdate(r.pushed)],
-    ['Open issues', r => n(r.issues)], ['Licence', r => r.license || 'unknown'], ['Why it was picked', r => pickedBecause(r)],
-    ['Your marks', r => r.noRepo ? EMPTY : markWords(r.full_name)], ['In your library', r => mainSlug(r) ? 'Yes' : 'No']];
   const known = rs.filter(r => r.stars != null).sort((a, b) => b.stars - a.stars);
   const newest = rs.filter(r => r.created).sort((a, b) => b.created.localeCompare(a.created));
   const summary = [known.length ? `${known[0].full_name} has the most stars (${n(known[0].stars)}).` : '', newest.length > 1 ? `${newest[0].full_name} is the newest (created ${fdate(newest[0].created)}).` : '',
     rs.some(r => r.stars == null) ? 'Some figures are unknown because those repos came from a daily list, not the GitHub API.' : ''].filter(Boolean).join(' ');
-  const html = diffOnly => `<div class="dialog-head"><h2>Compare ${rs.length} repos</h2>
-      <label class="actions small"><input type="checkbox" id="cmp-diff" ${diffOnly ? 'checked' : ''}> Show differences only</label>
+  const html = `<div class="dialog-head"><h2>Compare ${rs.length} repos ${tip('provenance')}</h2>
+      <label class="actions small"><input type="checkbox" id="cmp-diff"> Show differences only</label>
       <button class="btn ghost icon" data-act="close" aria-label="Close">${icon('x')}</button></div>
     <div class="dialog-body"><p class="ink2" style="margin-top:0">${esc(summary)}</p>
       <table class="compare"><thead><tr><th></th>${rs.map(r => `<td><a href="${repoHref(recordId(r))}" data-act="cmp-open" data-to="${repoHref(recordId(r))}">${esc(r.full_name)}</a></td>`).join('')}</tr></thead><tbody>
-      ${rows.map(([label, f]) => { const vals = rs.map(f); const same = vals.every(v => v === vals[0]); if (diffOnly && same) return ''; return `<tr class="${same ? 'same' : ''}"><th>${label}${same ? '<div class="small muted">Same for all</div>' : ''}</th>${vals.map(v => `<td>${esc(v)}</td>`).join('')}</tr>`; }).join('')}
-      </tbody></table></div>
-    <div class="dialog-foot"><button class="btn" data-act="cmp-ask">${icon('agent')}Ask agent about these</button><button class="btn" data-act="cmp-collect">${icon('folderplus')}Add all to a collection</button><button class="btn primary" data-act="close">Done</button></div>`;
-  const el = openModal(html(false), {cls: 'dialog wide', label: 'Compare repos', name: 'compare'});
-  el.addEventListener('change', e => { if (e.target.id === 'cmp-diff') { el.innerHTML = html(e.target.checked); } });
+      ${comparisonRows(rs)}</tbody></table>
+      <div id="cmp-saved">${savedTradeoffs(null, names)}</div>${comparisonForm(names, edit)}</div>
+    <div class="dialog-foot"><button class="btn" data-act="cmp-route">Route action...</button><button class="btn" data-act="cmp-ask">${icon('agent')}Ask agent about these</button><button class="btn" data-act="cmp-collect">${icon('folderplus')}Add all to a collection</button><button class="btn primary" data-act="close">Done</button></div>`;
+  const el = openModal(html, {cls: 'dialog wide', label: 'Compare repos', name: 'compare'});
+  el.addEventListener('change', e => {
+    if (e.target.id === 'cmp-diff') $$('.compare tr.same', el).forEach(row => { row.hidden = e.target.checked; });
+  });
+  function refreshSaved(res) {
+    D.comparisons = res.comparisons;
+    if (el.isConnected) $('#cmp-saved', el).innerHTML = savedTradeoffs(null, names);
+    render();
+  }
+  ACT['cmp-route'] = () => openRouteDialog(names[0], names.slice(1));
+  ACT['cmp-edit'] = button => {
+    const saved = D.comparisons.find(c => c.id === button.dataset.id);
+    openCompare(saved.repos, saved);
+    $('#cmp-rationale').focus();
+  };
+  ACT['cmp-delete'] = async button => {
+    const id = button.dataset.id;
+    const saved = D.comparisons.find(c => c.id === id);
+    try {
+      refreshSaved(await api('POST', '/api/comparisons/delete', {id}));
+      if ($('[data-submit="cmp-save"]')?.dataset.id === id) $('[data-submit="cmp-save"]').outerHTML = comparisonForm(names);
+      toast('Rationale deleted', () => api('POST', '/api/comparisons', saved).then(refreshSaved).catch(e => toast(e.message, null)));
+    } catch (e) { toast(e.message, null); }
+  };
+  SUB['cmp-save'] = async form => {
+    const relation = $('#cmp-relation').value;
+    const body = {repos: names, id: form.dataset.id || undefined, relation, rationale: $('#cmp-rationale').value};
+    if (relation === 'supersedes') Object.assign(body, {subject: $('#cmp-subject').value, target: $('#cmp-target').value});
+    if (relation === 'competes_with') body.winner = $('#cmp-winner').value || null;
+    try {
+      refreshSaved(await api('POST', '/api/comparisons', body));
+      form.outerHTML = comparisonForm(names);
+      $('#cmp-saved', el)?.scrollIntoView({block: 'nearest'});
+    } catch (e) { toast(e.message, null); }
+  };
   ACT['cmp-open'] = a => { closeModal(true); go(a.dataset.to); };
   ACT['cmp-ask'] = () => { closeModal(true); AGENT.scope = {kind: 'repos', ids: names}; toggleAgent(true); };
   ACT['cmp-collect'] = () => { closeModal(true); openCollectPicker(names.map(x => ({kind: 'repo', id: x}))); };

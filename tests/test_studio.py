@@ -565,6 +565,96 @@ class ServerTests(StudioCase):
                               {"Content-Type": "text/plain", "X-GitRadar-Studio": "tok"})
         self.assertEqual(status, 415)
 
+    def post_record(self, path, body, expected=200):
+        headers = {"Content-Type": "application/json", "X-GitRadar-Studio": "tok"}
+        status, text = self.call("POST", "/api/" + path, body, headers)
+        self.assertEqual(status, expected, text)
+        return json.loads(text)
+
+    def test_defer_seeds_only_omitted_baselines_and_refuses_bad_input(self):
+        name = "owner/repo1"
+        with patch.object(self.module, "DisplayData") as display:
+            display.return_value.fields.return_value = {"signal_pushed_at": "2026-01-02", "activity_changed_at": "2026-01-01"}
+            result = self.post_record("mark", {"name": name, "deferral": {"baseline_activity_changed_at": None}})
+            watch = result["record"]["deferral"]
+            self.assertEqual(watch["baseline_pushed_at"], "2026-01-02")
+            self.assertIsNone(watch["baseline_activity_changed_at"])
+        for bad in ([], {"until": "bad"}, {"on_activity": "none"}, {"created_at": "bad"}, {"reason": []}):
+            self.post_record("mark", {"name": name, "deferral": bad}, 400)
+        self.post_record("mark", {"name": name, "note": "oops", "deferral": None}, 400)
+        self.assertEqual(self.studio.marks()[name]["deferral"], watch)
+        self.assertIsNone(self.post_record("mark", {"name": name, "deferral": None})["record"]["deferral"])
+
+    def test_actions_are_durable_and_only_saved_after_successful_filing(self):
+        body = dict(intent="adoption_spike", target="Org/Tool", note="private", file_with_agent=True)
+        agent = self.server.RequestHandlerClass.agent
+        with patch.object(agent, "file_handoff", side_effect=self.module.StudioError(503, "offline")):
+            self.post_record("actions", body, 503)
+        self.assertNotIn("actions", self.studio.state())
+        with patch.object(agent, "file_handoff", return_value={"task": "t_aabbcc"}) as file_task:
+            action = self.post_record("actions", body)["action"]
+            self.assertNotIn("private", str(file_task.call_args))
+        self.assertEqual(action["agent_task"], "t_aabbcc")
+        saved = self.post_record("actions", dict(body, target="org/tool", file_with_agent=False))
+        self.assertEqual(len(saved["actions"]), 1)
+        for field in ("id", "created_at", "agent_task"):
+            self.assertEqual(saved["action"][field], action[field])
+        self.studio.save_state({})
+        self.assertEqual(self.studio.data()["actions"], saved["actions"])
+        ident = action["id"]
+        for status in ("done", "open"):
+            changed = self.post_record("actions/update", dict(id=ident, status=status))
+            self.assertEqual(changed["actions"][0]["status"], status)
+        self.assertFalse(self.post_record("actions/update", dict(id=ident, delete=True))["actions"])
+        self.post_record("actions/update", dict(id=ident, delete=True), 404)
+        self.assertEqual(self.post_record("actions", action)["action"]["id"], ident)
+        for bad in (dict(intent="unknown"), dict(target="../tool"), dict(peers=["tool"] * 5), dict(url="file:bad"),
+                    dict(status="pending"), dict(file_with_agent=1), dict(pinned_sha="abc"), dict(idea_id="a" * 81)):
+            self.post_record("actions", dict(body, **bad), 400)
+
+    def test_handoff_sanitises_prompt_and_build_endpoint_keeps_existing_contract(self):
+        agent = self.server.RequestHandlerClass.agent
+        payload = {"target": "org/tool", "peers": ["org/peer"], "note": "do not share",
+                   "context": [{"path": "hidden", "text": os.path.join(tempfile.gettempdir(), "private-fixture")}]}
+        with patch.object(agent, "ask", return_value={"answer": "Filed t_abcdef."}) as ask:
+            for intent, title in (("send_to_review_queue", "Deep review: org/tool"), ("adoption_spike", "Spike: org/tool"),
+                                  ("compare_against_existing", "Compare: org/tool vs org/peer"), ("build", "Build: Plan")):
+                result = self.post_record("handoff", dict(intent=intent, payload=dict(payload, title="Plan")))
+                self.assertEqual(result, {"task": "t_abcdef"})
+                self.assertIn(title, ask.call_args.args[0])
+                for secret in ("do not share", "private-fixture", "hidden"):
+                    self.assertNotIn(secret, str(ask.call_args))
+            ask.return_value = {"answer": "no task"}
+            self.post_record("handoff", dict(intent="adoption_spike", payload=payload), 502)
+            self.post_record("handoff", dict(intent="invalid", payload=payload), 400)
+        idea = self.studio.data()["ideas"][0]
+        with patch.object(agent, "file_build", return_value="t_ccbbaa") as build:
+            self.assertEqual(self.post_record("build", dict(ideaId=idea["id"], steps=["Try"])), {"task": "t_ccbbaa"})
+            self.assertEqual(build.call_args.args[1], ["Try"])
+
+    def test_comparisons_match_by_direction_and_members_and_survive_reset(self):
+        body = dict(repos=["Org/Tool", "page:outside", "local-slug"], relation="supersedes",
+                    subject="org/tool", target="page:outside", rationale="  Works offline  ")
+        for bad in (dict(repos=["a", "A"]), dict(repos=["a", ".."]), dict(subject=None), dict(target="other"),
+                    dict(target="ORG/TOOL"), dict(rationale=" "), dict(relation="competes_with", winner="elsewhere")):
+            self.post_record("comparisons", dict(body, **bad), 400)
+        saved = self.post_record("comparisons", body)["comparison"]
+        self.assertEqual((saved["rationale"], saved["provenance"]), ("Works offline", "human_curated"))
+        edited = self.post_record("comparisons", dict(body, repos=body["repos"][::-1], rationale="New"))
+        self.assertEqual(len(edited["comparisons"]), 1)
+        self.assertEqual(edited["comparison"]["id"], saved["id"])
+        changed = self.post_record("comparisons", dict(saved, relation="competes_with", winner="local-slug"))
+        self.assertNotIn("subject", changed["comparison"])
+        self.studio.save_state({})
+        self.assertEqual(self.studio.data()["comparisons"], changed["comparisons"])
+        self.assertFalse(self.post_record("comparisons/delete", saved)["comparisons"])
+        self.post_record("comparisons/delete", saved, 404)
+
+    def test_page_exposes_prose_origin_and_research(self):
+        write(os.path.join(self.library, "p.md"), "---\nsummary_source: metadata\n---\n## Research \u2014 today\n")
+        page = self.module.parse_page(self.library, "p.md")
+        self.assertEqual((page["summary_source"], page["has_research"]), ("metadata", True))
+
     def test_a_mark_through_the_server(self):
         status, body = self.call("POST", "/api/mark", {"name": "owner/repo1", "mark": "useful"},
                                  {"Content-Type": "application/json", "X-GitRadar-Studio": "tok"})

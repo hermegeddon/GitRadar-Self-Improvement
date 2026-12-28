@@ -165,6 +165,7 @@ const BINDINGS = [
   {scope: 'Discoveries', keys: ['3', '4', '5'], label: 'Switch on or off: Want to try, Tried, Already known'},
   {scope: 'Discoveries', keys: ['X'], label: 'Select for bulk marking or compare'},
   {scope: 'Discoveries', keys: ['C'], label: 'Compare the selected finds'},
+  {scope: 'Discoveries', keys: ['D'], label: 'Defer or watch the selected find'},
   {scope: 'Discoveries', keys: ['A'], label: 'Add the find to an idea'},
   {scope: 'Discoveries', keys: ['Space'], label: 'Preview the find'},
   {scope: 'Ideas', keys: ['J', 'K'], label: 'Move through the list'},

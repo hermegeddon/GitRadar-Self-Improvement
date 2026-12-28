@@ -15,6 +15,8 @@ SIGNAL_FIELDS = (
     "platform_fit", "buy_in", "activity_kind", "activity_changed_at", "pitch_similarity",
     "lineage_kind", "canonical_repo", "canonical_display_name", "parent_repo", "parent_display_name",
     "parent_stars", "fork_count", "post_fork_commit_days",
+    "head_sha", "is_archived", "has_license", "license_spdx", "test_count", "commit_count",
+    "hook", "doubt", "saturated", "execution_doubt",
 )
 
 
@@ -58,6 +60,7 @@ class DisplayData:
         match = match_repo_install_status(self.installs, key)
         return {
             **{field: display_value(signal.get(field)) for field in SIGNAL_FIELDS},
+            "signal_pushed_at": display_value(signal.get("pushed_at")),
             "caution_flags": caution_flags(signal.get("caution_flags_json")),
             "weekly_activity": {k: display_value(v) for k, v in weekly.items()} if weekly else None,
             "install_status": match["status"],

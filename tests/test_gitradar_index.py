@@ -420,6 +420,49 @@ A prose paragraph that follows a glued closing header.
 """
 
 
+class DeferralCommandTests(IndexScriptCase):
+    def setUp(self):
+        folder = self.make_folder("watch-")
+        self.settings = self.write(folder, "settings.json", json.dumps({"paths": {"data_dir": folder}}))
+        with contextlib.closing(sqlite3.connect(os.path.join(folder, "repo-signals.sqlite"))) as db:
+            db.executescript("""PRAGMA user_version=1;
+                CREATE TABLE repo_signals (repo_norm TEXT, pushed_at TEXT, activity_changed_at TEXT);
+                INSERT INTO repo_signals VALUES ('owner/tool', '2026-01-01', '2026-01-02');""")
+
+    def command(self, *args):
+        result = self.run_index(*args, "--settings", self.settings)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def test_defaults_baselines_marks_due_and_clear(self):
+        from datetime import date, timedelta
+        self.command("defer", "Owner/Tool")
+        marks = json.loads(self.command("marks", "--json"))
+        self.assertEqual(marks["events"], [])
+        watch = marks["repos"]["owner/tool"]["deferral"]
+        self.assertEqual(watch["until"], (date.today() + timedelta(days=30)).isoformat())
+        self.assertEqual((watch["on_activity"], watch["baseline_pushed_at"], watch["baseline_activity_changed_at"]),
+                         ("any_push", "2026-01-01", "2026-01-02"))
+        self.assertIn("[deferred until ", self.command("marks"))
+        self.command("defer", "owner/tool", "--until", "2000-01-01")
+        self.assertIn("[deferred due]", self.command("marks"))
+        due = json.loads(self.command("deferrals", "--due", "--json"))
+        self.assertEqual((due["due_count"], due["deferrals"][0]["state"]), (1, "due"))
+        self.command("mark", "owner/tool", "known")
+        self.assertIn("no due deferrals", self.command("deferrals", "--due"))
+        self.command("defer", "owner/tool", "--clear")
+        self.assertIn("no deferrals recorded", self.command("deferrals"))
+
+    def test_invalid_combinations_and_targets(self):
+        for args in (["a/.."], ["a/b", "--bogus"], ["a/b", "--days", "1", "--until", "2026-01-01"],
+                     ["a/b", "--on-activity", "none"], ["a/b", "--until", "2026-02-30"],
+                     *(["a/b", "--days", n] for n in ("0", "3651", "1.5")),
+                     *(["a/b", "--clear", flag, "1"] for flag in ("--days", "--until", "--on-activity", "--reason"))):
+            with self.subTest(args=args):
+                result = self.run_index("defer", *args, "--settings", self.settings)
+                self.assertEqual(result.returncode, 2, result.stderr)
+
+
 class LibraryIndexTests(IndexScriptCase):
     def build_library(self, pages):
         folder = self.make_folder("gitradar-index-lib-")

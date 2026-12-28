@@ -347,6 +347,68 @@ class PageTests(StudioCase):
         self.assertEqual(self.selected(tab), "owner/repo1")
         return tab, text
 
+    def wait_js(self, tab, expression):
+        self.assertTrue(self.wait_for(lambda: self.browser.evaluate(tab, "!!(" + expression + ")"), True, 6), expression)
+
+    def test_defer_shortcut_and_clear_return_the_find_to_review(self):
+        tab, _ = self.open_queue()
+        self.press(tab, "D")
+        self.browser.evaluate(tab, """$('[data-days="14"]').click(); $('#defer-reason').value = 'Later';
+                                      $('[form="defer-form"]').click()""")
+        self.wait_js(tab, "!marking && TODAY_UI.sel === 'old/one'")
+        self.browser.evaluate(tab, "location.hash = '#/today?view=deferred'")
+        self.wait_js(tab, "TODAY_UI.view === 'deferred' && TODAY_UI.sel === 'owner/repo1'")
+        self.assertIn("Later", self.browser.drawn(tab))
+        self.browser.evaluate(tab, """$('[data-act="defer-repo"]').click(); $('[data-act="defer-clear"]').click()""")
+        self.wait_js(tab, "!marking && !TODAY_UI.sel")
+        self.assertIn("owner/repo1", self.page("today?view=queue"))
+
+    def test_route_review_and_complete_then_remove(self):
+        tab, _ = self.open_queue()
+        self.browser.evaluate(tab, """$('[data-act="route-repo"]').click();
+            $('#route-intent').value = 'send_to_review_queue';
+            $('#route-intent').dispatchEvent(new Event('change', {bubbles:true}));
+            $('#route-note').value = 'Check docs'; $('[form="route-form"]').click()""")
+        self.wait_js(tab, "D.actions.length === 1")
+        self.browser.evaluate(tab, "location.hash = '#/activity/actions'")
+        self.wait_js(tab, "$('.action-row')")
+        self.assertIn("Check docs", self.browser.drawn(tab))
+        self.browser.evaluate(tab, """$('[data-act="action-status"]').click()""")
+        self.wait_js(tab, "D.actions[0].status === 'done'")
+        self.assertIn("Reopen", self.browser.drawn(tab))
+        self.browser.evaluate(tab, """$('[data-act="action-remove"]').click()""")
+        self.wait_js(tab, "D.actions.length === 0")
+        self.assertFalse(self.studio.state()["actions"])
+
+    def test_compare_provenance_and_saved_direction_survive_reload(self):
+        tab, _ = self.open_queue()
+        self.browser.evaluate(tab, "openCompare(['owner/repo1', 'old/one'])")
+        for tier in ("upstream_fact", "llm_derived", "human_curated"):
+            self.assertTrue(self.browser.evaluate(tab, f"""!!$('.compare td [data-provenance="{tier}"]')"""))
+        self.browser.evaluate(tab, """$('#cmp-relation').value = 'supersedes';
+            $('#cmp-relation').dispatchEvent(new Event('change', {bubbles:true}));
+            $('#cmp-rationale').value = 'Fewer dependencies'; $('[data-submit="cmp-save"] button').click()""")
+        self.wait_js(tab, "$('#cmp-saved').innerText.includes('Fewer dependencies')")
+        text = self.page("library/page/owner-repo1")
+        for expected in ("Saved trade-offs", "owner/repo1 supersedes old/one", "Fewer dependencies", "Reopen comparison"):
+            self.assertIn(expected, text)
+
+    def test_private_text_is_inert_in_details_comparison_and_activity(self):
+        attack = '</script><img src=x onerror="window.hit=1">'
+        name = "owner/repo1"
+        self.studio.change_mark(dict(name=name, deferral=dict(until="2099-12-31", reason=attack)))
+        self.studio.upsert_action(dict(intent="send_to_review_queue", target=name, note=attack))
+        self.studio.upsert_comparison(dict(repos=[name, "old/one"], relation="complements", rationale=attack))
+        tab = self.browser.open(f"http://127.0.0.1:{self.port}/#/today?view=deferred")
+        self.assertGreaterEqual(self.browser.drawn(tab).count(attack), 2)
+        self.browser.evaluate(tab, """$('[data-act="cmp-reopen"]').click()""")
+        self.assertIn(attack, self.browser.evaluate(tab, "$('#cmp-saved').textContent"))
+        self.assertTrue(self.browser.evaluate(tab, "window.hit === undefined && !$('img[onerror]')"))
+        self.browser.evaluate(tab, "closeModal(); location.hash = '#/activity/actions'")
+        self.wait_js(tab, "$('.action-row')")
+        self.assertIn(attack, self.browser.drawn(tab))
+        self.assertTrue(self.browser.evaluate(tab, "window.hit === undefined && !$('img[onerror]')"))
+
     def test_the_discovery_views_are_offered_and_draw(self):
         _, text = self.open_queue()
         for name in ("New discoveries", "Review queue", "Want to try", "All discoveries"):

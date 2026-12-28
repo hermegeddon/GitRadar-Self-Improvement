@@ -812,6 +812,27 @@ class EnrichmentTests(unittest.TestCase):
             self.invoke("--dry-run")
         self.assertEqual(before, {p: p.read_bytes() for p in self.data.iterdir()})
 
+    def test_watch_polling_and_due_summary_do_not_invent_weekly_activity(self):
+        radar = cli.load_radar(str(self.settings), "daily")
+        for name in ("a/b", "a/c", "a/d", "a/e", "a/f"):
+            radar.set_outcome_deferral(name, {"baseline_pushed_at": "2025-12-30"})
+        radar.set_verdict("a/e", "useful")
+        radar.set_outcome_state("a/f", "already-known", True)
+        previous = {"a/b": {"vitality_stale": False}, "a/c": {"vitality_stale": True}}
+        self.assertEqual(set(cli.select_targets(radar, [], previous, 0)[0]), {"a/c"})
+        self.assertEqual(set(cli.select_targets(radar, [], {}, 0)[0]), {"a/b"})
+        self.assertFalse(cli.select_targets(radar, [], {}, 0, queue_limit=1)[0])
+        radar.MODE = "weekly"
+        rows = [{"full_name": "a/z", "new_activity": True}]
+        selected, snapshot = cli.select_targets(radar, rows, previous, 0)
+        self.assertEqual(set(selected), {"a/b", "a/c", "a/d", "a/z"})
+        self.assertEqual(snapshot, {"a/z"})
+        self.publish(rows, mode="weekly")
+        with patch("builtins.print") as output:
+            self.invoke("--mode", "weekly")
+        output.assert_any_call("Due deferrals: 3 (a/b, a/c, a/d)")
+        self.assertEqual(set(cli.signals.read_latest_weekly_activity(self.db)), {"a/z"})
+
     def test_weekly_snapshot_survives_daily_refresh_and_alias_failure(self):
         files = self.publish([{"full_name": "a/b", "new_activity": True},
                               {"full_name": "a/c", "new_activity": 1},

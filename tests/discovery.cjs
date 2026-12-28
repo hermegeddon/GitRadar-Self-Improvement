@@ -10,11 +10,11 @@ const history = {
   [first]: [row('a/old'), row('c/gone')],
   [latest]: [row('A/OLD', 100), row('d/new'), row('D/New')],
 };
-const record = (name, marks) => ({name, verdict: null, want: false, tried: false, known: false, note: '', at: '', ...marks});
+const record = (name, marks) => ({name, verdict: null, want: false, tried: false, known: false, note: '', deferral: null, at: '', ...marks});
 // With an api, changes are really sent to it; without one, saving does nothing.
 function app(finds = history, {api, marks = {}, library = [], renamedAliases = {}} = {}) {
   const window = {GR_ICONS: {}, addEventListener() {}, GR_DATA: {finds, today: latest, runs: [{}],
-    refreshes: [], score: {}, interests: [], ideas: [], library: [], libraryTotal: 0,
+    refreshes: [], duplicates: [], score: {}, interests: [], ideas: [], library: [], libraryTotal: 0,
     settings: {sources: [], demandSources: [], learning: {}}}};
   window.GR_DATA.library = library;
   window.GR_DATA.renamedAliases = renamedAliases;
@@ -42,7 +42,7 @@ function app(finds = history, {api, marks = {}, library = [], renamedAliases = {
       submit(id, dataset, value) { SUB[id]({dataset, querySelector: () => ({value})}); },
       go(place, ...parts) { ROUTE = {place, parts, q: new URLSearchParams()}; html = VIEWS[place].render(ROUTE); },
       marks(name) { return marksOf(name); }, toasts, undoLast, agentContext,
-      SYNCED_MARKS, NOTE_DRAFTS,
+      SYNCED_MARKS, NOTE_DRAFTS, evaluateDeferral, sameAxisValue, changeMarks, comparisonsFor, notifications,
       get href() { return href; }, get html() { return html; }, get sel() { return TODAY_UI.sel; },
       get modal() { return modal; },
       chooseCollection(value, checked) { boxes = [{value, checked}]; ACT['col-save'](); },
@@ -479,6 +479,73 @@ const five = {[latest]: ['a/1', 'b/2', 'c/3', 'd/4', 'e/5'].map((name, i) => row
 // A save that fails puts back the mark and the row it was made on, and nothing else.
 (async () => {
   const settle = () => new Promise(resolve => setImmediate(resolve));
+  {
+    const writes = [];
+    const watch = {until: '2026-04-10', on_activity: 'any_push', reason: 'wait', baseline_pushed_at: first,
+      baseline_activity_changed_at: null};
+    const api = async (method, path, body) => {
+      writes.push(body);
+      if (writes.length > 6) throw new Error('repeated POST');
+      const deferral = body.deferral && {...body.deferral, updated_at: latest, created_at: latest};
+      return {record: record(body.name.toLowerCase(), {deferral}), summary: {}};
+    };
+    const page = app({[latest]: [row('a/tool'), row('b/other')]}, {api});
+    page.open('view=queue');
+    page.key('D');
+    assert.match(page.modal, /Save deferral/);
+    page.changeMarks(['a/tool'], 'deferral', watch, 'defer');
+    await settle();
+    assert.equal(writes.length, 1);
+    assert.equal(page.sameAxisValue('deferral', watch, page.marks('a/tool').deferral), true);
+    assert.notEqual(page.SYNCED_MARKS['a/tool'].deferral, page.marks('a/tool').deferral);
+    assert.deepEqual(names(page), ['b/other']);
+    page.open('view=deferred');
+    assert.deepEqual(names(page), ['a/tool']);
+    page.window.GR_DATA.now = watch.until;
+    page.open('view=queue');
+    assert.deepEqual(names(page), ['a/tool', 'b/other']);
+    page.window.GR_DATA.now = latest;
+    page.repo('a/tool').signal_pushed_at = middle;
+    page.open('view=queue');
+    assert.match(page.html, /Due for review/);
+    assert.ok(page.notifications().some(n => n.href === '#/today?view=deferred'));
+    page.undoLast();
+    await settle();
+    assert.equal(writes.length, 2);
+    assert.equal(writes[1].deferral, null);
+    const fallback = {on_activity: 'any_push', updated_at: latest};
+    assert.equal(page.evaluateDeferral(fallback, {pushed: middle}).state, 'active');
+    assert.equal(page.evaluateDeferral(fallback, {signal_pushed_at: latest + 'T19:00:00Z'}).state, 'active');
+    assert.equal(page.evaluateDeferral({...fallback, on_activity: 'substantive_update'},
+      {weekly_activity: {activity_kind: 'substantive_update', recorded_at: '2026-04-04'}}).state, 'due');
+
+    writes.length = 0;
+    const renamedAliases = {'a/tool': ['old/tool']};
+    const marks = {'old/tool': {deferral: {...watch, created_at: first}}};
+    const moved = app({[latest]: [row('a/tool'), row('b/other')]}, {api, marks, renamedAliases});
+    moved.open('view=deferred');
+    assert.deepEqual(names(moved), ['a/tool']);
+    moved.changeMarks(['a/tool'], 'deferral', {...watch, reason: 'later'}, 'edit');
+    await settle();
+    moved.undoLast();
+    await settle();
+    assert.deepEqual(writes.map(w => w.name), ['a/tool', 'old/tool', 'old/tool', 'a/tool']);
+    assert.equal(writes[2].deferral.created_at, undefined);
+    assert.equal(moved.marks('old/tool').deferral.reason, 'wait');
+    assert.equal(moved.S.marks['a/tool'], undefined);
+    moved.window.GR_DATA.comparisons = [
+      {id: 'one', repos: ['old/tool', 'B/Other'], relation: 'supersedes', subject: 'old/tool', target: 'B/Other', rationale: 'First'},
+      {id: 'two', repos: ['b/other', 'OLD/Tool'], relation: 'competes_with', winner: 'old/tool', rationale: 'Second'}
+    ];
+    assert.equal(moved.comparisonsFor('a/TOOL').length, 2);
+    moved.openCompare(['a/tool', 'b/other']);
+    for (const tier of ['upstream_fact', 'llm_derived', 'human_curated']) assert.ok(moved.modal.includes('data-provenance="' + tier + '"'));
+    assert.match(moved.modal, /First/);
+    assert.match(moved.modal, /Second/);
+    assert.match(moved.modal, /Cautions unknown/);
+    moved.ACT['cmp-reopen']({dataset: {id: 'one'}});
+    assert.match(moved.modal, /Compare 2 repos/);
+  }
   const sent = [];
   const api = (method, path, body) => new Promise((resolve, reject) => sent.push({body, resolve, reject}));
   const a = app(five, {api, marks: {'a/1': {want: true}}});

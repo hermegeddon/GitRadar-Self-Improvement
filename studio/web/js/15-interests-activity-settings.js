@@ -59,7 +59,8 @@ ACT['int-lvl'] = el => {
 ACT['int-del'] = el => { const w = el.dataset.w; changeInterests(S.interests.filter(i => i.word !== w), `Removed interest "${w}"`, () => go('#/interests')); };
 
 /* ---------------- Activity ---------------- */
-const ACT_TABS = [{id: 'runs', label: 'Daily runs'}, {id: 'library', label: 'Library refreshes'}, {id: 'scores', label: 'Weekly scores'}, {id: 'marks', label: 'Your marks'}];
+const ACT_TABS = [{id: 'runs', label: 'Daily runs'}, {id: 'library', label: 'Library refreshes'}, {id: 'scores', label: 'Weekly scores'}, {id: 'marks', label: 'Your marks'},
+  {id: 'actions', label: 'Routed actions'}];
 function barChart(points, {h = 180, label, unit}) {
   const W = 900, H = h, L = 48, B = 26, T = 10; const max = Math.max(...points.map(p => p.v || 0), 1);
   const step = Math.pow(10, Math.floor(Math.log10(max))); const top = Math.ceil(max / step) * step; const ticks = [0, top / 2, top];
@@ -75,7 +76,7 @@ VIEWS.activity = {
     const tab = r.parts[0] || 'runs';
     return `<div class="page"><div class="page-head"><div class="titles"><h1>Activity</h1><p class="sub">How GitRadar is doing: did this morning's run work, what reached your library, how well the idea check searches, and which marks qualify for learning.</p></div></div>
       <nav class="tabs" role="tablist" aria-label="Activity">${ACT_TABS.map(t => `<a role="tab" href="#/activity/${t.id}" aria-selected="${t.id === tab}">${t.label}</a>`).join('')}</nav>
-      ${({runs: actRuns, library: actLibrary, scores: actScores, marks: actMarks}[tab] || actRuns)()}</div>`;
+      ${({runs: actRuns, library: actLibrary, scores: actScores, marks: actMarks, actions: actActions}[tab] || actRuns)()}</div>`;
   },
 };
 function runResult(x) { return x.state === 'ok' ? `<span class="status-word st-ok">${icon('ok')}${x.status === 'complete' ? 'Complete' : 'Listed'}</span>` : x.state === 'no-list' ? `<span class="status-word st-bad">${icon('bad')}No repo list produced</span>` : x.state === 'partial' ? `<span class="status-word st-warn">${icon('warn')}Partial</span>` : `<span class="status-word muted">${icon('off')}No run recorded</span>`; }
@@ -114,13 +115,14 @@ function actMarks() {
     <p class="ink2">Only Useful and Not for me marks matched to a prior list count, once per repository. Training and activation are separate steps. Idea Check learning is ${D.settings.learning.enabled ? 'enabled' : 'off'}.</p>
     <h3>All current marks</h3>
     <table class="table" style="max-width:420px"><tbody>${MARKS.map(m => `<tr><td>${icon(m.icon)} ${m.label}</td><td class="num">${count(m)}</td></tr>`).join('')}</tbody></table>
-    <section class="section" style="margin-top:16px"><h2 style="margin-bottom:6px">${labelCount('Marked repos, newest first', list.length)}</h2>${list.length ? list.slice(0, 30).map(markedRow).join('') : `<p class="muted">${EMPTY} Open <a href="#/today">Today's finds</a> and press 1 to 5 on each find.</p>`}</section></div>`;
+    <section class="section" style="margin-top:16px"><h2 style="margin-bottom:6px">${labelCount('Marked repos, newest first', list.length)}</h2>${list.length ? list.map(markedRow).join('') : `<p class="muted">${EMPTY} Open <a href="#/today">Today's finds</a> and press 1 to 5 on each find.</p>`}</section></div>`;
 }
 /* Each mark and the note has its own clear button, so clearing one never takes another with it. */
 function markedRow(x) {
   const chip = (id, label) => `<span class="chip">${label}<button data-act="mark-clear" data-m="${id}" data-name="${attr(x.name)}" aria-label="Clear ${attr(label.toLowerCase())} on ${attr(x.name)}">${icon('x')}</button></span>`;
   return `<div class="row dense" data-href="${repoHref(x.name)}"><div class="main"><div class="t" style="font-size:13px">${esc(x.name)}</div>${x.note ? `<div class="d">${esc(x.note)}</div>` : ''}</div>
-    <span class="mark-words">${activeMarks(x.name).map(m => chip(m.id, m.label)).join('')}${x.note ? chip('note', 'Note') : ''}</span><span class="meta">${x.at ? fdate(x.at) : ''}</span></div>`;
+    <span class="mark-words">${activeMarks(x.name).map(m => chip(m.id, m.label)).join('')}${x.note ? chip('note', 'Note') : ''}
+      ${x.deferral ? `<button class="chip defer-chip ${deferralOf(x.name).state}" data-act="defer-clear" data-name="${attr(x.name)}" aria-label="Clear deferral on ${attr(x.name)}">${esc(deferralLabel(deferralOf(x.name)))} ${icon('x')}</button>` : ''}</span><span class="meta">${x.at ? fdate(x.at) : ''}</span></div>`;
 }
 ACT['mark-clear'] = el => {
   const {name, m} = el.dataset;
@@ -128,6 +130,57 @@ ACT['mark-clear'] = el => {
   else if (isMarked(name, MARK[m])) setMark(name, m);
   else render(); // already gone, so the click must not set it again
 };
+
+function actActions() {
+  const group = (status, label) => {
+    const rows = D.actions.filter(a => a.status === status);
+    return `<section class="section"><h2>${labelCount(label, rows.length)}</h2>
+      ${rows.map(actionRow).join('') || '<p class="muted">No actions here.</p>'}</section>`;
+  };
+  return `<div style="max-width:860px"><div class="actions">
+    <button class="btn" data-act="actions-urls">Copy review-queue URLs</button>
+    <button class="btn" data-act="actions-json">Copy JSON</button></div>
+    ${group('open', 'Open')}\n${group('done', 'Completed')}</div>`;
+}
+function actionRow(a) {
+  const target = compareRecord(a.target);
+  const href = target ? repoHref(recordId(target)) : a.url || '#/library';
+  return `<article class="action-row"><div class="actions"><strong>${esc(ROUTE_LABELS[a.intent])}</strong>
+    ${esc(target?.full_name || a.target)} ${a.agent_task ? `<span class="chip">Kanban ${esc(a.agent_task)}</span>` : ''}</div>
+    <p class="note-text">${esc(a.note)}</p><div class="actions">
+      <a class="btn sm" href="${attr(href)}">Open target</a>
+      ${a.intent === 'compare_against_existing' ? `<button class="btn sm" data-act="action-compare" data-id="${attr(a.id)}">Open comparison</button>` : ''}
+      <button class="btn sm" data-act="action-status" data-id="${attr(a.id)}">${a.status === 'open' ? 'Mark done' : 'Reopen'}</button>
+      <button class="btn sm ghost" data-act="action-remove" data-id="${attr(a.id)}">Remove</button></div></article>`;
+}
+async function writeAction(path, body) {
+  try {
+    D.actions = (await api('POST', '/api/actions' + path, body)).actions;
+    render();
+    return true;
+  } catch (e) { toast(e.message, null); return false; }
+}
+function routedAction(el) { return D.actions.find(a => a.id === el.dataset.id); }
+ACT['action-compare'] = el => {
+  const a = routedAction(el);
+  openCompare([a.target, ...a.peers]);
+};
+ACT['action-status'] = el => {
+  const a = routedAction(el);
+  writeAction('/update', {id: a.id, status: a.status === 'open' ? 'done' : 'open'});
+};
+ACT['action-remove'] = async el => {
+  const a = routedAction(el);
+  if (await writeAction('/update', {id: a.id, delete: true})) toast('Action removed', () => writeAction('', a));
+};
+async function copyActions(text) {
+  if (!text) return toast('No open review URLs to copy', null);
+  try { await navigator.clipboard.writeText(text); toast('Copied', null); }
+  catch { toast('Clipboard access unavailable', null); }
+}
+ACT['actions-json'] = () => copyActions(JSON.stringify(D.actions, null, 2));
+ACT['actions-urls'] = () => copyActions(D.actions.filter(a => a.intent === 'send_to_review_queue' && a.status === 'open' && a.url)
+  .map(a => a.url).join('\n'));
 
 /* ---------------- Settings ---------------- */
 const SET_TABS = [{id: 'sources', label: 'Sources'}, {id: 'judge', label: 'Models'}, {id: 'schedule', label: 'Schedule'}, {id: 'privacy', label: 'Privacy'}, {id: 'appearance', label: 'Appearance'}];

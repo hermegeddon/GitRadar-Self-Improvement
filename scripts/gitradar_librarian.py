@@ -3,6 +3,7 @@ import gitradar_research as sources
 from gitradar_research import Research
 from gitradar_signals_core import (COLLAPSING_KINDS, acknowledge_curation,
                                   classify_library_curation, open_writer, read_repo_signals_map,
+                                  read_latest_weekly_activity,
                                   repo_name, resolve_library_repo, topics_list, utc_time)
 import argparse
 from contextlib import closing, nullcontext
@@ -89,7 +90,7 @@ def effective_marks(marks, signals_map):
         if signal.get('lineage_kind') != 'renamed_or_transferred' or not key or key == alias:
             continue
         current = dict(merged.get(key, {}))
-        for axis in ('verdict', 'known', 'tried', 'want'):
+        for axis in ('verdict', 'known', 'tried', 'want', 'deferral'):
             if not current.get(axis) and marks[alias].get(axis):
                 current[axis] = marks[alias][axis]
         merged[key] = current
@@ -155,7 +156,8 @@ def canonicalize_candidates(rows, signals_map, existing_library_repos, *, settin
 
 
 
-def rank(rows, marks, known, interests):
+def rank(rows, marks, known, interests, *, signals_map=None, weekly=None, today=None):
+    evaluate = None
     choices = {}
     for r in rows:
         name = r['full_name']
@@ -164,6 +166,14 @@ def rank(rows, marks, known, interests):
         if (not re.fullmatch(NAME, name) or key in known or key in choices or
                 mark in ('irrelevant', 'already-known') or r.get('private') or r.get('archived')):
             continue
+        record = marks.get(key)
+        if isinstance(record, dict) and record.get('deferral') and not record.get('verdict'):
+            if evaluate is None:
+                radar = runpy.run_path(str(Path(__file__).with_name('gitradar-discover.py')))
+                evaluate = radar['deferral_status']
+            status = evaluate(record['deferral'], (signals_map or {}).get(key, {}), (weekly or {}).get(key), today)
+            if status['state'] == 'active':
+                continue
         text = (r.get('description') or '').strip()
         if len(text) < 28 or not r.get('language'):
             continue
@@ -1337,7 +1347,8 @@ def main():
     if not args.recurate_only and not args.dry_run:
         known = existing_library_repos(wiki, signals_map)
         candidates = canonicalize_candidates(rows, signals_map, known, settings_path=args.settings)
-        ranked = rank(candidates, effective_marks(marks, signals_map), known, interests)
+        ranked = rank(candidates, effective_marks(marks, signals_map), known, interests,
+                      signals_map=signals_map, weekly=read_latest_weekly_activity(db_path), today=day)
         ingest_complete = ingest(wiki, day, generation, ranked, db_path=db_path, signals_map=signals_map)
         signals_map = read_repo_signals_map(db_path)
     recurate(wiki, db_path, day, generation, signals_map, marks, interests, cap=cap,

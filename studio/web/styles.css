@@ -463,3 +463,15 @@ ol.loop li::before{content:counter(loop);width:24px;height:24px;border-radius:12
 ol.loop li svg{margin-top:4px;color:var(--accent-ink)}
 div.field{display:flex;flex-direction:column;gap:6px;font-weight:500}
 @media (max-width:1320px){ .pane-head{margin:0 -24px 0;padding:18px 24px 16px} }
+
+.prov-chip{display:inline-block;font-size:11px;line-height:1.5;border-radius:5px;padding:1px 6px;margin:4px 4px 0 0}
+.prov-upstream{background:var(--accent-soft);color:var(--accent-ink)}
+.prov-llm,.defer-chip.due{background:var(--warn-soft);color:var(--warn)}
+.prov-human{background:var(--good-soft);color:var(--good)}
+.cmp-section,.action-row{margin-top:16px;padding-top:16px;border-top:1px solid var(--line);overflow-wrap:anywhere}
+.cmp-saved{background:var(--hover);border-radius:8px;padding:12px;margin-top:8px}
+.defer-presets{display:flex;gap:6px;flex-wrap:wrap}
+#route-form .field,#defer-form .field,.cmp-section .field{margin:12px 0;min-width:0}
+#route-peers{height:auto}
+.cmp-section select{max-width:240px}
+.compare .prov-chip{font-weight:500}

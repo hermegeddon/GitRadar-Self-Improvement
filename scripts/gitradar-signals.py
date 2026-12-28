@@ -160,6 +160,25 @@ def queue_targets(radar, previous, outcomes_marks, limit, library_repos=(), *, e
     return {name: rows[name] for name in sorted(rows, key=priority)[:limit]}
 
 
+def unresolved_deferrals(marks):
+    for ident, record in marks.items():
+        name = signals.repo_name(ident)
+        if name and record.get("deferral") and record.get("verdict") is None and not record.get("known"):
+            yield name, record["deferral"]
+
+
+def report_due(radar):
+    watches = list(unresolved_deferrals(radar.resolve_all_marks(radar.load_outcomes())))
+    if not watches:
+        return
+    current = signals.read_repo_signals_map(radar.SIGNALS_DB_FILE)
+    weekly = signals.read_latest_weekly_activity(radar.SIGNALS_DB_FILE)
+    due = [name for name, watch in watches
+           if radar.deferral_status(watch, current.get(name, {}), weekly.get(name))["state"] == "due"]
+    if due:
+        print(f"Due deferrals: {len(due)} ({', '.join(sorted(due)[:10])})")
+
+
 def select_targets(radar, rows, previous, top, *, queue_limit=None):
     weekly = radar.MODE == "weekly"
     selected = {}
@@ -196,10 +215,16 @@ def select_targets(radar, rows, previous, top, *, queue_limit=None):
         ordered = sorted(candidates, key=lambda name: library_priority(previous, name))
         for name in ordered[:cap]:
             selected[name] = {}
+    marks = radar.resolve_all_marks(radar.load_outcomes())
+    if queue_limit is None:
+        deferred = [name for name, _ in unresolved_deferrals(marks)
+                    if name not in selected and (weekly or previous.get(name, {}).get("vitality_stale", True))]
+        limit = max(20, cap) if weekly else cap
+        for name in sorted(deferred, key=lambda name: library_priority(previous, name))[:limit]:
+            selected[name] = {}
     if not weekly or queue_limit is not None:
         limit = queue_limit if queue_limit is not None else radar.SETTINGS["signals.queue_cap"]
         if limit:
-            marks = radar.resolve_all_marks(radar.load_outcomes())
             selected.update(queue_targets(radar, previous, marks, limit, library_repos, exclude=selected))
     return selected, snapshot
 
@@ -697,6 +722,7 @@ def run(args):
         targets, snapshot = select_targets(radar, rows, previous, top, queue_limit=queue_limit)
         if not targets:
             print("No eligible repositories.")
+            report_due(radar)
             return 0
         api = GitHub(github_token(), radar.USER_AGENT)
         # Keep requests visible to the replay harness while scoping redirect policy to this run.
@@ -707,6 +733,7 @@ def run(args):
         finally:
             urllib.request.install_opener(previous_opener)
     print(f"Processed {len(targets)} repositories for {generation}, {failed} with errors.")
+    report_due(radar)
     return 0
 
 

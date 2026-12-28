@@ -120,6 +120,24 @@ class Librarian(unittest.TestCase):
                 with self.subTest(raw=raw), self.assertRaises(ValueError):
                     lib.read_marks(path)
 
+    def test_active_watch_snoozes_daily_selection_until_due_or_explicit_verdict(self):
+        watch = dict(until='2027-01-01', on_activity='any_push', created_at='2026-12-01')
+        signals = {'old/tool': dict(lineage_kind='renamed_or_transferred', canonical_repo='org/r0')}
+        marks = lib.effective_marks({'old/tool': {'deferral': watch}}, signals)
+
+        def ranked(day):
+            return lib.rank([repo(0)], marks, set(), ['agent'], signals_map=signals, today=day)
+
+        self.assertFalse(ranked('2026-12-31'))
+        self.assertTrue(ranked('2027-01-01'))
+        signals['org/r0'] = {'pushed_at': '2026-12-02'}
+        self.assertTrue(ranked('2026-12-31'))
+        signals.clear()
+        marks['org/r0']['verdict'] = 'useful'
+        self.assertEqual(ranked('2026-12-31')[0]['mark'], 'useful')
+        marks['org/r0']['verdict'] = 'irrelevant'
+        self.assertFalse(ranked('2027-01-01'))
+
     def test_selection(self):
         marks = {'org/r0': 'irrelevant', 'org/r8': 'useful', 'org/r2': 'already-known'}
         rows = [repo(i) for i in range(10)] + [repo(8), dict(repo(1), full_name='../bad')]

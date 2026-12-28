@@ -58,6 +58,7 @@ if (typeof document !== 'undefined' && document.addEventListener) {
 function termText(key) {
   const s = D.score;
   return {
+    provenance: 'Upstream facts come from repository data and measured signals. LLM derived text comes from a model. Human curated entries are your decisions, tags and notes.',
     'idea check': 'An idea check takes one idea and searches your library, GitHub and discussion sites for repos that already do it, parts to build it from, and people asking for it. It takes about half a minute and lists what it could not check.',
     marks: 'Useful and Not for me are your Verdict on a repo: one at most, and you can change it. Want to try, Tried and Already known are separate switches that never change the Verdict. Only a Verdict can qualify for training, when matched to a prior list.',
     'weekly score': `Once a week GitRadar runs its idea check on a test of ${s.outOf} ideas whose answers are already known. In the latest test the search found a known answer for ${s.latest}; the target is ${s.pass_}.`,
@@ -68,6 +69,6 @@ function termText(key) {
     'library status': 'What you have done with a repo in your library: Evaluated, Watching, Installed, Ideas taken, Forked or Archived. Only you change it.',
   }[key] || '';
 }
-const TERM_Q = {'idea check': 'What is an idea check?', marks: 'What are marks?', 'weekly score': 'What is the weekly score?', 'pass mark': 'What is the pass mark?',
+const TERM_Q = {provenance: 'Where do these comparisons come from?', 'idea check': 'What is an idea check?', marks: 'What are marks?', 'weekly score': 'What is the weekly score?', 'pass mark': 'What is the pass mark?',
   kind: 'What is kind?', rank: 'What is rank?', status: 'What is status?', 'library status': 'What is status?'};
 function tip(key) { return `<button type="button" class="tip" data-act="tip" data-tip="${attr(key)}" aria-label="${attr(TERM_Q[key] || 'What is this?')}" aria-expanded="false">${icon('info')}</button>`; }

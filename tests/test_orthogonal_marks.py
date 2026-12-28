@@ -54,6 +54,66 @@ class StoreCase(StudioCase):
         return self.radar.resolve_repo_marks(self.radar.load_outcomes(), repo)
 
 
+class DeferralTests(StoreCase):
+    def test_create_retry_edit_and_clear_only_the_watch(self):
+        self.put(event(REPO, "tried", at(0)), notes={REPO: {"text": "untouched"}})
+        original = self.stored()
+        watch = {"until": " 2027-01-02 ", "reason": "\x00\ud800" + "a" * 510, "baseline_pushed_at": " 2026-12-01 "}
+        saved = self.radar.set_outcome_deferral(REPO.upper(), watch, now=at(1))["deferral"]
+        self.assertEqual(saved, dict(until="2027-01-02", reason="a" * 500, on_activity="none",
+                                     baseline_pushed_at="2026-12-01", baseline_activity_changed_at=None,
+                                     created_at=at(1), updated_at=at(1)))
+        with mock.patch.object(self.radar, "atomic_write_json") as write:
+            self.radar.set_outcome_deferral(REPO, saved, now=at(2))
+            write.assert_not_called()
+        changed = self.radar.set_outcome_deferral(REPO, {}, now=at(3))["deferral"]
+        self.assertEqual((changed["created_at"], changed["updated_at"], changed["on_activity"]),
+                         (at(1), at(3), "any_push"))
+        self.assertIsNone(self.radar.set_outcome_deferral(REPO, None)["deferral"])
+        self.assertEqual(self.stored(), dict(original, deferrals={}))
+
+    def test_deferral_only_appears_in_resolved_marks_and_is_a_copy(self):
+        self.radar.set_outcome_deferral(REPO, {}, now=at(2))
+        data = self.stored()
+        row = self.radar.resolve_all_marks(data)[REPO]
+        self.assertEqual(row["at"], at(2))
+        row["deferral"]["reason"] = "changed"
+        self.assertEqual(data["deferrals"][REPO]["reason"], "")
+        self.assertFalse(self.radar.read_outcomes())
+        self.radar.set_outcome_deferral(REPO, None)
+        self.assertFalse(self.studio.marks())
+
+    def test_invalid_watches_block_all_writes(self):
+        bad = [{"until": d} for d in ("20261201", "2026-02-29", "2026-1-01", 1)]
+        bad.extend([{"on_activity": "none"}, {"on_activity": "other"}, {"reason": 2}, {"baseline_pushed_at": []}])
+        for value in bad + [{"baseline_activity_changed_at": " "}, {"baseline_pushed_at": "x" * 65}, 1]:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.radar.set_outcome_deferral(REPO, value)
+        for watches in [[], {"": {"on_activity": "any_push"}}, {REPO.upper(): {"until": "2027-01-01"}},
+                        *({REPO: v} for v in bad + [None, {}, {"until": "2027-01-01", "created_at": 42}])]:
+            data = {"events": {}, "deferrals": watches}
+            Path(self.path()).write_text(json.dumps(data))
+            with self.subTest(watches=watches), self.assertRaises(self.radar.OutcomesUnreadable):
+                self.radar.set_verdict(REPO, "useful")
+            self.assertEqual(self.stored(), data)
+
+    def test_utc_instants_dates_and_first_enrichment(self):
+        evaluate = self.radar.evaluate_deferral
+        self.assertIsNone(evaluate(None))
+        watch = dict(on_activity="any_push", created_at=at(0), updated_at=at(3), until="2026-12-02")
+        for stamp in (at(2), "2026-12-01", "2026-12-01T13:03:00+01:00"):
+            self.assertEqual(evaluate(watch, today=at(4), pushed_at=stamp, activity_changed_at=stamp,
+                                      weekly_activity={"pushed_at": stamp})["state"], "active")
+        self.assertEqual(evaluate(watch, today="2026-12-02", pushed_at=at(4))["reasons"],
+                         ["date_reached", "new_activity"])
+        self.assertEqual(evaluate(watch, today=at(3), weekly_activity={"pushed_at": "2026-12-02"})["state"], "due")
+        watch.update(on_activity="substantive_update", until=None)
+        self.assertEqual(evaluate(watch, pushed_at=at(4), activity_changed_at=at(4))["state"], "active")
+        for kwargs in ({"activity_kind": "substantive_update", "activity_changed_at": at(4)},
+                       {"weekly_activity": {"activity_kind": "substantive_update", "recorded_at": at(4)}}):
+            self.assertEqual(evaluate(watch, **kwargs)["reasons"], ["substantive_update"])
+
+
 class VerdictTests(StoreCase):
     def test_a_verdict_displaces_every_record_of_the_other(self):
         for chosen, displaced in (("useful", "irrelevant"), ("irrelevant", "useful")):
@@ -183,7 +243,7 @@ class NoteTests(StoreCase):
     def test_a_repo_can_have_a_note_and_no_mark(self):
         record = self.radar.set_outcome_note("Owner/Quiet", "only a note", now=at(3))
         self.assertEqual(record, {"name": "owner/quiet", "verdict": None, "want": False, "tried": False,
-                                  "known": False, "note": "only a note", "at": at(3)})
+                                  "known": False, "note": "only a note", "deferral": None, "at": at(3)})
         self.assertEqual(self.studio.marks(), {"owner/quiet": record})
         self.radar.set_outcome_note("owner/quiet", "")
         self.assertEqual(self.studio.marks(), {})
@@ -328,6 +388,14 @@ class LearnerIsolationTests(StoreCase):
         return {"marks": list(real), "event_times": sorted(real.event_times), "joined": joined, "lost": lost,
                 "bulk": learner.looks_bulk_written(real), "summary": learner.learning_summary(self.radar)}
 
+    def test_deferrals_preserve_real_marks_event_times_and_bulk_detection(self):
+        self.put(*(event(f"a/r{n}", "useful", at(0)) for n in range(9)))
+        before = self.learner_view()
+        for n in range(12):
+            self.radar.set_outcome_deferral(f"a/r{n}", {}, now=at(0))
+        self.assertEqual(self.learner_view(), before)
+        self.assertFalse(before["bulk"])
+
     def change_everything_but_verdicts(self, repos):
         for repo in repos:
             for state in TOGGLES:
@@ -437,7 +505,7 @@ class ApiTests(StoreCase):
         self.assertEqual(summary["verdict_counts"], {"useful": 2, "irrelevant": 2})
         self.assertEqual(summary["learning"]["real"], 3)
         self.assertEqual(set(answer["marks"]), {"a/one", "a/two", "a/both", "a/local", "a/note"})
-        self.assertEqual(set(answer["marks"]["a/one"]), {"name", "verdict", "want", "tried", "known", "note", "at"})
+        self.assertEqual(set(answer["marks"]["a/one"]), {"name", "verdict", "want", "tried", "known", "note", "deferral", "at"})
         data = self.studio.data()
         self.assertEqual((data["marks"], data["realMarks"]), (answer["marks"], summary))
 

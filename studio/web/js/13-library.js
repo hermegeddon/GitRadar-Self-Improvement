@@ -127,7 +127,9 @@ function repoDetail(r, p, twin) {
       <div>
         <section class="section"><h2 style="margin-bottom:6px">Why it matters</h2><p class="prose" style="margin:0">${esc((p && p.why) || pickedBecause(r))}</p></section>
         ${!p || p.repo ? `<section class="section">${markBar(name)}${noteEditor(name)}</section>` : ''}
+        ${!p || p.repo ? deferralDetails(name) : ''}${savedTradeoffs(id)}
         <section class="section"><h2 style="margin-bottom:8px">Use it</h2><div class="actions">
+          ${routeButtons(id, !p || p.repo)}
           <button class="btn" data-act="add-idea" data-name="${attr(id)}">${icon('ideas')}Add to idea</button><button class="btn" data-act="collect-repo" data-name="${attr(id)}">${icon('folderplus')}Add to collection</button>
           <button class="btn" data-act="compare-with" data-name="${attr(id)}">${icon('compare')}Compare with...</button></div>
           ${ideas.length ? `<p class="ink2" style="margin:10px 0 0">In your ideas: ${ideas.map(i => `<a href="#/ideas/${i.id}/evidence">${esc(i.title)}</a>`).join(', ')}.</p>` : ''}
