@@ -5,10 +5,12 @@ import io
 import json
 import sqlite3
 import struct
+import sys
 import tempfile
 import unittest
 import urllib.error
 import urllib.request
+from functools import partial
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -38,6 +40,93 @@ def completion(data):
 
 
 class DecomposerTests(unittest.TestCase):
+    def test_path_segments_and_note_fields_stay_out_of_both_outputs(self):
+        paths = [r"C:\Users\O'Brien\Secret Project\x.txt", "/home/user/Client, Inc/secret.md",
+                 "/Users/user/Acme; merger/secret", "//fileserver/user/secret", "~user/secret",
+                 r"~user\secret", "$HOME/secret/x", r"%USERPROFILE%\secret", "${HOME}/secret",
+                 r"\\fileserver\secret", "file:///tmp/secret", "/mnt/secret"]
+        for path in paths:
+            with self.subTest(path=path):
+                self.assertEqual(list(dec._texts(path)), ["[private path]"])
+                caps = dec.deterministic_decompose(path)["sub_capabilities"]
+                self.assertEqual(caps[0]["title"], "Application core workflow")
+                self.assertNotIn("private path", str(caps))
+
+        fields = ("private_notes", "user_note", "note:", "meta.Note.body", "user-notes", "Notes text",
+                  "roots", "paths", "path", "local_installs", "cache_path", "cache_paths", "clone_dir",
+                  "clone_dirs", "local_root", "local_roots")
+        brief = dict.fromkeys(fields, "secret")
+        brief["problem"] = "preserve"
+        opener = Mock(return_value=completion(plan()))
+        client = dec.Decomposer(ENABLED, opener=opener)
+        client.decompose("scan", brief_sections=brief, phrases_hint=paths)
+        content = json.loads(opener.call_args.args[0].data)["messages"][1]["content"]
+        self.assertIn("preserve", content)
+        self.assertNotIn("secret", content.lower())
+        self.assertNotIn("secret", str(dec.deterministic_decompose("scan", brief_sections=brief)))
+
+    def test_markdown_and_inline_notes_end_at_blank_or_heading(self):
+        for note in ("- Notes: secret", "**Notes:** secret", "## Notes\nsecret",
+                     "Notes:\n  secret\n  more", "scan; note: secret", "* __Note__: secret"):
+            with self.subTest(note=note):
+                text = next(dec._texts(note + "\nsecret\n## MVP\nkeep\n## Notes\nsecret\n\nresume"))
+                self.assertNotIn("secret", text)
+                self.assertNotIn("more", text)
+                self.assertIn("keep", text)
+                self.assertIn("resume", text)
+                if note.startswith("scan"):
+                    self.assertIn("scan", text)
+
+    def test_preserve_public_urls_and_scrub_adjacent_paths(self):
+        urls = "https://docs.python.org/3/library/sqlite3.html http://example.org/dev/run/"
+        text = "/home/user/omit " + urls + " /mnt/omit"
+        self.assertEqual(next(dec._texts(text)), "[private path] " + urls + " [private path]")
+        self.assertEqual(next(dec._texts("Use " + urls + " to search")), "Use " + urls + " to search")
+
+    def test_bound_nested_brief_in_both_modes(self):
+        nested = "secret"
+        for _ in range(5000):
+            nested = [nested]
+        self.assertEqual(list(dec._texts("keep", 12)), ["keep"])
+        self.assertEqual(list(dec._texts(nested)), [])
+        self.assertEqual(dec.deterministic_decompose("scan", brief_sections=nested),
+                         dec.deterministic_decompose("scan"))
+        opener = Mock(return_value=completion(plan()))
+        result = dec.Decomposer(ENABLED, opener=opener).decompose("scan", brief_sections=nested)
+        self.assertEqual(result["method"], "llm")
+        self.assertNotIn(b"secret", opener.call_args.args[0].data)
+
+    def test_reject_port_zero_even_for_remote_opt_in(self):
+        opener = Mock()
+        for endpoint in ("http://localhost:0", "https://example.org:0/chat"):
+            self.assertFalse(dec.is_loopback_url(endpoint))
+            settings = ENABLED | {"decompose.endpoint": endpoint, "decompose.allow_remote": True}
+            self.assertEqual(dec.Decomposer(settings, opener=opener).decompose("scan")["method"],
+                             "deterministic")
+        opener.assert_not_called()
+
+    def test_drip_feed_uses_total_deadline_and_stops_reading(self):
+        clock = 0
+
+        class Drip(io.BytesIO):
+            def read1(self, size):
+                nonlocal clock
+                clock += 0.25
+                return super().read1(1)
+
+        stream = Drip(completion(plan()).getvalue())
+        client = dec.Decomposer(ENABLED, opener=Mock(return_value=stream))
+        with patch.object(dec.time, "monotonic", side_effect=lambda: clock):
+            result = client.decompose("scan", timeout=1)
+        self.assertEqual(clock, 1)
+        self.assertTrue(stream.closed)
+        self.assertEqual(result["reason"], "decompose timeout")
+
+    def test_chunk_reader_caps_bytes(self):
+        stream = io.BytesIO(b"x" * 100000)
+        self.assertEqual(len(dec._read_body(stream, float("inf"))), 65537)
+        self.assertEqual(stream.tell(), 65537)
+
     def test_loopback_requires_exact_host_and_no_credentials(self):
         for url in ("https://localhost", "http://127.0.0.1:8080/chat", "https://[::1]:443/"):
             self.assertTrue(dec.is_loopback_url(url), url)
@@ -186,6 +275,101 @@ class HoldingsTests(unittest.TestCase):
                          {"a/tool": "human_curated", "b/tool": "human_curated",
                           "c/tool": "upstream_fact", "d/tool": "upstream_fact"})
 
+    def test_keep_both_rename_edges_and_propagate_quarantine(self):
+        self.add("a/tool", "ingest")
+        signals = {"a/tool": {"lineage_kind": "renamed_or_transferred", "canonical_repo": "c/tool"}}
+        aliases = {"a/tool": "b/tool"}
+        for rejected in ("b/tool", "c/tool"):
+            result = self.match(signals_map=signals, aliases=aliases, marks={rejected: "irrelevant"})
+            self.assertEqual(result["status"], "gap")
+        signals["b/tool"] = {"lineage_kind": "suspected_impersonator"}
+        self.assertEqual(self.match(signals_map=signals, aliases=aliases)["status"], "gap")
+
+    def test_positive_integer_id_groups_renames_without_tainting_children(self):
+        self.add("a/tool", "ingest")
+        for repo_id in (True, 0, -1, "1", 1.0, None, 123):
+            signals = dict.fromkeys(("a/tool", "b/tool"), {"github_repo_id": repo_id})
+            result = self.match(signals_map=signals, marks={"b/tool": "irrelevant"})
+            self.assertEqual(result["status"], "gap" if repo_id == 123 else "covered")
+        signals["a/tool::child"] = {"github_repo_id": 123}
+        self.assertEqual(self.match(signals_map=signals, marks={"a/tool::child": "irrelevant"})["status"],
+                         "covered")
+
+    def test_fork_alias_and_old_archive_do_not_taint_successor(self):
+        self.add("new/tool", "ingest")
+        aliases = {"Fork/tool": "new/tool", "old/tool": "new/tool"}
+        signals = {"fork/tool": {"lineage_kind": "meaningful_fork"},
+                   "old/tool": {"is_archived": 1}, "new/tool": {"is_archived": 0}}
+        result = self.match(signals_map=signals, aliases=aliases, marks={"fork/tool": "irrelevant"})
+        self.assertEqual(result["status"], "covered")
+        self.add("old/tool", "ingest")
+        self.add("first/tool", "ingest")
+        aliases["first/tool"] = "old/tool"
+        result = self.match(signals_map=signals, aliases=aliases)
+        self.assertEqual({m["full_name"] for m in result["matches"]}, {"first/tool", "new/tool"})
+        signals["old/tool"]["is_archived"] = 0
+        signals["new/tool"]["is_archived"] = True
+        self.assertEqual(self.match(signals_map=signals, aliases=aliases)["status"], "gap")
+
+    def test_incomplete_evidence_and_nonpositive_limits(self):
+        self.add("a/tool", "ingest")
+        self.add("b/tool", "ingest", library=False)
+        signals = {"a/tool": {"test_count": 0, "tree_truncated": 1}}
+        installs = {"repos": None, "b/tool": "cloned"}
+        result = self.match(signals_map=signals, installs=installs)
+        self.assertEqual([m["conditions"] for m in result["matches"]], [[], []])
+        signals["a/tool"].update(caution_flags=None, caution_flags_json='["no_license"]')
+        self.assertEqual(self.match(signals_map=signals)["conditions"], ["no_license"])
+        for limit in (0, -1):
+            self.assertEqual(self.match(installs=installs, limit_per_cap=limit)["matches"], [])
+
+    def test_keyword_only_and_forwarded_eligibility_context(self):
+        self.add("a/tool", "ingest")
+        marks = {"a/tool": "useful"}
+        for fn in (lambda *, key: key == "a/tool", lambda *, target: target == "a/tool",
+                   lambda key, **kw: kw["marks"] == marks and kw["signals_map"] == {},
+                   partial(lambda key, *, marks: marks == {}, marks={})):
+            self.assertEqual(self.match(eligible_fn=fn, marks=marks)["status"], "covered")
+
+    def test_build_shared_evidence_once_per_match_call(self):
+        self.add("a/tool", "ingest")
+        self.add("b/tool", "ingest")
+        seen = []
+
+        def make_evidence(*, marks, signals_map, aliases):
+            self.assertEqual((marks, signals_map, aliases), ({}, {}, {}))
+            return object()
+
+        def eligible(key, *, evidence, marks, signals_map):
+            seen.append(evidence)
+            return key == "b/tool"
+
+        with patch.object(sys.modules[__name__], "make_evidence", make_evidence, create=True):
+            for _ in range(2):
+                cap = self.match(eligible_fn=eligible, aliases={})
+                self.assertEqual([m["full_name"] for m in cap["matches"]], ["b/tool"])
+        self.assertEqual(len(seen), 4)
+        self.assertIs(seen[0], seen[1])
+        self.assertIsNot(seen[0], seen[2])
+        self.assertIs(seen[2], seen[3])
+
+    def test_weak_cosine_does_not_promote_incidental_words(self):
+        self.add("chef/recipes", "recipe manager export", vector=(0.3, 0.953939))
+        title = "Encrypted ledger export"
+        result = self.match(title, embedder=lambda text: [1, 0])
+        self.assertEqual(result, self.match(title))
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["conditions"], ["weak match"])
+
+    def test_generic_query_cannot_cover_a_specific_title(self):
+        self.add("chef/recipes", "recipe manager export")
+        cap = capability("Encrypted blockchain ledger export")
+        cap["queries"] = ["encrypted blockchain ledger", "export"]
+        result, = dec.match_trusted_building_blocks([cap], index_db_path=self.path)
+        self.assertEqual(result["status"], "partial")
+        self.assertLess(result["matches"][0]["score"], 0.45)
+        self.assertEqual(result["conditions"], ["weak match"])
+
     def test_key_predicate_and_shared_predicate(self):
         self.add("a/tool", "ingest")
         self.assertEqual(self.match(eligible_fn=lambda key: False)["status"], "gap")
@@ -286,3 +470,17 @@ class HoldingsTests(unittest.TestCase):
         self.assertIn("forged", markdown)
         for unsafe in ("## forged", "<", "[click]", "](", "https://"):
             self.assertNotIn(unsafe, markdown)
+
+    def test_block_gfm_autolinks_controls_and_dot_segments(self):
+        controls = "\x1b\x07\x08\x00\u202e\u200b\ue000"
+        self.add("a/tool", "ingest https://evil.example WWW.evil.example me@evil.example " + controls)
+        cap = self.match()
+        markdown = dec.render_decomposition_markdown({"sub_capabilities": [cap]})
+        self.assertIn("[a/tool](https://github.com/a/tool)", markdown)
+        self.assertIn("https&#58;//evil.example", markdown)
+        self.assertIn("WWW&#46;evil.example", markdown)
+        self.assertIn("me at evil.example", markdown)
+        self.assertFalse(set(controls).intersection(markdown))
+        for name in ("../tool", "a/..", "./tool", "a/."):
+            cap["matches"][0].update(full_name=name, link=f"https://github.com/{name}")
+            self.assertNotIn("](", dec.render_decomposition_markdown({"sub_capabilities": [cap]}))
