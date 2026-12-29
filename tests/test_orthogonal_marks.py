@@ -175,6 +175,11 @@ class DeferralTests(StoreCase):
 
 
 class VerdictTests(StoreCase):
+    def test_toggle_cannot_reset_verdict_age(self):
+        self.put(event(REPO, "irrelevant", at(1)), event(REPO, "tried", at(9)))
+        record = self.resolved()
+        self.assertEqual((record["verdict_at"], record["at"]), (at(1), at(9)))
+
     def test_subject_key_shapes(self):
         parse = self.radar.parse_subject_key
         self.assertEqual(parse("Owner/Repo"), ("owner/repo", None))
@@ -357,7 +362,7 @@ class NoteTests(StoreCase):
 
     def test_a_repo_can_have_a_note_and_no_mark(self):
         record = self.radar.set_outcome_note("Owner/Quiet", "only a note", now=at(3))
-        self.assertEqual(record, {"name": "owner/quiet", "verdict": None, "want": False, "tried": False,
+        self.assertEqual(record, {"name": "owner/quiet", "verdict": None, "verdict_at": "", "want": False, "tried": False,
                                   "known": False, "note": "only a note", "deferral": None, "at": at(3)})
         self.assertEqual(self.studio.marks(), {"owner/quiet": record})
         self.radar.set_outcome_note("owner/quiet", "")

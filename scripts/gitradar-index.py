@@ -41,7 +41,7 @@ import importlib.util
 import inspect
 import itertools
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 import json
 import os
 import re
@@ -68,7 +68,10 @@ _JUDGE_SCRIPT = os.path.join(_SCRIPT_DIR, "gitradar-judge.py")
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
-from gitradar_display import DisplayData
+from contextlib import closing
+import gitradar_sanity as sanity
+import gitradar_signals_core as signals
+from gitradar_display import DisplayData, verdict_metadata
 from gitradar_signals_core import alias_map, open_watches
 
 
@@ -145,9 +148,12 @@ SOURCE_CATALOG = "catalog"
 SOURCE_ORDER = (SOURCE_LIBRARY, SOURCE_RADAR_LISTS, SOURCE_RADAR_STATE, SOURCE_CATALOG)
 
 USAGE = f"""Usage: {SCRIPT_NAME} build [--settings PATH]
+       {SCRIPT_NAME} sanity-check <target> [--json] [--settings PATH]
+       {SCRIPT_NAME} relate <source> redirects_to|substitutes <target> [--note TEXT] [--clear]
+       {SCRIPT_NAME} idea-check <idea> [--decompose] [--json] [--settings PATH]
        {SCRIPT_NAME} search <text> [-n N] [--settings PATH]
        {SCRIPT_NAME} mark <owner/name> useful|not-useful|tried|want-to-try|known
-                         [--note TEXT | --clear] [--settings PATH]
+                         [--note TEXT | --clear] [--reason-code CODE] [--settings PATH]
        {SCRIPT_NAME} mark <owner/name> --note TEXT [--settings PATH]
        {SCRIPT_NAME} marks [--state STATE] [--json] [--settings PATH]
        {SCRIPT_NAME} defer OWNER/NAME [--days N | --until YYYY-MM-DD] [--on-activity none|any_push|substantive_update]
@@ -599,6 +605,7 @@ def repo_body(record):
             record["topics"],
             record["language"],
             record["page_text"],
+            record.get("subject_text"),
         )
         if part
     )
@@ -1065,7 +1072,9 @@ def open_judge(settings, environ=None):
     token = (environ or os.environ).get(settings["judge.token_env"] or "", "") or ""
     return JUDGE.Judge(settings["judge.url"], settings["judge.model"], token=token,
                        timeout=settings["judge.timeout"], workers=settings["judge.workers"],
-                       batch=settings["judge.batch"], opener=JUDGE._default_opener())
+                       batch=settings["judge.batch"], opener=JUDGE._default_opener(),
+                       calibrate=bool(settings.get("judge.calibrate", False)),
+                       drift_threshold=float(settings.get("judge.drift_threshold", 0.20)))
 
 
 def open_phrases(settings):
@@ -1282,6 +1291,13 @@ def collect_sources(settings, settings_dir):
     finalize_descriptions(repos)
     note_paths = [resolve_note_path(pattern, settings_dir) for pattern in settings["index.note_paths"]]
     build_from_notes(notes, note_paths, warnings)
+    folder = settings.get("paths.data_dir") or os.path.dirname(settings["index.db_path"])
+    sidecar = settings.get("signals.db_path") or os.path.join(folder, "repo-signals.sqlite")
+    by_repo, _ = signals.read_repo_subjects_map(sidecar)
+    for key in by_repo.keys() & repos.keys():
+        repos[key]["subject_text"] = " ".join(
+            value for row in by_repo[key] for field in ("name", "subdir", "description")
+            if isinstance(value := row.get(field), str) and value)
     return repos, notes, stats, warnings
 
 
@@ -1383,6 +1399,11 @@ def run_refresh(settings, settings_dir, allow_shrink=False):
                 else:
                     for key in removed + sorted(set(added) | set(changed)):
                         work.execute("DELETE FROM repo_vectors WHERE key = ?", (key,))
+                # Manifest edits and removals change search text independently of embedding hashes.
+                bodies = work.execute("SELECT rowid, key, body FROM items_fts WHERE kind='repo'")
+                edits = [(body, rowid) for rowid, key, old in bodies
+                         if key in repos and (body := repo_body(repos[key])) != old]
+                work.executemany("UPDATE items_fts SET body=? WHERE rowid=?", edits)
                 work.execute("DELETE FROM notes")
                 work.execute("DELETE FROM items_fts WHERE kind = 'note'")
                 for note_id, note in enumerate(notes, start=1):
@@ -2070,8 +2091,9 @@ REGISTRY_DEADLINE = 40.0   # the registries are asked beside the GitHub searches
 SEARCH_DEADLINE = 44.0
 WEB_DEADLINE = 44.0
 LOOKUP_DEADLINE = 54.0     # the searches finish in about ten seconds; the checks get the rest
-RANK_DEADLINE = 50.0
-JUDGE_DEADLINE = 46.0      # the judge must leave the shown rows' checks their eight seconds
+DECOMPOSE_DEADLINE = 44.0
+RANK_DEADLINE = 47.0
+JUDGE_DEADLINE = 51.0
 LOOKUP_SECONDS = 2.0        # a lookup that cannot finish inside the deadline must not start
 
 # The measured ranking: what the idea means decides, what the searches agree on
@@ -2152,7 +2174,7 @@ def run_idea_check(idea, now, wait, index_rows, note_rows, searcher, labeller, s
                    stopwatch=None, workers=SEARCH_WORKERS,
                    registry_searcher=None, registry_max=16, registry_workers=4,
                    registry_sources=(), judge=None, judge_top=80, opened=None,
-                   scoped_searches=0, scoped_max_stars=200, scoped_months=18, rank_vectors=None):
+                   scoped_searches=0, scoped_max_stars=200, scoped_months=18, rank_vectors=None, finish_decomposition=None):
     """Search the index and, when the clock allows, GitHub; label every row.
 
     Durations are wall time (``stopwatch``, monotonic seconds), not dates: the answer
@@ -2285,6 +2307,9 @@ def run_idea_check(idea, now, wait, index_rows, note_rows, searcher, labeller, s
         registries = {"state": state, "detail": detail, "searches": asked,
                       "rows": len({row["full_name"] for row in registry_rows})}
         live_rows.extend(registry_rows)
+    decomposition = None
+    if finish_decomposition:
+        decomposition, phases["decompose"] = finish_decomposition()
     # Every list votes. Each search's own order is one, and the index's own
     # candidates are another, so a repo three searches agree on beats one that only
     # one of them found. The pool is the union of all of them, three hundred rows at
@@ -2398,13 +2423,16 @@ def run_idea_check(idea, now, wait, index_rows, note_rows, searcher, labeller, s
               "phases": phases,
               "searches_cut_short": cut_short, "rows_left_unchecked": late,
               "search_deadline": int(SEARCH_DEADLINE), "lookup_deadline": int(LOOKUP_DEADLINE)}
-    return assemble(idea, merged, note_rows, labels,
+    answer = assemble(idea, merged, note_rows, labels,
                     {"index": len(index_rows), "live": len(live_rows),
                      "live_searches": live_searches}, live_state, live_detail,
                     meaning=meaning, phrases=queries, phrase_method=phrase_method,
                     phrases_lane=phrases_lane, meaning_keys=meaning_keys,
                     budget=budget, ranking=ranking, web=web, registries=registries,
                     judge=judged)
+    if decomposition is not None:
+        answer["decomposition"] = decomposition
+    return answer
 
 
 def render_json(answer):
@@ -2492,6 +2520,7 @@ def _take(args, flag):
 
 def parse_mark_args(args):
     """The options of `mark`. Every switch is read here, so a mistyped one is refused, not dropped."""
+    reason, args = _take(args, "--reason-code")
     words, note, clear = [], None, False
     remaining = iter(args)
     for arg in remaining:
@@ -2512,14 +2541,16 @@ def parse_mark_args(args):
     if len(words) != 2 and not note_only:
         raise IndexToolError("mark needs a repo as owner/name and one of " + MARK_WORDS)
     name = words[0]
-    if REPO_SHAPE.fullmatch(name) is None or any(part in (".", "..") for part in name.split("/")):
+    if not signals.is_subject_key(name):
         raise IndexToolError(f"mark needs a repo as owner/name, got {name!r}")
     mark = None if note_only else MARK_ALIASES.get(words[1], words[1])
     if mark is not None and mark not in MARK_TO_STATE:
         raise IndexToolError(f"unknown mark {mark!r}; expected one of {MARK_WORDS}")
     if clear and note is not None:
         raise IndexToolError("--clear takes a mark back and --note adds to one; give one or the other")
-    return {"name": name, "mark": mark, "note": note, "clear": clear}
+    if reason is not None and (clear or mark not in ("useful", "not-useful")):
+        raise IndexToolError("--reason-code requires a verdict")
+    return {"name": name, "mark": mark, "note": note, "clear": clear, "reason_code": reason}
 
 
 def parse_defer_args(args):
@@ -2532,8 +2563,7 @@ def parse_defer_args(args):
         args.remove("--clear")
         if any(value is not None for value in (days, until, trigger, reason)):
             raise IndexToolError("--clear takes no deferral options")
-    if len(args) != 1 or args[0].startswith("-") or not REPO_SHAPE.fullmatch(args[0]) or any(
-            part in (".", "..") for part in args[0].split("/")):
+    if len(args) != 1 or args[0].startswith("-") or not signals.is_subject_key(args[0]):
         raise IndexToolError("defer needs owner/name and recognised options only")
     if clear:
         return {"name": args[0], "deferral": None}
@@ -2554,6 +2584,22 @@ def parse_defer_args(args):
 def parse_args(args):
     """(command, options, settings_path). Raises IndexToolError on a bad line."""
     settings_path, args = _take(args, "--settings")
+    if args and args[0] == "sanity-check":
+        targets = [arg for arg in args[1:] if arg != "--json"]
+        if len(targets) != 1:
+            raise IndexToolError("sanity-check needs one target")
+        return "sanity-check", {"target": targets[0], "json": "--json" in args}, settings_path
+    if args and args[0] == "relate":
+        note, words = _take(args[1:], "--note")
+        clear = "--clear" in words
+        if clear:
+            words.remove("--clear")
+        if len(words) != 3 or words[1] not in ("redirects_to", "substitutes"):
+            raise IndexToolError("relate needs source redirects_to|substitutes target")
+        source, relation, target = words
+        if not all(map(signals.is_subject_key, (source, target))) or source.lower() == target.lower():
+            raise IndexToolError("expected two distinct subject keys")
+        return "relate", dict(edge=(source, target, relation), note=note or "", clear=clear), settings_path
     if args and args[0] == "defer":
         return "defer", parse_defer_args(args[1:]), settings_path
     if args and args[0] == "deferrals":
@@ -2609,7 +2655,7 @@ def parse_args(args):
         if not rest:
             raise IndexToolError("idea-check needs the idea, in words")
         return "idea-check", {"idea": " ".join(rest), "limit": limit, "json": as_json,
-                              "wait": "--wait" in args}, settings_path
+                              "wait": "--wait" in args, "decompose": "--decompose" in args}, settings_path
     raise IndexToolError(f"unknown command {command!r}; run with --help")
 
 
@@ -2764,18 +2810,22 @@ def learning_hook(radar, idea, answer, now):
     return note, [f"", f"Ranking: {note['state']}" + (f" ({note['reason']})" if note.get("reason") else "")]
 
 
-def run_mark(radar, name, mark, note, clear):
+def run_mark(radar, name, mark, note, clear, reason_code=None):
     """Record or take back one mark, or keep a note, through the radar's marks file."""
     try:
         if clear:
             message = clear_mark(radar, name, mark)
         elif mark:
-            event = radar.record_mark(name, MARK_TO_STATE[mark], note=note, source="idea-check")
+            if reason_code is not None and reason_code not in radar.VERDICT_REASON_CODES:
+                raise ValueError("unknown --reason-code")
+            state = MARK_TO_STATE[mark]
+            meta = verdict_metadata(radar, name, reason_code) if state in radar.VERDICT_STATES else None
+            event = radar.record_mark(name, state, note=note, source="idea-check", meta=meta)
             message = f"marked {event['finding']} {mark} (x{event['count']})"
         else:
             message = f"{'kept the' if note.strip() else 'cleared the'} note on {radar.finding_identity(name)}"
             radar.set_outcome_note(name, note)
-    except radar.OutcomesUnreadable as error:
+    except (radar.OutcomesUnreadable, ValueError) as error:
         print(f"{SCRIPT_NAME}: {error}", file=sys.stderr)
         return 2
     print(message)
@@ -2807,7 +2857,8 @@ def clear_mark(radar, name, mark):
 def run_defer(radar, name, deferral):
     if deferral is not None:
         display = DisplayData(radar.SETTINGS, radar.DATA_DIR)
-        fields = display.fields(alias_map(display.signals).get(name.lower(), name))
+        repo = name.lower().partition("::")[0]
+        fields = display.fields(alias_map(display.signals).get(repo, repo))
         deferral.update(baseline_pushed_at=fields["signal_pushed_at"],
                         baseline_activity_changed_at=fields["activity_changed_at"])
     try:
@@ -2832,8 +2883,10 @@ def evaluated_deferrals(radar, records):
     for name, record in sorted(records.items()):
         if not record.get("deferral"):
             continue
-        canonical = aliases.get(name, name)
-        status = radar.deferral_status(record["deferral"], display.fields(canonical), today=today)
+        repo, separator, subdir = name.partition("::")
+        parent = aliases.get(repo, repo)
+        canonical = parent + separator + subdir
+        status = radar.deferral_status(record["deferral"], display.fields(parent), today=today)
         outstanding = watches.get(canonical) is record["deferral"] and status["state"] == "due"
         yield {**status, "name": name, "canonical": canonical, "outstanding": outstanding,
                "verdict": record["verdict"], "known": record["known"]}
@@ -2889,6 +2942,80 @@ def one_line(note):
     return " ".join(note.split())
 
 
+def sanity_inputs(radar, display):
+    path = radar.SETTINGS.get("studio.state_path") or os.path.join(radar.DATA_DIR, "studio-state.json")
+    state = read_json_file(path, [])
+    rows = state.get("comparisons") if isinstance(state, dict) else None
+    comparisons = [row for row in rows if isinstance(row, dict) and isinstance(row.get("repos", []), list)
+                   ] if isinstance(rows, list) else []
+    return display.sanity_inputs(radar, comparisons)
+
+
+def bounded_opener(open_request):
+    # Socket timeouts alone cannot bound trickling headers. A pool worker still
+    # running at interpreter shutdown would delay the CLI even after shutdown(False).
+    def open_until(request, timeout):
+        response = Future()
+
+        def connect():
+            try:
+                handle = open_request(request, timeout=timeout)
+            except Exception as error:
+                if response.set_running_or_notify_cancel():
+                    response.set_exception(error)
+                elif hasattr(error, "close"):
+                    error.close()
+                return
+            if response.set_running_or_notify_cancel():
+                response.set_result(handle)
+            else:
+                handle.close()
+
+        threading.Thread(target=connect, daemon=True).start()
+        try:
+            return response.result(timeout=timeout)
+        except TimeoutError:
+            response.cancel()
+            raise
+
+    return open_until
+
+
+def start_decomposition(idea, settings, inputs, phrases, stopwatch, clock_started):
+    import gitradar_decompose as decompose
+
+    started = stopwatch()
+
+    def remaining():
+        return max(0.0, clock_started + DECOMPOSE_DEADLINE - stopwatch())
+
+    context = {key: inputs[key] for key in ("marks", "signals_map", "installs", "index_db_path")}
+    context.update(eligible_fn=sanity.is_eligible_positive, deadline_left=remaining)
+    opener = bounded_opener(decompose.Decomposer(settings).opener)
+    pool = ThreadPoolExecutor(max_workers=1)
+
+    def compute():
+        result = decompose.decompose_idea(idea, settings=settings, phrases_hint=phrases,
+                                         opener=opener, **context)
+        return result, stopwatch()
+
+    future = pool.submit(compute)
+    pool.shutdown(wait=False)
+
+    def finish():
+        try:
+            result, finished = future.result(timeout=remaining())
+            if finished <= clock_started + DECOMPOSE_DEADLINE:
+                return result, round(finished - started, 1)
+        except TimeoutError:
+            future.cancel()
+        fallback = decompose.deterministic_decompose(idea, phrases_hint=phrases)
+        fallback["reason"] = "decompose timeout"
+        return decompose.match_decomposition(fallback, **context), round(stopwatch() - started, 1)
+
+    return finish
+
+
 def main(argv):
     # DRY_RUN comes before everything else, including --help and the settings
     # file: it must stop the script before any read or write. Same boundary as
@@ -2911,13 +3038,31 @@ def main(argv):
         print(f"{SCRIPT_NAME}: {exc}", file=sys.stderr)
         return 2
 
+    if command == "relate":
+        try:
+            with closing(signals.open_writer(radar.SIGNALS_DB_FILE)) as db, db:
+                if options["clear"]:
+                    signals.delete_subject_relation(db, *options["edge"], provenance="human_curated")
+                else:
+                    signals.upsert_subject_relation(db, *options["edge"], provenance="human_curated",
+                                                    verified=1, note=options["note"])
+        except (OSError, ValueError, sqlite3.Error) as error:
+            print(f"{SCRIPT_NAME}: {error}", file=sys.stderr)
+            return 2
+        return 0
+    if command == "sanity-check":
+        display = DisplayData(radar.SETTINGS, radar.DATA_DIR)
+        report = sanity.run_sanity_check(options["target"], **sanity_inputs(radar, display))
+        print(render_json(report) if options["json"] else sanity.render_sanity_markdown(report))
+        return 2 if report["state"] == "invalid" else 0
+
     # Marks are the recorder's, not the index's: they work before any build.
     if command == "defer":
         return run_defer(radar, **options)
     if command == "deferrals":
         return run_deferrals(radar, **options)
     if command == "mark":
-        return run_mark(radar, options["name"], options["mark"], options["note"], options["clear"])
+        return run_mark(radar, **options)
     if command == "marks":
         return run_marks(radar, options["state"], options["json"])
 
@@ -3053,6 +3198,11 @@ def main(argv):
         except IndexToolError as exc:
             print(f"{SCRIPT_NAME}: {exc}", file=sys.stderr)
             return 2
+        display = DisplayData(settings, radar.DATA_DIR)
+        inputs = sanity_inputs(radar, display)
+        finish = None
+        if options.get("decompose") or settings.get("decompose.enabled"):
+            finish = start_decomposition(options["idea"], settings, inputs, queries, stopwatch, clock_started)
         answer = run_idea_check(options["idea"], now, options["wait"], repos, notes, searcher,
                                 _labeller(token),
                                 lookup=lambda key: repo_row(db_path, key),
@@ -3076,7 +3226,12 @@ def main(argv):
                                 judge=open_judge(settings), judge_top=settings["judge.top"],
                                 scoped_searches=settings["github.scoped_searches"],
                                 scoped_max_stars=settings["github.scoped_max_stars"],
-                                scoped_months=settings["github.scoped_months"])
+                                scoped_months=settings["github.scoped_months"],
+                                finish_decomposition=finish)
+        warnings = sanity.filter_idea_check_answer(
+            answer, **inputs, deadline_left=lambda: max(0.0, clock_started + ANSWER_SECONDS - 0.2 - stopwatch()))
+        if warnings is not None:
+            answer["sanity"] = warnings
         learned, learned_lines = learning_hook(radar, options["idea"], answer, now)
         if learned is not None:
             answer["learning"] = learned
@@ -3085,8 +3240,13 @@ def main(argv):
             answer["whos_asking"] = asking
         answer["budget"]["phases"].update(phases)
         answer["budget"]["phases"]["total"] = since(clock_started)
-        answer = display_answer(answer, DisplayData(settings, radar.DATA_DIR))
+        answer = display_answer(answer, display)
         extra_lines = [*learned_lines, *asking_lines]
+        if not options["json"] and warnings is not None:
+            extra_lines.append(sanity.render_sanity_markdown(warnings))
+        if not options["json"] and "decomposition" in answer:
+            from gitradar_decompose import render_decomposition_markdown
+            extra_lines.append(render_decomposition_markdown(answer["decomposition"]))
         print(render_json(answer) if options["json"] else "\n".join([render_markdown(answer), *extra_lines]).rstrip("\n")
               if extra_lines else render_markdown(answer))
         return 0

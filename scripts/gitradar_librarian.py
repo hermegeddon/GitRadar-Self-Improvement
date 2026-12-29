@@ -1,4 +1,5 @@
 """Daily local curation with optional, public-only research."""
+import gitradar_sanity
 import gitradar_research as sources
 from gitradar_research import Research
 from gitradar_signals_core import (COLLAPSING_KINDS, acknowledge_curation,
@@ -157,6 +158,7 @@ def canonicalize_candidates(rows, signals_map, existing_library_repos, *, settin
 
 
 def rank(rows, marks, known, interests, *, signals_map=None, weekly=None, today=None):
+    evidence = gitradar_sanity.make_evidence(marks, signals_map or {})
     evaluate = None
     choices = {}
     for r in rows:
@@ -164,6 +166,7 @@ def rank(rows, marks, known, interests, *, signals_map=None, weekly=None, today=
         key = name.lower()
         mark = ranking_mark(marks.get(key))
         if (not re.fullmatch(NAME, name) or key in known or key in choices or
+                not gitradar_sanity.is_eligible_positive(key, evidence=evidence) or
                 mark in ('irrelevant', 'already-known') or r.get('private') or r.get('archived')):
             continue
         record = marks.get(key)
@@ -1023,6 +1026,7 @@ def library_pages(wiki):
 
 
 def curation_plan(pages, signals_map, marks, day):
+    evidence = gitradar_sanity.make_evidence(marks, signals_map)
     plan = dict(seed=[], ack_equal=[], recurate=[])
     priority = {'useful': 3, 'tried': 2, 'investigate': 1}
 
@@ -1036,7 +1040,9 @@ def curation_plan(pages, signals_map, marks, day):
         action = classify_library_curation(signals_map.get(name))
         if action not in plan:
             continue
-        if action == 'recurate' and (fields.get('created') == day or ranking_mark(marks.get(name)) == 'irrelevant'):
+        if action == 'recurate' and (fields.get('created') == day or
+                                     not gitradar_sanity.is_eligible_positive(name, evidence=evidence) or
+                                     ranking_mark(marks.get(name)) == 'irrelevant'):
             continue
         plan[action].append(name)
     plan['recurate'].sort(key=order)

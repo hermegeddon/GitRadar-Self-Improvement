@@ -51,6 +51,11 @@ class ClientTests(unittest.TestCase):
             self.assertEqual(data["content"], "### a/b\n    ### forged\n    ###\n    #### ok\n    ### fake")
             self.assertNotIn("anchor", request.data.decode().lower())
 
+    def test_angle_brackets_and_invisible_prefixes(self):
+        self.assertEqual(rubric._plain("small < value <b>here</b>"), "small value here")
+        for prefix in ("\x00", "\u00ad", "\u202a", "\u2066", "\u00a0"):
+            self.assertEqual(rubric._safe_body(prefix + "### x/y"), "    ### x/y")
+
     def test_indented_and_invisible_heading_prefixes(self):
         for prefix in (" ", "   ", "\t", "\u200b", "\ufeff", " \u200f\t"):
             self.assertEqual(rubric._safe_body(f"text\n{prefix}### x/y"), "text\n    ### x/y")

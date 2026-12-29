@@ -440,6 +440,22 @@ class DeferralCommandTests(IndexScriptCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout
 
+    def test_subject_mark_sanity_and_watch_use_parent_readings(self):
+        key = "owner/tool::skills/demo"
+        with contextlib.closing(sqlite3.connect(Path(self.settings).parent / "repo-signals.sqlite")) as db:
+            db.executescript("""ALTER TABLE repo_signals ADD COLUMN head_sha TEXT;
+                UPDATE repo_signals SET head_sha='abcdef123', pushed_at='2026-01-01T00:00:00Z';""")
+        self.command("defer", key, "--until", "2000-01-01")
+        self.assertEqual(json.loads(self.command("deferrals", "--due", "--json"))["deferrals"][0]["name"], key)
+        self.command("mark", key, "not-useful", "--reason-code", "maturity")
+        report = json.loads(self.command("sanity-check", key, "--json"))
+        self.assertEqual(report["state"], "rejected")
+        meta = json.loads((Path(self.settings).parent / "outcomes.json").read_text())["verdict_meta"][key]
+        self.assertEqual((meta["head_sha"], meta["pushed_at"], meta["reason_code"]),
+                         ("abcdef123", "2026-01-01T00:00:00Z", "maturity"))
+        self.assertEqual(self.run_index("sanity-check", "a/b::x:y", "--settings", self.settings).returncode, 2)
+        self.assertIn(key, self.command("marks"))
+
     def test_defaults_baselines_marks_due_and_clear(self):
         from datetime import date, timedelta
         self.command("defer", "Owner/Tool")
@@ -497,6 +513,36 @@ class LibraryIndexTests(IndexScriptCase):
         for name, text in pages:
             self.write(library, name, text)
         return folder
+
+    def test_subject_text_refresh_and_curated_relation(self):
+        folder = self.build_library([("widget.md", PAGE_WIDGET)])
+        settings = Path(self.index_settings(folder, radar_lists_dir=None, radar_state_dir=None, catalog_path=None))
+        settings.write_text(json.dumps(dict(json.loads(settings.read_text()), paths={"data_dir": folder})))
+        core = load_module("subject_storage", "scripts/gitradar_signals_core.py")
+        path = Path(folder) / "repo-signals.sqlite"
+        key = "acme/widget-maker"
+        edge = (key + "::tools", "substitutes", "org/other")
+
+        def command(*args):
+            result = self.run_index(*args, "--settings", str(settings))
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        command("relate", *edge, "--note", "confirmed")
+        self.assertEqual(core.read_subject_relations(path)[0]["verified"], 1)
+        command("relate", *edge, "--clear")
+        self.assertFalse(core.read_subject_relations(path))
+        hashes = []
+        for action, text in (("build", "uniqueword"), ("refresh", "replacementword")):
+            with contextlib.closing(core.open_writer(path)) as db, db:
+                core.replace_repo_subjects(db, key, "head", [dict(subdir="tools", kind="skill",
+                                           manifest_path="tools/SKILL.md", description=text)], "now")
+            command(action)
+            with contextlib.closing(sqlite3.connect(Path(folder) / "index.sqlite")) as db:
+                rows = db.execute("SELECT kind, body FROM items_fts").fetchall()
+                self.assertEqual([r[0] for r in rows], ["repo"])
+                self.assertIn(text, rows[0][1])
+                hashes.append(db.execute("SELECT hash FROM repo_hashes").fetchone())
+        self.assertEqual(hashes[0], hashes[1])
 
     def test_duplicate_pages_fold_into_one_record_listing_every_page(self):
         folder = self.build_library([

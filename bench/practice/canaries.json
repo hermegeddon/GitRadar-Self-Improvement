@@ -9,6 +9,7 @@
           "found_by": "ripgrep"
         }
       ],
+      "expected_rank": 7,
       "replay_lists": [
         [
           "ggreer/the_silver_searcher",
@@ -60,6 +61,7 @@
           "found_by": "jq"
         }
       ],
+      "expected_rank": 7,
       "replay_lists": [
         [
           "mikefarah/yq",
@@ -111,6 +113,7 @@
           "found_by": "fzf"
         }
       ],
+      "expected_rank": 7,
       "replay_lists": [
         [
           "lotabout/skim",
@@ -162,6 +165,7 @@
           "found_by": "sqlite"
         }
       ],
+      "expected_rank": 7,
       "replay_lists": [
         [
           "duckdb/duckdb",
@@ -213,6 +217,7 @@
           "found_by": "ffmpeg"
         }
       ],
+      "expected_rank": 7,
       "replay_lists": [
         [
           "HandBrake/HandBrake",
@@ -264,6 +269,7 @@
           "found_by": "hugo"
         }
       ],
+      "expected_rank": 7,
       "replay_lists": [
         [
           "jekyll/jekyll",
@@ -315,6 +321,7 @@
           "found_by": "prometheus"
         }
       ],
+      "expected_rank": 7,
       "replay_lists": [
         [
           "grafana/grafana",
@@ -366,6 +373,7 @@
           "found_by": "caddy"
         }
       ],
+      "expected_rank": 7,
       "replay_lists": [
         [
           "nginx/nginx",

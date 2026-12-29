@@ -290,6 +290,44 @@ class EnrichmentTests(unittest.TestCase):
         self.assertEqual(row["lineage_error"], error)
         return row
 
+    def test_subject_discovery_decodes_manifests_and_retries_failures(self):
+        self.publish([{"full_name": "a/pack"}])
+        self.paths = ["Skills/One/SKILL.md", "Skills/Two/SKILL.md"]
+        with patch.object(cli.GitHub, "manifest", side_effect=cli.FetchError("offline")):
+            self.invoke()
+        self.assertEqual(self.rows()["a/pack"]["subjects_error"], "offline")
+        raw = b"---\nname: My tool\ndescription: Helpful\n---\nMoved to https://github.com/org/new\n"
+        with patch.object(cli.GitHub, "manifest", return_value=raw) as fetch:
+            self.invoke()
+            self.invoke()
+        self.assertEqual(fetch.call_count, 2)
+        self.assertIn(fetch.call_args.args[-1], self.paths)
+        by_repo, _ = cli.signals.read_repo_subjects_map(self.db)
+        self.assertEqual(by_repo["a/pack"][0]["name"], "My tool")
+        self.assertEqual(cli.signals.read_subject_relations(self.db)[0]["verified"], 0)
+        self.assertIsNone(self.rows()["a/pack"]["subjects_error"])
+
+    def test_rubric_reads_only_eligible_pending_rows_with_anchors(self):
+        self.publish([{"full_name": "a/pack"}])
+        self.invoke()
+        self.assertEqual(self.rows()["a/pack"]["subjects_count"], 0)
+        with closing(cli.signals.open_writer(self.db)) as db, db:
+            cli.signals.upsert_family(db, "a/archived", "overview", {"is_archived": 1})
+        args = ["rubric", "--settings", str(self.settings)]
+        with patch.object(cli.rubric, "score_batch") as score:
+            score.return_value = {}, {"errors": {"a/pack": "unavailable"}}
+            self.assertEqual(cli.main(args), 0)
+            self.assertEqual(self.rows()["a/pack"]["rubric_error"], "unavailable")
+            self.assertEqual(list(score.call_args.args[0]), ["a/pack"])
+            self.assertEqual(len(score.call_args.kwargs["anchors"]), 2)
+            score.return_value = {"a/pack": {"rubric_total": 7, "hook": "sample"}}, {"errors": {}}
+            self.assertEqual(cli.main(args), 0)
+            self.assertEqual(cli.main(args), 0)
+            self.assertEqual(score.call_count, 2)
+        row = self.rows()["a/pack"]
+        self.assertEqual((row["rubric_total"], row["rubric_error"], row["hook"]), (7, None, "sample"))
+        self.assertEqual(row["rubric_pitch_sha256"], row["readme_pitch_sha256"])
+
     def test_readme_outage_cannot_replace_quarantined_template_with_shadow_clone(self):
         self.publish_widgetry(stars=40, forks=2)
         self.readme = b"Adapted from a trending project"

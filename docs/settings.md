@@ -123,6 +123,8 @@ The file is checked before the run does anything. An unknown key (the message su
 | `studio.agent_timeout` | `150` | Seconds to wait for the agent's answer. |
 | `studio.port` | `8823` | The loopback port `gitradar-studio.py serve` listens on when `--port` is not given. |
 | `learning.enabled` | `false` | Off: the idea check never reads the learning script and the order is the text ranking, byte for byte. On: if a learned version has been activated the idea check applies it; with none active nothing changes. |
+| `learning.record_impressions` | `false` | Off: nothing is recorded. On: each idea check appends what it showed (the idea, the repos and their order) to a private local file, so a later mark can be tested against the list it came from. |
+| `learning.min_marks` | `100` | How many real, usable marks learning needs before it will train at all. Below it, training refuses and says how many more are needed. Values under 50 are refused. |
 | `decompose.enabled` | `false` | Enable capability decomposition. |
 | `decompose.endpoint` | `"http://127.0.0.1:8642/v1/chat/completions"` | Chat completions endpoint for decomposition. |
 | `decompose.model` | `"hermes-agent"` | Model used for capability decomposition. |
@@ -140,8 +142,6 @@ The file is checked before the run does anything. An unknown key (the message su
 | `signals.rubric_cap` | `20` | Rubric scoring budget in repositories per run (0–200). |
 | `signals.rubric_timeout` | `30` | Request timeout in seconds (5–180). |
 | `signals.rubric_allow_remote` | `false` | Allow remote rubric endpoints. |
-| `learning.record_impressions` | `false` | Off: nothing is recorded. On: each idea check appends what it showed (the idea, the repos and their order) to a private local file, so a later mark can be tested against the list it came from. |
-| `learning.min_marks` | `100` | How many real, usable marks learning needs before it will train at all. Below it, training refuses and says how many more are needed. Values under 50 are refused. |
 | `demand.sources.github_issues` | `false` | Switches on GitHub issues as a demand source: who opened an issue asking for this, with a dated link. |
 | `demand.sources.github_discussions` | `false` | Switches on GitHub discussions as a demand source. Needs a login that may search discussions; if it may not, the source reports `not permitted` and stays off. |
 | `demand.sources.hacker_news` | `false` | Switches on Hacker News (stories and comments, through Algolia) as a demand source: one search per phrase, first page of 20, inside the 365-day window. No login is sent to it. |

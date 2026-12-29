@@ -52,6 +52,20 @@ def seed_display(folder):
 
 
 class DisplayDataTests(unittest.TestCase):
+    def test_subjects_include_incoming_and_outgoing_relations(self):
+        import gitradar_signals_core as core
+        with tempfile.TemporaryDirectory() as folder:
+            with closing(open_writer(Path(folder) / "repo-signals.sqlite")) as db, db:
+                core.replace_repo_subjects(db, "a/b", "head", [
+                    dict(subdir=x, kind="skill", manifest_path=x + "/SKILL.md") for x in "xy"], "now")
+                core.upsert_family(db, "a/b", "rubric", {"rubric_total": 8})
+                core.upsert_subject_relation(db, "a/b::x", "a/b::y", "substitutes", provenance="detected_pointer")
+                core.upsert_subject_relation(db, "a/b", "a/c", "substitutes", provenance="human_curated")
+            fields = DisplayData({}, folder).fields("A/B")
+            self.assertEqual((fields["rubric_total"], fields["subjects_count"]), (8, 2))
+            self.assertEqual([len(s["relations"]) for s in fields["subjects"]], [1, 1])
+            self.assertEqual(fields["repo_relations"][0]["target_key"], "a/c")
+
     def test_read_only_v1_projection_never_migrates_on_read(self):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "repo-signals.sqlite"
@@ -189,6 +203,20 @@ class IndexDisplayTests(LearnCase):
     def search(self):
         return subprocess.check_output([sys.executable, ROOT / "scripts/gitradar-index.py", "search",
                                         "memory", "--settings", self.settings])
+
+    def test_sanity_precedes_learning_and_optional_decomposition(self):
+        self.repos(["owner/repo1", "owner/repo2"])
+        self.radar().set_verdict("owner/repo1", "irrelevant")
+        with patch.dict(sys.modules, {"gitradar_decompose": None}):
+            plain, _ = self.answer("memory")
+        self.assertNotIn("decomposition", plain)
+        self.assertEqual(plain["sanity"]["filtered_count"], 1)
+        with patch.object(self.module, "learning_hook", wraps=self.module.learning_hook) as learning:
+            answer, _ = self.answer("memory", extra=["--decompose"])
+        self.assertNotIn("owner/repo1", str(learning.call_args.args[2]["parts"]["already_ours"]["repos"]))
+        self.assertNotIn("owner/repo1", str(answer["decomposition"]))
+        self.assertIn("decompose", answer["budget"]["phases"])
+        self.assertGreaterEqual(len(answer["decomposition"]["sub_capabilities"]), 3)
 
     def test_search_and_idea_check_decorate_only_matching_hits_after_learning(self):
         self.repos(["owner/repo1"])

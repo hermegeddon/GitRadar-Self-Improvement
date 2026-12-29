@@ -28,6 +28,35 @@ def rename(name):
 
 
 class SanityTests(unittest.TestCase):
+    def test_evidence_requires_an_explicit_snapshot(self):
+        for kwargs in ({}, {"marks": {}}, {"signals_map": {}},
+                       {"evidence": sanity.make_evidence({}, {}), "aliases": {}}):
+            with self.assertRaises(TypeError):
+                sanity.is_eligible_positive("a/b", **kwargs)
+
+    def test_alias_veto_and_leaf_resolution(self):
+        for flag in (ARCHIVE, LURE):
+            signals = {"old/tool": rename("new/tool"), "old/tool::skills/x": flag}
+            self.assertFalse(sanity.is_eligible_positive("new/tool::skills/x", marks={}, signals_map=signals))
+        subjects = {"a/b::skills/demo": {}}
+        marks = {"a/b::skills/demo": REJECT}
+        target = "https://skills.sh/a/b/demo"
+        self.assertEqual(sanity.run_sanity_check(target, marks=marks, subjects_map=subjects)["state"], "rejected")
+        subjects["a/b::other/demo"] = {}
+        self.assertEqual(sanity.run_sanity_check(target, marks=marks, subjects_map=subjects)["normalized_key"],
+                         "a/b::demo")
+
+    def test_deadline_preserves_local_comparisons_and_filters(self):
+        args = dict(marks={"a/b": REJECT, "a/c": USEFUL}, deadline_left=lambda: 0.15,
+                    index_db_path="unused", comparisons=[dict(relation="supersedes", subject="a/c", target="a/b")])
+        parts = dict(dead=[], exists=["a/b"], unchecked=[], already_ours={"repos": ["a/b"]}, gap={"found": {}})
+        with patch.object(sqlite3, "connect", side_effect=AssertionError):
+            result = sanity.filter_idea_check_answer({"parts": parts}, **args)
+            report = sanity.run_sanity_check("a/b", **args)
+        self.assertEqual(result["warnings"], [report])
+        self.assertEqual(report["adopted_alternatives"][0]["finding"], "a/c")
+        self.assertEqual(parts["exists"] + parts["already_ours"]["repos"], [])
+
     def test_practice_canaries(self):
         path = ROOT / "bench/practice/canaries.json"
         cases = json.loads(path.read_text(encoding="utf-8"))["sanity_canaries"]

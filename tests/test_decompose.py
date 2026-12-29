@@ -40,6 +40,10 @@ def completion(data):
 
 
 class DecomposerTests(unittest.TestCase):
+    def test_private_note_labels_and_acronym_keys(self):
+        self.assertNotIn("secret", dec._without_notes("**Notes:**\n\nsecret"))
+        self.assertEqual(list(dec._texts({"HTTPNotes": "secret", "idea": "ok"})), ["ok"])
+
     def test_path_segments_and_note_fields_stay_out_of_both_outputs(self):
         paths = [r"C:\Users\O'Brien\Secret Project\x.txt", "/home/user/Client, Inc/secret.md",
                  "/Users/user/Acme; merger/secret", "//fileserver/user/secret", "~user/secret",

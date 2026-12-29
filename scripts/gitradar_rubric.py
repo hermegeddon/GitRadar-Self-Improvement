@@ -44,7 +44,7 @@ hook (specific benefit) and doubt (strongest concern), both single-line plain st
 
 def _safe_body(text):
     text = re.sub(r"\r\n?|[\v\f\x1c-\x1e\x85\u2028\u2029]", "\n", text)
-    return re.sub(r"(?m)^[ \t\u200b-\u200f\ufeff]*###", "    ###", text)
+    return re.sub(r"(?m)^(?:[^\S\n]|\x00|[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff])*###", "    ###", text)
 
 
 def _body(row):
@@ -64,7 +64,7 @@ def _block(row):
 def _plain(text):
     if not isinstance(text, str):
         raise ValueError("invalid rubric text")
-    text = re.sub(r"<[^>]*>|[<>]", " ", text)
+    text = re.sub(r"<[^<>]*>|[<>]", " ", text)
     text = "".join(" " if unicodedata.category(c).startswith("C") else c for c in text)
     clean = " ".join(text.split())
     return clean[:160].rstrip()

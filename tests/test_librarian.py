@@ -108,6 +108,16 @@ class Librarian(unittest.TestCase):
                         ranked = lib.rank([repo(0)], lib.read_marks(path), set(), ['agent'])
                         self.assertEqual([row['mark'] for row in ranked], [expected] if expected else [])
 
+    def test_alias_rejection_and_archive_veto_daily_and_weekly(self):
+        signals = {"old/r0": dict(lineage_kind="renamed_or_transferred", canonical_repo="org/r0"),
+                   "org/r0": dict(description_sha256="a", readme_pitch_sha256="b", activity_changed_at="now"),
+                   "org/r1": dict(is_archived=1), "org/r2": dict(lineage_kind="suspected_impersonator")}
+        marks = {"old/r0": {"verdict": "irrelevant"}, "org/r0": {"verdict": "useful"}}
+        self.assertFalse(lib.rank([repo(i) for i in range(3)], marks, set(), ["agent"], signals_map=signals))
+        pages = {"org/r0": (None, {}, None, None)}
+        self.assertFalse(lib.curation_plan(pages, signals, marks, "today")["recurate"])
+        self.assertEqual(lib.curation_plan(pages, signals, {}, "today")["recurate"], ["org/r0"])
+
     def test_boosts_outrank_unmarked_and_support_legacy_strings(self):
         for tried, want in [('tried', 'investigate'), ({'tried': True}, {'want': True})]:
             marks = {'org/r1': want, 'org/r2': tried, 'org/r3': {'known': True, 'verdict': 'useful'}}

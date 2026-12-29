@@ -39,6 +39,17 @@ class GateTests(unittest.TestCase):
             code = gate.main(["--json", *map(str, args)])
         return code, json.loads(output.getvalue())
 
+    def test_reversed_order_and_script_exits_fail_with_json(self):
+        original = gate.runpy.run_path(str(gate.SCRIPTS / "gitradar-index.py"))["vote_order"]
+        with patch.object(gate.runpy, "run_path", return_value={
+                "vote_order": lambda *args: original(*args)[::-1]}):
+            code, result = self.gate()
+            self.assertEqual(code, 1)
+            self.assertIn("changed rank", result["error"])
+        with patch.object(gate.runpy, "run_path", side_effect=SystemExit("script stopped")):
+            code, result = self.gate()
+            self.assertEqual((code, result["passed"], result["error"]), (1, False, "script stopped"))
+
     def test_owner_and_cluster_overlap_fail_with_full_coverage(self):
         splits = gate.load(gate.PRACTICE / "splits.json")
         data = gate.keyed(self.ideas)

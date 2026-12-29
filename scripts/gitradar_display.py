@@ -3,10 +3,12 @@
 import json
 import math
 import os
+import re
 
 from gitradar_local_installs import match_repo_install_status, read_installs_cache
 from gitradar_signals_core import (COLLAPSING_KINDS, read_latest_weekly_activity,
-                                   read_repo_signals_map, repo_name, topics_list)
+                                   read_repo_signals_map, repo_name, topics_list,
+                                   read_repo_subjects_map, read_subject_relations)
 
 
 SIGNAL_FIELDS = (
@@ -16,6 +18,8 @@ SIGNAL_FIELDS = (
     "lineage_kind", "canonical_repo", "canonical_display_name", "parent_repo", "parent_display_name",
     "parent_stars", "fork_count", "post_fork_commit_days",
     "head_sha", "is_archived", "has_license", "license_spdx", "test_count", "commit_count",
+    "rubric_novelty", "rubric_utility", "rubric_craft", "rubric_fit", "rubric_total",
+    "rubric_reads", "rubric_anchor_drift", "subjects_count",
     "hook", "doubt", "saturated", "execution_doubt",
 )
 
@@ -44,14 +48,39 @@ def display_value(value):
     return value
 
 
+def verdict_metadata(radar, name, reason_code):
+    key = name.partition("::")[0].lower()
+    signal = read_repo_signals_map(radar.SIGNALS_DB_FILE).get(key, {})
+    sha = signal.get("head_sha")
+    pushed = signal.get("pushed_at")
+    return {"head_sha": sha if isinstance(sha, str) and re.fullmatch("[0-9a-fA-F]{7,64}", sha) else None,
+            "pushed_at": pushed if radar.valid_outcome_stamp(pushed, require_timezone=True) else None,
+            "reason_code": reason_code}
+
+
 class DisplayData:
     def __init__(self, settings, data_dir):
         folder = settings.get("paths.data_dir") or data_dir
         db = settings.get("signals.db_path") or os.path.join(folder, "repo-signals.sqlite")
         self.signals = read_repo_signals_map(db, stale_after_days=settings.get("signals.stale_after_days", 21))
+        self.subjects_by_repo, self.subjects_by_key = read_repo_subjects_map(db)
+        self.subject_relations = read_subject_relations(db)
+        self.relations_by_key = {}
+        for relation in self.subject_relations:
+            for key in (relation["source_key"], relation["target_key"]):
+                self.relations_by_key.setdefault(key, []).append(relation)
         self.weekly = read_latest_weekly_activity(db)
         self.installs = read_installs_cache(cache_path(settings, data_dir),
                                            ttl_seconds=settings.get("local_installs.ttl_seconds", 900))
+
+    def sanity_inputs(self, radar, comparisons):
+        outcomes = radar.load_outcomes()
+        return dict(marks=radar.resolve_all_marks(outcomes),
+                    verdict_meta=radar.resolve_all_verdict_meta(outcomes), signals_map=self.signals,
+                    subjects_map=self.subjects_by_key, relations=self.subject_relations,
+                    installs=self.installs, comparisons=comparisons,
+                    index_db_path=radar.SETTINGS.get("index.db_path"),
+                    stale_days=radar.SETTINGS.get("sanity.stale_days", 90))
 
     def fields(self, name):
         key = name.lower() if name else None
@@ -60,6 +89,9 @@ class DisplayData:
         match = match_repo_install_status(self.installs, key)
         return {
             **{field: display_value(signal.get(field)) for field in SIGNAL_FIELDS},
+            "subjects": [dict(row, relations=self.relations_by_key.get(row["subject_key"], []))
+                         for row in self.subjects_by_repo.get(key, ())],
+            "repo_relations": self.relations_by_key.get(key, []),
             "signal_pushed_at": display_value(signal.get("pushed_at")),
             "caution_flags": caution_flags(signal.get("caution_flags_json")),
             "weekly_activity": {k: display_value(v) for k, v in weekly.items()} if weekly else None,

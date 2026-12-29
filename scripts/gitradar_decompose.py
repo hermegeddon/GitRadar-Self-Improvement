@@ -96,7 +96,7 @@ def _without_notes(text):
             continue
         label = NOTE_LABEL.search(line)
         if label:
-            in_notes = "section" if heading else "body" if line[label.end():].strip() else "label"
+            in_notes = "section" if heading else "body" if line[label.end():].strip(" \t*_") else "label"
             line = line[:label.start()]
         lines.append(line)
     return "\n".join(lines)
@@ -110,7 +110,8 @@ def _texts(value, depth=0):
         yield _scrub_paths(_without_notes(value))
     elif isinstance(value, dict):
         for key, item in value.items():
-            field = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", str(key).strip()).lower()
+            field = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", str(key).strip())
+            field = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", field).lower()
             if re.search(r"(?:^|[_\W])notes?(?:$|[_\W])", field):
                 continue
             if field.split(".")[-1] in {"roots", "paths", "path", "local_installs"}:
@@ -512,6 +513,9 @@ def _eligibility(eligible_fn, **context):
         if callable(factory):
             inputs = _accepted_context(inspect.signature(factory).parameters, context | bound)
             kwargs["evidence"] = factory(**inputs)
+    if "evidence" in kwargs or "evidence" in bound:
+        for name in ("marks", "signals_map", "aliases"):
+            kwargs.pop(name, None)
 
     for name in ("key", "target"):
         if name in parameters and parameters[name].kind == inspect.Parameter.KEYWORD_ONLY:
@@ -559,13 +563,17 @@ def decompose_idea(idea, *, settings, index_db_path, marks=None, verdict_meta=No
         timeout = left if timeout is None else min(left, timeout)
     result = Decomposer(settings, environ, opener).decompose(
         idea, phrases_hint=phrases_hint, brief_sections=brief_sections, timeout=timeout)
+    return match_decomposition(result, index_db_path=index_db_path, marks=marks, verdict_meta=verdict_meta,
+                               signals_map=signals_map, subjects_map=subjects_map, installs=installs,
+                               aliases=aliases, embedder=embedder, eligible_fn=eligible_fn,
+                               deadline_left=deadline_left)
+
+
+def match_decomposition(result, **inputs):
     for cap in result["sub_capabilities"]:
         if cap["required_platform"] == "any":
             cap["required_platform"] = result["constraints"]["platform"]
-    caps = match_trusted_building_blocks(
-        result["sub_capabilities"], index_db_path=index_db_path, marks=marks, verdict_meta=verdict_meta,
-        signals_map=signals_map, subjects_map=subjects_map, installs=installs, aliases=aliases,
-        embedder=embedder, eligible_fn=eligible_fn, deadline_left=deadline_left)
+    caps = match_trusted_building_blocks(result["sub_capabilities"], **inputs)
     gaps = [{"id": c["id"], "title": c["title"], "reason": c["gap_reason"]}
             for c in caps if c["status"] == "gap"]
     summary = {"total": len(caps), "covered": sum(c["status"] == "covered" for c in caps),

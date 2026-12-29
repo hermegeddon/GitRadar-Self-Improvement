@@ -2058,8 +2058,7 @@ def parse_subject_key(value) -> tuple[str, str | None] | None:
         return repo.lower(), None
 
     if (not 1 <= len(subdir) <= 160 or len(subdir.lower()) > 160 or not subdir.isprintable()
-            or subdir != subdir.strip() or "\\" in subdir or "::" in subdir
-            or subdir.startswith(":") or re.match(r"^[A-Za-z]:", subdir)
+            or subdir != subdir.strip() or "\\" in subdir or ":" in subdir
             or any(part.lower() in ("", ".", "..", ".git") for part in subdir.split("/"))):
         return None
     return repo.lower(), subdir.lower()
@@ -2532,7 +2531,7 @@ def deferral_status(deferral, signal, weekly=None, today=None):
 
 def _resolve_marks(ident, events, note_entry, deferral):
     """One repo's marks from its events, oldest first, and its entry in "notes" (None without one)."""
-    verdict_rank, verdict = None, None
+    verdict_rank, verdict, verdict_at = None, None, ""
     at, note = "", ""
     toggles = set()
     for event in events:
@@ -2548,13 +2547,14 @@ def _resolve_marks(ident, events, note_entry, deferral):
         # The learner reads marks from these sources only, so between two verdicts theirs decides.
         rank = (event.get("source") in ("idea-check", "studio"), when)
         if verdict_rank is None or rank >= verdict_rank:
-            verdict_rank, verdict = rank, state
+            verdict_rank, verdict, verdict_at = rank, state, recorded_at
     if note_entry is not None:
         note = str(note_entry.get("text") or "")
         at = at or (str(note_entry.get("updated_at") or "") if note else "")
     if deferral and not at:
         at = deferral.get("updated_at") or deferral.get("created_at") or ""
-    return {"name": ident, "verdict": verdict, "want": "investigate" in toggles, "tried": "tried" in toggles,
+    return {"name": ident, "verdict": verdict, "verdict_at": verdict_at,
+            "want": "investigate" in toggles, "tried": "tried" in toggles,
             "known": "already-known" in toggles, "note": note, "deferral": copy.deepcopy(deferral), "at": at}
 
 

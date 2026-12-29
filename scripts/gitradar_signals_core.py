@@ -23,8 +23,7 @@ def parse_subject_key(value) -> tuple[str, str | None] | None:
         return repo.lower(), None
 
     if (not 1 <= len(subdir) <= 160 or len(subdir.lower()) > 160 or not subdir.isprintable()
-            or subdir != subdir.strip() or "\\" in subdir or "::" in subdir
-            or subdir.startswith(":") or re.match(r"^[A-Za-z]:", subdir)
+            or subdir != subdir.strip() or "\\" in subdir or ":" in subdir
             or any(part.lower() in ("", ".", "..", ".git") for part in subdir.split("/"))):
         return None
     return repo.lower(), subdir.lower()
@@ -165,7 +164,7 @@ CREATE TABLE IF NOT EXISTS weekly_activity (
 
 # Explicit ownership also keeps future curation and model columns out of writes.
 FAMILIES = {
-    "rubric": " ".join(k for k in V3_COLUMNS if k.startswith("rubric_")),
+    "rubric": "hook doubt saturated execution_doubt " + " ".join(k for k in V3_COLUMNS if k.startswith("rubric_")),
     "subjects": " ".join(k for k in V3_COLUMNS if k.startswith("subjects_")),
     "overview": "pushed_at head_sha default_branch repo_created_at stars is_fork is_archived "
                 "has_license license_spdx overview_checked_at overview_error "
@@ -392,7 +391,7 @@ def utc_time(value):
 
 
 SIGNAL_COLUMNS = " ".join(FAMILIES.values()).split() + [
-    "saturated", "execution_doubt", "hook", "doubt", "curated_description_sha256",
+    "curated_description_sha256",
     "curated_readme_pitch_sha256", "curated_at",
 ]
 SIGNAL_QUERY = "SELECT repo_norm, " + ", ".join(SIGNAL_COLUMNS) + " FROM repo_signals"
@@ -549,12 +548,17 @@ def alias_map(signal_map):
 
 def open_watches(marks, aliases):
     """A verdict or known mark on any previous name settles the whole family."""
-    settled = {aliases.get(key, key) for key, row in marks.items()
+    def canonical(key):
+        repo, separator, path = key.partition("::")
+        parent = aliases.get(repo, repo)
+        return canonical_subject_key(parent + separator + path) if path else repo_name(parent)
+
+    settled = {canonical(key) for key, row in marks.items()
                if row.get("verdict") is not None or row.get("known")}
     watches = {}
     # The current name takes priority over inherited watches, then the first alias.
-    for key in sorted(marks, key=lambda k: (k in aliases, k)):
-        name = repo_name(aliases.get(key, key))
+    for key in sorted(marks, key=lambda k: (k.partition("::")[0] in aliases, k)):
+        name = canonical(key)
         if name and name not in settled and marks[key].get("deferral"):
             watches.setdefault(name, marks[key]["deferral"])
     return watches

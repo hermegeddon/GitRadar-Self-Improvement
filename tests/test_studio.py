@@ -500,6 +500,17 @@ SAMPLE_ANSWER = {
 
 
 class CheckTests(StudioCase):
+    def test_check_runner_forwards_opt_in_and_keeps_optional_sections(self):
+        answer = dict(SAMPLE_ANSWER, decomposition={"summary": {}}, sanity={"warnings": []})
+        self.studio.settings["decompose.enabled"] = True
+        runner, result = self.run_check(f"import sys, json\nassert '--decompose' in sys.argv\n"
+                                        f"print(json.dumps({answer!r}))\n")
+        self.assertEqual(result["state"], "done", result)
+        for key in ("decomposition", "sanity"):
+            self.assertEqual(result["check"][key], answer[key])
+        with self.assertRaises(self.module.StudioError):
+            runner.start("idea", None, "false")
+
     def test_a_check_answer_becomes_lanes_and_evidence(self):
         record = self.module.check_record(SAMPLE_ANSWER, "screen selection", "prism", "2026-12-11")
         self.assertEqual([l["state"] for l in record["lanes"]], ["ok", "off"])
@@ -872,6 +883,26 @@ class ServerTests(StudioCase):
         write(os.path.join(self.library, "p.md"), "---\nsummary_source: metadata\n---\n## Research \u2014 today\n")
         page = self.module.parse_page(self.library, "p.md")
         self.assertEqual((page["summary_source"], page["has_research"]), ("metadata", True))
+
+    def test_subject_metadata_and_private_sanity(self):
+        from contextlib import closing
+        import gitradar_signals_core as core
+        with closing(core.open_writer(self.radar.SIGNALS_DB_FILE)) as db, db:
+            core.upsert_family(db, "owner/repo1", "overview",
+                               dict(head_sha="abc1234", pushed_at="2026-01-01T00:00:00Z"))
+        key = "owner/repo1::tools/a"
+        headers = {"Content-Type": "application/json", "X-GitRadar-Studio": "tok"}
+        body = dict(name=key, verdict="notforme", reason_code="duplicate")
+        self.assertEqual(self.call("POST", "/api/mark", body, headers)[0], 200)
+        meta = self.radar.load_outcomes()["verdict_meta"][key]
+        self.assertEqual((meta["head_sha"], meta["reason_code"]), ("abc1234", "duplicate"))
+        self.assertNotIn("verdict_meta", self.module.without_notes({"verdict_meta": meta}))
+        url = "/api/sanity?target="
+        self.assertEqual(self.call("GET", url + key)[0], 403)
+        for target in ("", "x" * 301):
+            self.assertEqual(self.call("GET", url + target, headers=headers)[0], 400)
+        status, result = self.call("GET", url + key, headers=headers)
+        self.assertEqual((status, json.loads(result)["state"]), (200, "rejected"))
 
     def test_a_mark_through_the_server(self):
         status, body = self.call("POST", "/api/mark", {"name": "owner/repo1", "mark": "useful"},

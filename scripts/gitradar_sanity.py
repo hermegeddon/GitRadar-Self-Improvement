@@ -260,9 +260,11 @@ class _Evidence:
         current = self.signals.get(self.aliases.get(repo), {})
         specific = self.signals.get(key, {})
         merged = {**row, **current, **specific} if key != repo else {**row, **current}
-        if any(r.get("lineage_kind") == QUARANTINE for r in (row, current, specific)):
+        names = set(self.identities(repo)) | set(self.identities(key))
+        rows = [self.signals.get(name, {}) for name in names]
+        if any(r.get("lineage_kind") == QUARANTINE for r in rows):
             merged["lineage_kind"] = QUARANTINE
-        if any(r.get("is_archived") == 1 for r in (row, current, specific)):
+        if any(r.get("is_archived") == 1 for r in rows):
             merged["is_archived"] = 1
         return merged
 
@@ -282,8 +284,14 @@ def make_evidence(marks, signals_map, aliases=None):
 
 
 def is_eligible_positive(key, *, marks=None, signals_map=None, aliases=None, evidence=None) -> bool:
+    if evidence is None:
+        if marks is None or signals_map is None:
+            raise TypeError("provide evidence or both marks and signals_map")
+        evidence = make_evidence(marks, signals_map, aliases)
+    elif marks is not None or signals_map is not None or aliases is not None:
+        raise TypeError("do not combine evidence with marks, signals_map or aliases")
     key = canonical_subject_key(key)
-    return bool(key and (evidence or make_evidence(marks, signals_map, aliases)).eligible(key))
+    return bool(key and evidence.eligible(key))
 
 
 def _install(installs, key):
@@ -415,7 +423,9 @@ def _alternatives(report, evidence, comparisons, installs, index):
     return result
 
 
-def _attach_alternatives(reports, evidence, comparisons, installs, index_db_path):
+def _attach_alternatives(reports, evidence, comparisons, installs, index_db_path, deadline_left):
+    if deadline_left is not None and deadline_left() <= 0.15:
+        index_db_path = None
     path = index_db_path if any(map(_needs_search, reports)) else None
     with closing(_Index(path)) as index:
         for report in reports:
@@ -500,6 +510,12 @@ def _related(key, repo, evidence, relations, installs):
 def _report(target, evidence, metadata, subjects, relations, installs, now, stale_days):
     parsed = normalize_sanity_target(target)
     key, repo, path = parsed["normalized_key"], parsed["repo_norm"], parsed["subdir"]
+    if path and "/" not in path and key not in subjects and key not in evidence.marks:
+        matches = [name for name, row in subjects.items() if name.startswith(repo + "::")
+                   and (row.get("leaf_slug") == path or name.endswith("/" + path))]
+        if len(matches) == 1:
+            key = matches[0]
+            path = key.partition("::")[2]
     family, related = [], []
     report = dict(target=target, normalized_key=key, repo_norm=repo, subdir=path,
                   state="invalid", eligible_positive=False, stale_recheck_suggested=False,
@@ -552,7 +568,7 @@ def _report(target, evidence, metadata, subjects, relations, installs, now, stal
 
 def run_sanity_check(target, *, outcomes=None, signals=None, marks=None, verdict_meta=None,
                      signals_map=None, subjects_map=None, relations=None, installs=None,
-                     comparisons=None, index_db_path=None, aliases=None, now=None, stale_days=90) -> dict:
+                     comparisons=None, index_db_path=None, aliases=None, now=None, stale_days=90, deadline_left=None) -> dict:
     outcomes = outcomes if isinstance(outcomes, dict) else {}
     evidence = _Evidence(_raw_marks(outcomes) if marks is None else marks,
                          signals if signals_map is None else signals_map, aliases)
@@ -560,13 +576,13 @@ def run_sanity_check(target, *, outcomes=None, signals=None, marks=None, verdict
     today = datetime.now(timezone.utc) if now is None else utc_time(now)
     report = _report(target, evidence, metadata, _subjects(subjects_map), relations,
                      installs or {}, today, stale_days)
-    _attach_alternatives([report], evidence, comparisons, installs, index_db_path)
+    _attach_alternatives([report], evidence, comparisons, installs, index_db_path, deadline_left)
     return report
 
 
 def filter_idea_check_answer(answer, *, marks, verdict_meta=None, signals_map=None,
                              subjects_map=None, relations=None, installs=None, comparisons=None,
-                             index_db_path=None, aliases=None, now=None, stale_days=90) -> dict | None:
+                             index_db_path=None, aliases=None, now=None, stale_days=90, deadline_left=None) -> dict | None:
     """Filter in place. Count each distinct target once across overlapping pools."""
     evidence = _Evidence(marks, signals_map, aliases)
     metadata, subjects = _records(verdict_meta), _subjects(subjects_map)
@@ -594,7 +610,7 @@ def filter_idea_check_answer(answer, *, marks, verdict_meta=None, signals_map=No
     warnings = [report for report in reports.values() if report["state"] != "clear"]
     if not warnings:
         return None
-    _attach_alternatives(warnings, evidence, comparisons, installs, index_db_path)
+    _attach_alternatives(warnings, evidence, comparisons, installs, index_db_path, deadline_left)
     return dict(checked=len(reports), warnings=warnings, filtered_count=len(filtered),
                 stale_recheck_count=sum(row["stale_recheck_suggested"] for row in warnings))
 

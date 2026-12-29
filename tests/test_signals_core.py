@@ -233,7 +233,7 @@ class StoreTests(unittest.TestCase):
         invalid = [None, {}, "", "../..", "./b", "a/..", "a/b/c", " a/b", "a/b::x ",
                    "a/b:: x", "a/b::", "a/b::C:/x", "a/b:::x", "a/b::/x", "a/b::x/",
                    "a/b::x//y", "a/b::x/./y", "a/b::x/../y", "a/b::.gIT/x", "a/b::x/.git",
-                   "a/b::x\\y", "a/b::x::y", "a/b::x\nz", "a/b::" + "x"*161]
+                   "a/b::x\\y", "a/b::x::y", "a/b::foo:bar", "a/b::skills/a:b", "a/b::x\nz", "a/b::" + "x"*161]
         for key in valid + invalid:
             with self.subTest(key=key):
                 for module in (core, discover):

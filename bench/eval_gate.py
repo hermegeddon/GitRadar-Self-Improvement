@@ -74,6 +74,8 @@ def check_controls(controls):
         order = vote_order(ranks, 20)
         for answer in row["answers"]:
             require(answer["repo"].lower() in order, f"{row['id']} missed {answer['repo']} in replay")
+            require(order.index(answer["repo"].lower()) + 1 == row["expected_rank"],
+                    f"{row['id']} changed rank in replay")
 
 
 def matches(actual, expected):
@@ -196,7 +198,7 @@ def main(argv=None):
             require(not result["control_regressions"] and not result["budget_breaches"]
                     and result["net_wins"] >= args.min_net_wins, "comparison failed")
         result["passed"] = True
-    except Exception as error:
+    except (Exception, SystemExit) as error:
         result["error"] = str(error)
     print(json.dumps(result, indent=None if args.json else 2))
     return int(not result["passed"])

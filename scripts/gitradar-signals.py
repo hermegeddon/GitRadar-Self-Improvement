@@ -24,6 +24,9 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
 
+import gitradar_rubric as rubric
+import gitradar_sanity as sanity
+import gitradar_subjects as subjects
 import gitradar_signals_core as signals
 from gitradar_signals_core import FetchError
 
@@ -174,7 +177,8 @@ def report_due(radar):
         return
     weekly = signals.read_latest_weekly_activity(radar.SIGNALS_DB_FILE)
     due = [name for name, watch in watches
-           if radar.deferral_status(watch, current.get(name, {}), weekly.get(name))["state"] == "due"]
+           for parent in [name.partition("::")[0]]
+           if radar.deferral_status(watch, current.get(parent, {}), weekly.get(parent))["state"] == "due"]
     if due:
         print(f"Due deferrals: {len(due)} ({', '.join(sorted(due)[:10])})")
 
@@ -219,7 +223,8 @@ def select_targets(radar, rows, previous, top, *, queue_limit=None):
     if queue_limit is None and any(row.get("deferral") for row in marks.values()):
         # Resolve ID collisions on a copy: enrichment still needs the original writer baselines.
         resolved = signals._resolve_lineage_map({key: dict(row) for key, row in previous.items()})
-        deferred = [name for name, _ in unresolved_deferrals(marks, resolved)
+        parents = {name.partition("::")[0] for name, _ in unresolved_deferrals(marks, resolved)}
+        deferred = [name for name in parents
                     if name not in selected and (weekly or previous.get(name, {}).get("vitality_stale", True))]
         limit = max(20, cap) if weekly else cap
         for name in sorted(deferred, key=lambda name: library_priority(previous, name))[:limit]:
@@ -316,6 +321,8 @@ class GitHub:
                         self.resume_at = time.monotonic() + delay
                     if response.status == 204:
                         return 204, fields, None
+                    if raw == "manifest":
+                        return response.status, fields, response.read(subjects.MAX_MANIFEST_BYTES)
                     body = response.read()
                     value = raw_text(body, fields) if raw else json.loads(body)
                     return response.status, fields, value
@@ -355,11 +362,20 @@ class GitHub:
         if not sha:
             raise FetchError("no default branch")
         tree = self.resource(name, "git/trees/" + quote(sha, safe=""), "recursive=1")[2]
-        paths, stats = signals.tree_stats(tree)
+        _, stats = signals.tree_stats(tree)
+        # GitHub contents paths are case sensitive.
+        paths = [item["path"] for item in tree["tree"] if item["type"] == "blob"]
         stats.update(tree_pushed_at=overview["pushed_at"], tree_head_sha=sha,
                      commit_count=self.count(name, "commits"),
                      contributor_count=self.count(name, "contributors"))
         return paths, stats
+
+    def manifest(self, name, sha, path):
+        status, _, body = self.resource(name, "contents/" + quote(path), "ref=" + quote(sha, safe=""),
+                                        raw="manifest")
+        if status != 200 or not isinstance(body, bytes):
+            raise FetchError("incomplete manifest")
+        return body
 
     def owner(self, name):
         info = self.fetch("users/" + name.split("/")[0])[2]
@@ -509,7 +525,7 @@ def reuse_tree(old, overview, pitch_fields):
     return all(pitch_fields[key] == old.get(key) for key in keys)
 
 
-def enrich_repo(api, name, source, old, data, overview, history, stack, since, now):
+def enrich_repo(api, name, source, old, data, overview, history, stack, since, now, trees):
     changes = {"overview": overview}
     if overview["overview_error"]:
         return changes, None
@@ -522,7 +538,9 @@ def enrich_repo(api, name, source, old, data, overview, history, stack, since, n
 
     def collect_tree():
         paths, stats = api.tree(name, overview)
-        platform, cost = signals.practicality(paths, metadata["topics"], metadata["description"], pitch)
+        trees[name] = paths
+        platform, cost = signals.practicality([p.lower() for p in paths], metadata["topics"],
+                                             metadata["description"], pitch)
         scores.update(platform_fit=platform, buy_in=cost, rubric_version="1")
         return stats
 
@@ -605,7 +623,31 @@ def finish_lineage(name, changes, old, data, history, pitch, candidates, now, *,
                              readiness_score=signals.readiness_score(row))
 
 
+def fetch_subjects(api, name, overview, paths):
+    if paths is None:
+        paths, _ = api.tree(name, overview)
+    stubs = subjects.discover_tree_subjects(name, paths)
+    by_path = {stub["manifest_path"]: stub for stub in stubs}
+    result = []
+    for path in subjects.fetch_subject_paths_for_repo(stubs):
+        body = api.manifest(name, overview["head_sha"], path)
+        text = body[:subjects.MAX_MANIFEST_BYTES].decode("utf-8", "replace")
+        result.append(subjects.parse_subject_manifest(by_path[path], text))
+    return result
+
+
+def save_subjects(db, name, sha, rows, timestamp):
+    # Retire obsolete hints only after every manifest has been read successfully.
+    db.execute("""DELETE FROM subject_relations WHERE provenance='detected_pointer'
+                  AND source_key IN (SELECT subject_key FROM repo_subjects WHERE repo_norm=?)""", (name,))
+    signals.replace_repo_subjects(db, name, sha, rows, timestamp)
+    for row in rows:
+        for edge in row["relations"]:
+            signals.upsert_subject_relation(db, **edge, now=timestamp)
+
+
 def enrich(db, api, targets, previous, settings, stack, now, generation, snapshot, *, allow_followup=True):
+    remaining = settings["signals.subjects_cap"]
     graph = signals.GraphQL(api.graphql)
     since = now - timedelta(days=settings["signals.vitality_window_days"])
     names = list(targets)
@@ -628,7 +670,12 @@ def enrich(db, api, targets, previous, settings, stack, now, generation, snapsho
         searches = batch_upstreams(graph, overviews, index)
         ref_errors = set()
 
+        trees = {}
+
         def save(name, changes, pitch, refs):
+            nonlocal remaining
+            paths = trees.pop(name, None)
+            discovered = None
             if not changes["overview"].get("overview_error"):
                 basename = name.split("/")[1]
                 candidates = dict(index.get(basename, {}))
@@ -655,10 +702,25 @@ def enrich(db, api, targets, previous, settings, stack, now, generation, snapsho
                 if (allow_followup and canonical and canonical not in targets and len(followup) < 40
                         and (known.get("overview_error") or known.get("display_name") is None)):
                     followup[canonical] = {}
+                old = previous.get(name, {})
+                kind = changes["lineage"].get("lineage_kind", old.get("lineage_kind"))
+                sha = changes["overview"].get("head_sha")
+                if (remaining and sha and sha != old.get("subjects_head_sha")
+                        and kind != "suspected_impersonator"):
+                    remaining -= 1
+                    try:
+                        if tree.get("tree_error"):
+                            raise FetchError("tree unavailable")
+                        discovered = fetch_subjects(api, name, changes["overview"], paths)
+                    except (FetchError, OSError, HTTPException, ValueError, TypeError, KeyError) as exc:
+                        changes["subjects"] = {"subjects_error": str(exc) if isinstance(exc, FetchError)
+                                               else "subject manifests unavailable"}
             with db:
                 db.execute("BEGIN IMMEDIATE")
                 for family, values in changes.items():
                     signals.upsert_family(db, name, family, values)
+                if discovered is not None:
+                    save_subjects(db, name, sha, discovered, now.isoformat())
                 if name in snapshot:
                     signals.record_weekly(db, generation, [name], now.isoformat())
             return any(values.get(family + "_error") for family, values in changes.items())
@@ -668,7 +730,7 @@ def enrich(db, api, targets, previous, settings, stack, now, generation, snapsho
         for name in batch:
             overview = overviews[name]
             changes, pitch = enrich_repo(api, name, targets[name], previous.get(name, {}), data[name],
-                                         overview, histories.get(name, ([], False)), stack, since, now)
+                                         overview, histories.get(name, ([], False)), stack, since, now, trees)
             refs = []
             if overview.get("is_fork") == 0 and signals.repo_name(overview.get("display_name")) in (None, name):
                 refs = list(signals.attributions(name, overview["description_text"], pitch))
@@ -688,14 +750,52 @@ def enrich(db, api, targets, previous, settings, stack, now, generation, snapsho
         for item in pending:
             failed += save(*item)
     if followup:
-        failed += enrich(db, api, followup, previous, settings, stack, now, generation,
+        failed += enrich(db, api, followup, previous, {**settings, "signals.subjects_cap": remaining},
+                         stack, now, generation,
                          snapshot=set(), allow_followup=False)
     return failed
+
+
+def run_rubric(radar, args):
+    settings = radar.SETTINGS
+    cap = args.top if args.top is not None else settings["signals.rubric_cap"]
+    if args.dry_run:
+        print(f"Dry run, up to {cap} rubric scores.")
+        return 0
+    rows = signals.read_repo_signals_map(radar.SIGNALS_DB_FILE)
+    marks = radar.resolve_all_marks(radar.load_outcomes())
+    evidence = sanity.make_evidence(marks, rows)
+    eligible = {key: row for key, row in rows.items()
+                if sanity.is_eligible_positive(key, evidence=evidence)}
+    scored_before = {key: row for key, row in eligible.items() if row["rubric_total"] is not None}
+    unmarked_keys = {key for key in scored_before if evidence.match(key) not in marks}
+    pending = [key for key, row in eligible.items()
+               if key not in scored_before or row["rubric_pitch_sha256"] != row["readme_pitch_sha256"]]
+    candidates = {key: eligible[key] for key in sorted(pending)[:cap]}
+    if not candidates:
+        print("No pending rubric scores.")
+        return 0
+    changed = {key for key, row in candidates.items() if key in scored_before
+               and row["pitch_similarity"] is not None and row["pitch_similarity"] < 0.955}
+    anchors = rubric.select_anchors(candidates, scored_before, unmarked_keys)
+    updates, stats = rubric.score_batch(candidates, scorer=rubric.RubricScorer(settings),
+                                        anchors=anchors, prior_scores=scored_before, changed_keys=changed)
+    stamp = datetime.now(timezone.utc).isoformat()
+    with closing(signals.open_writer(radar.SIGNALS_DB_FILE)) as db, db:
+        for key, fields in updates.items():
+            signals.upsert_family(db, key, "rubric", dict(fields, rubric_checked_at=stamp,
+                                  rubric_pitch_sha256=candidates[key]["readme_pitch_sha256"], rubric_error=None))
+        for key, error in stats["errors"].items():
+            signals.upsert_family(db, key, "rubric", {"rubric_error": error})
+    print(f"Scored {len(updates)} repositories, {len(stats['errors'])} with errors.")
+    return 0
 
 
 def run(args):
     radar = load_radar(args.settings, args.mode)
     settings = radar.SETTINGS
+    if args.command == "rubric":
+        return run_rubric(radar, args)
     scorer = radar._load_score_module()
     if scorer is None:
         raise SettingsError("signals requires the stack scorer")
@@ -725,7 +825,7 @@ def run(args):
         if not targets:
             print("No eligible repositories.")
             report_due(radar)
-            return 0
+            return run_rubric(radar, args) if settings["signals.rubric_enabled"] else 0
         api = GitHub(github_token(), radar.USER_AGENT)
         # Keep requests visible to the replay harness while scoping redirect policy to this run.
         previous_opener = urllib.request._opener
@@ -736,12 +836,12 @@ def run(args):
             urllib.request.install_opener(previous_opener)
     print(f"Processed {len(targets)} repositories for {generation}, {failed} with errors.")
     report_due(radar)
-    return 0
+    return run_rubric(radar, args) if settings["signals.rubric_enabled"] else 0
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["enrich"])
+    parser.add_argument("command", choices=["enrich", "rubric"])
     parser.add_argument("--settings", required=True)
     parser.add_argument("--mode", choices=["daily", "weekly"], default="daily")
     parser.add_argument("--top", type=int)

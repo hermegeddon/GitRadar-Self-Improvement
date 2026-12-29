@@ -44,7 +44,8 @@ ASSET_DIR = os.path.normpath(os.path.join(_SCRIPT_DIR, "..", "studio", "assets")
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
-from gitradar_display import DisplayData, cache_path, install_summary
+import gitradar_sanity as sanity
+from gitradar_display import DisplayData, cache_path, install_summary, verdict_metadata
 from gitradar_local_installs import scan_local_installs, write_installs_cache
 from gitradar_signals_core import alias_map, resolve_library_repo
 
@@ -1371,6 +1372,12 @@ class Studio:
         return {"undone": plan_id, "said": said.strip()}
 
     # -- marks
+    def sanity_check(self, target):
+        display = DisplayData(self.radar_settings() or self.settings, self.data_dir)
+        comparisons = [row for row in self.state().get("comparisons", [])
+                       if _valid_studio_row("comparisons", row)]
+        return sanity.run_sanity_check(target, **display.sanity_inputs(self.radar, comparisons))
+
     def change_mark(self, body):
         """One change to one repo: its verdict, one toggle, its note, or an older page's {mark, undo}."""
         name = body.get("name")
@@ -1380,15 +1387,20 @@ class Studio:
         if len(kinds) != 1:
             raise StudioError(400, "send exactly one of verdict, toggle, note, deferral or mark")
         kind = kinds[0]
+        reason = body.get("reason_code")
+        if reason is not None and (kind not in ("verdict", "mark") or
+                                   not _is_one_of(body.get(kind), VERDICT_TO_STATE) or
+                                   not _is_one_of(reason, self.radar.VERDICT_REASON_CODES)):
+            raise StudioError(400, "reason_code needs a known reason and a verdict")
         if kind == "mark":
-            return self.mark(name, body.get("mark"), body.get("undo"))
+            return self.mark(name, body.get("mark"), body.get("undo"), reason)
 
         self._check_repo_name(name)
         if kind == "verdict":
             verdict = body["verdict"]
             if verdict is not None and not _is_one_of(verdict, VERDICT_TO_STATE):
                 raise StudioError(400, f"unknown verdict {verdict!r}")
-            return self._write_marks(self.radar.set_verdict, name, VERDICT_TO_STATE.get(verdict))
+            return self._set_verdict(name, verdict, reason)
         if kind == "toggle":
             toggle, value = body["toggle"], body.get("value")
             if not _is_one_of(toggle, TOGGLE_TO_STATE):
@@ -1404,7 +1416,7 @@ class Studio:
                 if not isinstance(watch, dict) or not watch.keys() <= allowed:
                     raise StudioError(400, "send a valid deferral or null")
                 if "baseline_pushed_at" not in watch or "baseline_activity_changed_at" not in watch:
-                    fields = DisplayData(self.radar_settings() or self.settings, self.data_dir).fields(name)
+                    fields = DisplayData(self.radar_settings() or self.settings, self.data_dir).fields(name.partition("::")[0])
                     watch = {"baseline_pushed_at": fields["signal_pushed_at"],
                              "baseline_activity_changed_at": fields["activity_changed_at"], **watch}
             try:
@@ -1415,7 +1427,7 @@ class Studio:
             raise StudioError(400, "a note must be text")
         return self._write_marks(self.radar.set_outcome_note, name, body["note"])
 
-    def mark(self, name, mark, undo_of=None):
+    def mark(self, name, mark, undo_of=None, reason_code=None):
         """The older one-mark-per-repo request.
 
         A mark changes its own axis only: "tried" with undo "useful" sets tried and leaves the verdict.
@@ -1427,7 +1439,7 @@ class Studio:
             if value is not None and not _is_one_of(value, states):
                 raise StudioError(400, f"unknown mark {value!r}")
         if mark in VERDICT_TO_STATE:
-            answer = self._write_marks(self.radar.set_verdict, name, VERDICT_TO_STATE[mark])
+            answer = self._set_verdict(name, mark, reason_code)
         elif mark is not None:
             answer = self._write_marks(self.radar.set_outcome_state, name, TOGGLE_TO_STATE[mark], True)
         elif undo_of is not None:
@@ -1437,13 +1449,16 @@ class Studio:
         return {**answer, "mark": mark}
 
     def _check_repo_name(self, name):
-        if (not isinstance(name, str) or not REPO_NAME.fullmatch(name)
-                or any(part in DOT_NAMES for part in name.split("/"))):
+        if not self.radar.is_subject_key(name):
             raise StudioError(400, "a mark needs a repo name like owner/name")
 
-    def _write_marks(self, write, name, *change):
+    def _set_verdict(self, name, verdict, reason):
+        meta = verdict_metadata(self.radar, name, reason) if verdict else None
+        return self._write_marks(self.radar.set_verdict, name, VERDICT_TO_STATE.get(verdict), meta=meta)
+
+    def _write_marks(self, write, name, *change, **kwargs):
         try:
-            record = write(name, *change)
+            record = write(name, *change, **kwargs)
         except self.radar.OutcomesUnreadable:
             raise StudioError(500, "GitRadar's marks file can't be read, so nothing was changed") from None
         summary = self.mark_summary()
@@ -1570,7 +1585,7 @@ PRIVATE_PATH = re.compile(
 def without_notes(value):
     """Strip private notes and filesystem locations from nested agent context."""
     if isinstance(value, dict):
-        private = {"note", "notes", "roots", "local_installs", "path", "paths"}
+        private = {"verdict_meta", "note", "notes", "roots", "local_installs", "path", "paths"}
         result = {}
         for key, item in value.items():
             field = key.lower().split(".")[-1] if isinstance(key, str) else ""
@@ -1765,7 +1780,8 @@ def check_record(answer, idea_text, idea_id, day):
                        "sources": {k: {"state": v.get("state"), "rows": v.get("rows")}
                                    for k, v in (asking.get("sources") or {}).items()}},
             "alreadyOurs": [r.get("full_name") for r in (parts.get("already_ours") or {}).get("repos") or []],
-            "evidence": evidence}
+            "evidence": evidence,
+            **{key: answer[key] for key in ("sanity", "decomposition") if key in answer}}
 
 
 class CheckRunner:
@@ -1779,7 +1795,9 @@ class CheckRunner:
         self.jobs = {}
         self.running = None
 
-    def start(self, text, idea_id):
+    def start(self, text, idea_id, decompose=False):
+        if not isinstance(decompose, bool):
+            raise StudioError(400, "decompose must be true or false")
         if not isinstance(text, str) or not text.strip() or len(text) > 2000:
             raise StudioError(400, "describe the idea in a sentence (2,000 characters at most)")
         if idea_id is not None and not isinstance(idea_id, str):
@@ -1792,12 +1810,15 @@ class CheckRunner:
                    "started": datetime.now(timezone.utc).isoformat(), "error": None, "check": None}
             self.jobs[job_id] = job
             self.running = job_id
+        job["decompose"] = decompose or self.studio.settings.get("decompose.enabled", False)
         threading.Thread(target=self._run, args=(job,), daemon=True).start()
         return dict(job)
 
     def _run(self, job):
         import subprocess
         argv = self.command + ["idea-check", job["idea"], "--json"]
+        if job["decompose"]:
+            argv.append("--decompose")
         if self.settings_path:
             argv += ["--settings", self.settings_path]
         try:
@@ -1943,6 +1964,11 @@ class Handler(BaseHTTPRequestHandler):
                 if path == "/api/library":
                     query = parse_qs(urlsplit(self.path).query).get("q", [""])[0]
                     return self._json(200, {"pages": self.studio.library_search(query)})
+                if path == "/api/sanity":
+                    target = parse_qs(urlsplit(self.path).query).get("target", [""])[0]
+                    if not target.strip() or len(target) > 300:
+                        raise StudioError(400, "provide a target of 1 to 300 characters")
+                    return self._json(200, self.studio.sanity_check(target))
                 if path == "/api/marks":
                     return self._json(200, {"marks": self.studio.marks(), "summary": self.studio.mark_summary()})
             if method in ("PUT", "POST") and path.startswith("/api/"):
@@ -1957,7 +1983,8 @@ class Handler(BaseHTTPRequestHandler):
                 if method == "POST" and path == "/api/check":
                     if not isinstance(body, dict):
                         raise StudioError(400, "send an object")
-                    return self._json(202, self.checks.start(body.get("text"), body.get("ideaId")))
+                    return self._json(202, self.checks.start(body.get("text"), body.get("ideaId"),
+                                                             body.get("decompose", False)))
                 if method == "PUT" and path == "/api/settings":
                     if not isinstance(body, dict):
                         raise StudioError(400, "send an object")
