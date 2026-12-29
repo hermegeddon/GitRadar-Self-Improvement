@@ -2946,8 +2946,9 @@ def sanity_inputs(radar, display):
     path = radar.SETTINGS.get("studio.state_path") or os.path.join(radar.DATA_DIR, "studio-state.json")
     state = read_json_file(path, [])
     rows = state.get("comparisons") if isinstance(state, dict) else None
-    comparisons = [row for row in rows if isinstance(row, dict) and isinstance(row.get("repos", []), list)
-                   ] if isinstance(rows, list) else []
+    if not isinstance(rows, list):
+        rows = []
+    comparisons = [row for row in rows if isinstance(row, dict) and isinstance(row.get("repos", []), list)]
     return display.sanity_inputs(radar, comparisons)
 
 
@@ -2991,6 +2992,8 @@ def start_decomposition(idea, settings, inputs, phrases, stopwatch, clock_starte
 
     context = {key: inputs[key] for key in ("marks", "signals_map", "installs", "index_db_path")}
     context.update(eligible_fn=sanity.is_eligible_positive, deadline_left=remaining)
+    if settings.get("meaning.enabled"):
+        context["embedder"] = open_embedder(settings)
     opener = bounded_opener(decompose.Decomposer(settings).opener)
     pool = ThreadPoolExecutor(max_workers=1)
 
@@ -3057,6 +3060,9 @@ def main(argv):
         return 2 if report["state"] == "invalid" else 0
 
     # Marks are the recorder's, not the index's: they work before any build.
+    if command in ("mark", "defer") and not radar.is_subject_key(options["name"]):
+        print(f"{SCRIPT_NAME}: expected owner/name or owner/name::subdir", file=sys.stderr)
+        return 2
     if command == "defer":
         return run_defer(radar, **options)
     if command == "deferrals":

@@ -204,6 +204,15 @@ class IndexDisplayTests(LearnCase):
         return subprocess.check_output([sys.executable, ROOT / "scripts/gitradar-index.py", "search",
                                         "memory", "--settings", self.settings])
 
+    def test_decomposition_timeout_still_matches_eligible_holdings(self):
+        self.repos(["owner/repo1"])
+        with patch.object(self.module, "DECOMPOSE_DEADLINE", 0):
+            answer, _ = self.answer("memory store", extra=["--decompose"])
+        result = answer["decomposition"]
+        self.assertEqual(result["reason"], "decompose timeout")
+        self.assertTrue(any(m["full_name"] == "owner/repo1"
+                            for cap in result["sub_capabilities"] for m in cap["matches"]))
+
     def test_sanity_precedes_learning_and_optional_decomposition(self):
         self.repos(["owner/repo1", "owner/repo2"])
         self.radar().set_verdict("owner/repo1", "irrelevant")

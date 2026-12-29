@@ -389,7 +389,7 @@ def _studio_candidates(identities, comparisons):
 def _alternatives(report, evidence, comparisons, installs, index):
     key = report["normalized_key"]
     identities = evidence.identities(key)
-    search = _needs_search(report)
+    search = index is not None and _needs_search(report)
 
     def candidates():
         yield from _studio_candidates(identities, comparisons)
@@ -424,13 +424,17 @@ def _alternatives(report, evidence, comparisons, installs, index):
 
 
 def _attach_alternatives(reports, evidence, comparisons, installs, index_db_path, deadline_left):
-    if deadline_left is not None and deadline_left() <= 0.15:
-        index_db_path = None
-    path = index_db_path if any(map(_needs_search, reports)) else None
+    def has_time():
+        if deadline_left is None:
+            return True
+        return (deadline_left() if callable(deadline_left) else deadline_left) > 0.15
+
+    path = index_db_path if has_time() and any(map(_needs_search, reports)) else None
     with closing(_Index(path)) as index:
         for report in reports:
             if report["normalized_key"]:
-                report["adopted_alternatives"] = _alternatives(report, evidence, comparisons, installs or {}, index)
+                available = index if path and has_time() else None
+                report["adopted_alternatives"] = _alternatives(report, evidence, comparisons, installs or {}, available)
 
 
 def _subjects(subjects_map):

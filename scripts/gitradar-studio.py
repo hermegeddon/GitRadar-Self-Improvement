@@ -1453,7 +1453,7 @@ class Studio:
             raise StudioError(400, "a mark needs a repo name like owner/name")
 
     def _set_verdict(self, name, verdict, reason):
-        meta = verdict_metadata(self.radar, name, reason) if verdict else None
+        meta = verdict_metadata(self.radar, name, reason, self.radar_settings()) if verdict else None
         return self._write_marks(self.radar.set_verdict, name, VERDICT_TO_STATE.get(verdict), meta=meta)
 
     def _write_marks(self, write, name, *change, **kwargs):

@@ -176,9 +176,11 @@ def report_due(radar):
     if not watches:
         return
     weekly = signals.read_latest_weekly_activity(radar.SIGNALS_DB_FILE)
-    due = [name for name, watch in watches
-           for parent in [name.partition("::")[0]]
-           if radar.deferral_status(watch, current.get(parent, {}), weekly.get(parent))["state"] == "due"]
+    due = []
+    for name, watch in watches:
+        parent = name.partition("::")[0]
+        if radar.deferral_status(watch, current.get(parent, {}), weekly.get(parent))["state"] == "due":
+            due.append(name)
     if due:
         print(f"Due deferrals: {len(due)} ({', '.join(sorted(due)[:10])})")
 

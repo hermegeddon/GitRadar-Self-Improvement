@@ -48,9 +48,12 @@ def display_value(value):
     return value
 
 
-def verdict_metadata(radar, name, reason_code):
+def verdict_metadata(radar, name, reason_code, settings=None):
     key = name.partition("::")[0].lower()
-    signal = read_repo_signals_map(radar.SIGNALS_DB_FILE).get(key, {})
+    settings = settings or radar.SETTINGS
+    folder = settings.get("paths.data_dir") or radar.DATA_DIR
+    db = settings.get("signals.db_path") or os.path.join(folder, "repo-signals.sqlite")
+    signal = read_repo_signals_map(db).get(key, {})
     sha = signal.get("head_sha")
     pushed = signal.get("pushed_at")
     return {"head_sha": sha if isinstance(sha, str) and re.fullmatch("[0-9a-fA-F]{7,64}", sha) else None,
@@ -65,6 +68,9 @@ class DisplayData:
         self.signals = read_repo_signals_map(db, stale_after_days=settings.get("signals.stale_after_days", 21))
         self.subjects_by_repo, self.subjects_by_key = read_repo_subjects_map(db)
         self.subject_relations = read_subject_relations(db)
+        for row in [*self.subjects_by_key.values(), *self.subject_relations]:
+            for field, value in row.items():
+                row[field] = display_value(value)
         self.relations_by_key = {}
         for relation in self.subject_relations:
             for key in (relation["source_key"], relation["target_key"]):

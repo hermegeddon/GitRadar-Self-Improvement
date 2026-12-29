@@ -122,6 +122,14 @@ class TransportTests(unittest.TestCase):
                 api.graphql("query")
             sleep.assert_not_called()
 
+    def test_manifest_request_keeps_case_and_reads_only_the_allowed_prefix(self):
+        api = cli.GitHub("example", "test")
+        body = response(b"x" * 70000)
+        with patch.object(cli.urllib.request, "urlopen", return_value=body) as fetch:
+            raw = api.manifest("a/pack", "abc123", "Skills/Tool A/SKILL.md")
+        self.assertEqual(len(raw), 65536)
+        self.assertEqual(fetch.call_args.args[0].selector, "/repos/a/pack/contents/Skills/Tool%20A/SKILL.md?ref=abc123")
+
     def test_transport_only_consumes_replayable_fields_and_text(self):
         spec = importlib.util.spec_from_file_location("signals_replay", SCRIPTS / "gitradar-replay.py")
         replay = importlib.util.module_from_spec(spec)
@@ -327,6 +335,22 @@ class EnrichmentTests(unittest.TestCase):
         row = self.rows()["a/pack"]
         self.assertEqual((row["rubric_total"], row["rubric_error"], row["hook"]), (7, None, "sample"))
         self.assertEqual(row["rubric_pitch_sha256"], row["readme_pitch_sha256"])
+
+    def test_enabled_enrichment_rechecks_changed_pitches_but_never_on_dry_run(self):
+        self.publish([{"full_name": "a/pack"}])
+        self.invoke()
+        settings = json.loads(self.settings.read_text())
+        settings["signals"]["rubric_enabled"] = True
+        self.settings.write_text(json.dumps(settings))
+        with closing(cli.signals.open_writer(self.db)) as db, db:
+            cli.signals.upsert_family(db, "a/other", "rubric", {"rubric_total": 4, "rubric_pitch_sha256": "old"})
+            cli.signals.upsert_family(db, "a/other", "pitch", {"readme_pitch_sha256": "new", "pitch_similarity": 0.95})
+        with patch.object(cli.rubric, "score_batch", return_value=({}, {"errors": {}})) as score:
+            self.invoke("--dry-run")
+            score.assert_not_called()
+            self.invoke()
+            self.assertEqual(score.call_args.kwargs["changed_keys"], {"a/other"})
+            self.assertEqual(len(score.call_args.kwargs["anchors"]), 2)
 
     def test_readme_outage_cannot_replace_quarantined_template_with_shadow_clone(self):
         self.publish_widgetry(stars=40, forks=2)
