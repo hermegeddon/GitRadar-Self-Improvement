@@ -709,15 +709,15 @@ def enrich(db, api, targets, previous, settings, stack, now, generation, snapsho
                 old = previous.get(name, {})
                 kind = changes["lineage"].get("lineage_kind", old.get("lineage_kind"))
                 sha = changes["overview"].get("head_sha")
-                if (remaining and sha and sha != old.get("subjects_head_sha")
-                        and kind != "suspected_impersonator"):
-                    remaining -= 1
+                if sha and sha != old.get("subjects_head_sha") and kind != "suspected_impersonator":
                     try:
                         if tree.get("tree_error"):
                             raise FetchError("tree unavailable")
                         if tree.get("tree_truncated", old.get("tree_truncated")):
                             raise FetchError("tree truncated")
-                        discovered = fetch_subjects(api, name, changes["overview"], paths)
+                        if remaining:
+                            remaining -= 1
+                            discovered = fetch_subjects(api, name, changes["overview"], paths)
                     except (FetchError, OSError, HTTPException, ValueError, TypeError, KeyError) as exc:
                         changes["subjects"] = {"subjects_error": str(exc) if isinstance(exc, FetchError)
                                                else "subject manifests unavailable"}

@@ -44,6 +44,25 @@ class DecomposerTests(unittest.TestCase):
         self.assertNotIn("secret", dec._without_notes("**Notes:**\n\nsecret"))
         self.assertEqual(list(dec._texts({"HTTPNotes": "secret", "idea": "ok"})), ["ok"])
 
+    def test_hyphenated_ideas_are_not_note_labels(self):
+        for idea in ("Note-taking app with local search and sync", "Notes-first editor with markdown",
+                     "My note-taking assistant", "Build X; note-taking and sync"):
+            with self.subTest(idea=idea):
+                self.assertEqual(dec._without_notes(idea), idea)
+        for label in ("Notes - secret", "Notes -"):
+            self.assertEqual(dec._without_notes(label), "")
+
+    def test_setext_underlines_cannot_end_private_notes(self):
+        for underline in ("---", "==="):
+            with self.subTest(underline=underline):
+                inline = f"Team wiki with search\n\nNotes: ask Bob\nPRIVATE-PAYROLL detail\n{underline}\nMust run locally"
+                self.assertEqual(dec._without_notes(inline).strip(), "Team wiki with search")
+                section = f"Team wiki\n\n## Notes\n\nsecret one\n{underline}\nsecret two\n\n## Goal\nPublic"
+                public = dec._without_notes(section)
+                self.assertIn("Team wiki", public)
+                self.assertNotIn("secret", public)
+                self.assertIn("## Goal\nPublic", public)
+
     def test_note_variants_remain_private_without_removing_other_fields(self):
         for label in ("### *Private notes*", "> Notes:", "1. Notes: secret", "Notes -",
                       "Notes\n---", "Notes\n===", "> 2) __Personal notes__:"):

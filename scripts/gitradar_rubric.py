@@ -47,7 +47,8 @@ def _safe_body(text):
 
     def invisible(c):
         return (c.isspace() or unicodedata.category(c) in ("Cc", "Cf")
-                or "\ufe00" <= c <= "\ufe0f" or c in "\u034f\u180e\u2800\u3164")
+                or "\ufe00" <= c <= "\ufe0f" or "\U000e0100" <= c <= "\U000e01ef"
+                or c in "\u034f\u115f\u1160\u180e\u2800\u3164\uffa0")
 
     def indent(line):
         prefix, marker, rest = line.partition("###")

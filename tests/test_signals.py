@@ -193,7 +193,7 @@ class EnrichmentTests(unittest.TestCase):
         self.unavailable_paths = set()
         self.owner_created = "2020-01-01T00:00:00Z"
         self.paths = ["install.ps1"]
-        self.truncated = False
+        self.truncated_paths = set()
         self.topics = []
         self.calls = []
         self.opener = Mock()
@@ -262,7 +262,8 @@ class EnrichmentTests(unittest.TestCase):
                     data[alias].update(self.overview_extra)
             return response({"data": data, "errors": errors})
         if path.endswith("/git/trees/abc123?recursive=1"):
-            return response({"truncated": self.truncated, "tree": [{"type": "blob", "path": p} for p in self.paths]})
+            return response({"truncated": path in self.truncated_paths,
+                             "tree": [{"type": "blob", "path": p} for p in self.paths]})
         if path.endswith("/commits?per_page=1"):
             if self.commits_error:
                 raise HTTPError(path, self.commits_error, "private", {}, None)
@@ -316,6 +317,23 @@ class EnrichmentTests(unittest.TestCase):
         self.assertEqual(cli.signals.read_subject_relations(self.db)[0]["verified"], 0)
         self.assertIsNone(self.rows()["a/pack"]["subjects_error"])
 
+    def test_unusable_trees_do_not_spend_the_subject_budget(self):
+        settings = json.loads(self.settings.read_text())
+        settings["signals"]["subjects_cap"] = 1
+        self.settings.write_text(json.dumps(settings))
+        self.publish([{"full_name": name} for name in ("a/bad", "a/big", "b/ok", "c/down")])
+        self.paths = ["skills/one/SKILL.md", "skills/two/SKILL.md"]
+        for name in ("a/bad", "c/down"):
+            self.unavailable_paths.add(f"/repos/{name}/git/trees/abc123?recursive=1")
+        self.truncated_paths.add("/repos/a/big/git/trees/abc123?recursive=1")
+        with patch.object(cli.GitHub, "manifest", return_value=b""):
+            self.invoke("--top", "4")
+        rows = self.rows()
+        self.assertEqual(rows["a/bad"]["subjects_error"], "tree unavailable")
+        self.assertEqual(rows["a/big"]["subjects_error"], "tree truncated")
+        self.assertEqual(rows["b/ok"]["subjects_count"], 2)
+        self.assertEqual(rows["c/down"]["subjects_error"], "tree unavailable")
+
     def test_truncated_tree_keeps_last_complete_subjects_and_relations(self):
         self.publish([{"full_name": "a/pack"}])
         self.paths = [f"skills/{name}/SKILL.md" for name in ("one", "two", "three")]
@@ -326,7 +344,7 @@ class EnrichmentTests(unittest.TestCase):
         self.assertEqual((len(subjects), len(edges)), (3, 3))
         with closing(sqlite3.connect(self.db)) as db, db:
             db.execute("UPDATE repo_signals SET subjects_head_sha='previous', tree_head_sha='previous'")
-        self.truncated = True
+        self.truncated_paths.add("/repos/a/pack/git/trees/abc123?recursive=1")
         self.paths = self.paths[:1]
         self.calls.clear()
         self.invoke()
