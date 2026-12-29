@@ -60,6 +60,8 @@ delete S.newIdeas; delete S.libQueue;
 S.agent = (S.agent || []).filter(m => !m.pending);
 let saveTimer = null;
 let SYNCED_MARKS = JSON.parse(JSON.stringify(S.marks));
+const SYNCED_VERDICT_META = {...D.verdictMeta};
+const RESTORE_VERDICT_META = new Map();
 let SAVE_FAILED = false;
 // Changes go out one at a time, one axis of one repo each, so an undo cannot overtake its mark and an
 // answer can only settle the axis it was sent for. After each answer the wanted state is compared again.
@@ -84,7 +86,11 @@ function setAxis(store, key, axis, value, extra = {}) {
   const record = {...BLANK_MARKS, name: key, at: '', ...store[key], [axis]: value, ...extra};
   if (AXES.some(a => !sameAxisValue(a, record[a], BLANK_MARKS[a]))) store[key] = record; else delete store[key];
 }
-function setLocalAxis(key, axis, value, extra, onFail) {
+function setLocalAxis(key, axis, value, extra, onFail, restoreMeta) {
+  if (axis === 'verdict') {
+    if (value && restoreMeta?.verdict === value) RESTORE_VERDICT_META.set(key, restoreMeta);
+    else RESTORE_VERDICT_META.delete(key);
+  }
   const id = key + '|' + axis;
   const revision = (AXIS_REV.get(id) || 0) + 1;
   AXIS_REV.set(id, revision);
@@ -93,7 +99,12 @@ function setLocalAxis(key, axis, value, extra, onFail) {
   return revision;
 }
 function markRequest(name, axis, value) {
-  if (axis === 'verdict') return {name, verdict: value === 'irrelevant' ? 'notforme' : value};
+  if (axis === 'verdict') {
+    const request = {name, verdict: value === 'irrelevant' ? 'notforme' : value};
+    const meta = RESTORE_VERDICT_META.get(repoKey(name));
+    if (meta && meta.verdict === value) request.verdict_meta = meta;
+    return request;
+  }
   if (axis === 'deferral') {
     const fields = [...DEFERRAL_FIELDS, 'created_at', 'updated_at'];
     return {name, deferral: value && Object.fromEntries(fields.filter(k => k in value).map(k => [k, value[k]]))};
@@ -112,7 +123,10 @@ function reconcile(key, sentAxis, sent, record) {
 function nextUnsaved() {
   // Save the replacement before clearing the original, in either direction.
   const deferred = new Set();
-  for (const [canonical, aliases] of Object.entries(D.renamedAliases || {})) {
+  const keys = new Set([...Object.keys(S.marks), ...Object.keys(SYNCED_MARKS)]);
+  for (const canonical of new Set([...keys].map(canonicalMarkKey))) {
+    const aliases = keyAliases(canonical);
+    if (!aliases.length) continue;
     for (const axis of AXES) {
       const wanted = axisOf(S.marks, canonical, axis);
       if (sameAxisValue(axis, wanted, axisOf(SYNCED_MARKS, canonical, axis))) continue;
@@ -127,7 +141,7 @@ function nextUnsaved() {
       }
     }
   }
-  for (const key of new Set([...Object.keys(S.marks), ...Object.keys(SYNCED_MARKS)])) {
+  for (const key of keys) {
     const axis = AXES.find(a => !deferred.has(key + '|' + a) && !sameAxisValue(a, axisOf(S.marks, key, a), axisOf(SYNCED_MARKS, key, a)));
     if (axis) return {key, axis};
   }
@@ -147,6 +161,9 @@ async function syncMarks() {
   try {
     const res = await api('POST', '/api/mark', markRequest(name, axis, sent));
     reconcile(key, axis, sent, res.record);
+    if (res.verdict_meta) SYNCED_VERDICT_META[key] = res.verdict_meta;
+    else delete SYNCED_VERDICT_META[key];
+    if (axis === 'verdict' && AXIS_REV.get(id) === revision) RESTORE_VERDICT_META.delete(key);
     D.realMarks = res.summary;
   } catch (e) {
     // A newer change on this axis stays wanted and is sent next; otherwise go back to what is saved.
@@ -232,8 +249,24 @@ function logEvent(text, ideaId) { S.log.unshift({at: new Date().toISOString(), t
 /* ---- repos: one record per GitHub repo, joined from finds and library pages ---- */
 const REPOS = new Map();
 const PAGE_BY_KEY = new Map();
+const aliasToCanonical = new Map();
+for (const [name, aliases] of Object.entries(D.renamedAliases || {})) {
+  for (const alias of aliases) aliasToCanonical.set(alias, name);
+}
 function repoKey(name) { return String(name || '').toLowerCase(); }
 function repoBaseKey(name) { return repoKey(name).split('::')[0]; }
+function splitSubjectKey(name) {
+  const base = repoBaseKey(name);
+  return {base, sub: repoKey(name).slice(base.length)};
+}
+function canonicalMarkKey(name) {
+  const {base, sub} = splitSubjectKey(name);
+  return (aliasToCanonical.get(base) || base) + sub;
+}
+function keyAliases(key) {
+  const {base, sub} = splitSubjectKey(key);
+  return (D.renamedAliases?.[base] || []).map(alias => alias + sub);
+}
 function isQuarantined(row) { return row.lineage_kind === 'suspected_impersonator'; }
 function mergeReplacements(target, row) {
   if (!row.replaced_repos?.length) return;
@@ -371,8 +404,8 @@ function latestAliasSignals(signals, key, canon) {
   return latest;
 }
 function deferredSignalRow(name, forTarget = null) {
-  const key = repoKey(name), canon = aliasToCanonical.get(key) || key;
-  const signals = D.deferredSignals || {}, target = repoKey(forTarget || canon);
+  const key = repoBaseKey(name), canon = aliasToCanonical.get(key) || key;
+  const signals = D.deferredSignals || {}, target = repoBaseKey(forTarget || canon);
   const own = signals[target];
   const raw = hasSignalData(signals[canon]) ? signals[canon] : latestAliasSignals(signals, key, canon);
   if (!raw) return signals[canon] || signals[key] || null;
@@ -405,6 +438,20 @@ function compareRecord(id) {
   if (found || key.startsWith('page:')) return found;
   return markedOrWatchedRepo(key) || markedOrWatchedRepo(id);
 }
+function subjectRecord(name) {
+  const canonical = canonicalMarkKey(name);
+  const {base, sub} = splitSubjectKey(canonical);
+  const parent = repo(base) || compareRecord(base) ||
+    {full_name: base, libSlugs: [], findDays: [], ...deferredSignalRow(base, base)};
+  const original = repoKey(name);
+  const subject = parent.subjects?.find(row => {
+    const key = repoKey(row.subject_key);
+    return key === canonical || key === original;
+  });
+  const parentName = parent.full_name.split('::')[0];
+  return {...parent, full_name: parentName + sub, description: subject?.description || parent.description || '',
+    url: parent.url || 'https://github.com/' + parentName, first: firstSeen.get(base)};
+}
 function comparisonsFor(id) {
   const key = canonicalCompareKey(id);
   return D.comparisons.filter(c => c.repos.some(item => canonicalCompareKey(item) === key));
@@ -413,14 +460,15 @@ function sameCollectionItem(aKind, aId, bKind, bId) {
   return aKind === bKind && (aKind === 'repo' ? repoItemKey(aId) === repoItemKey(bId) : aId === bId);
 }
 function repoHref(name) {
-  const r = repoOrPage(name) || compareRecord(name); if (!r) return '#/library';
+  const r = repoKey(name).includes('::') ? subjectRecord(name) : repoOrPage(name) || compareRecord(name);
+  if (!r) return '#/library';
   const s = mainSlug(r) || (r.noRepo && r.libSlugs[0]);
-  return s ? '#/library/page/' + encodeURIComponent(s) : '#/library/repo/' + r.full_name.split('/').map(encodeURIComponent).join('/');
+  return s ? '#/library/page/' + encodeURIComponent(s) : '#/library/repo/' + r.full_name.split('::')[0].split('/').map(encodeURIComponent).join('/');
 }
 function marksOf(name) {
   const key = repoKey(name);
-  const aliases = D.renamedAliases?.[key];
-  if (!aliases?.length) return S.marks[key] || BLANK_MARKS;
+  const aliases = keyAliases(key);
+  if (!aliases.length) return S.marks[key] || BLANK_MARKS;
   const merged = {...BLANK_MARKS, name, ...S.marks[key]};
   for (const alias of aliases) {
     const record = S.marks[alias];
@@ -474,8 +522,8 @@ function evaluateDeferral(deferral, row = {}, today = D.now || D.today) {
   return {...deferral, state: reasons.length ? 'due' : 'active', reasons};
 }
 function deferralOf(name) {
-  const key = repoKey(name);
-  const row = repo(name) || repo(aliasToCanonical.get(key)) || deferredSignalRow(name);
+  const key = repoBaseKey(name);
+  const row = repo(key) || repo(aliasToCanonical.get(key)) || deferredSignalRow(key);
   return evaluateDeferral(marksOf(name).deferral, row);
 }
 function deferralLabel(d) {

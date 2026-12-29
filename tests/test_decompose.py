@@ -44,6 +44,17 @@ class DecomposerTests(unittest.TestCase):
         self.assertNotIn("secret", dec._without_notes("**Notes:**\n\nsecret"))
         self.assertEqual(list(dec._texts({"HTTPNotes": "secret", "idea": "ok"})), ["ok"])
 
+    def test_note_variants_remain_private_without_removing_other_fields(self):
+        for label in ("### *Private notes*", "> Notes:", "1. Notes: secret", "Notes -",
+                      "Notes\n---", "Notes\n===", "> 2) __Personal notes__:"):
+            with self.subTest(label=label):
+                text = dec._without_notes(label + "\nsecret\n## MVP\nkeep")
+                self.assertNotIn("secret", text)
+                self.assertIn("keep", text)
+        self.assertNotIn("secret", dec._without_notes("Notes\n---\nsecret\n\nmore secret"))
+        fields = {"HTTPnotes": "secret", "footnote": "first", "keynote": "second"}
+        self.assertEqual(list(dec._texts(fields)), ["first", "second"])
+
     def test_path_segments_and_note_fields_stay_out_of_both_outputs(self):
         paths = [r"C:\Users\O'Brien\Secret Project\x.txt", "/home/user/Client, Inc/secret.md",
                  "/Users/user/Acme; merger/secret", "//fileserver/user/secret", "~user/secret",

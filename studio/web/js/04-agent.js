@@ -74,7 +74,7 @@ function agentContext(s) {
   // Only send selected fields. Notes, watch reasons and installation sources stay local.
   const marks = name => { const {verdict, want, tried, known} = marksOf(name); return {verdict, want, tried, known}; };
   const pick = id => {
-    const r = compareRecord(id) || {full_name: id};
+    const r = id.includes('::') ? subjectRecord(id) : compareRecord(id) || {full_name: id};
     const info = {name: r.full_name, description: r.description, stars: r.stars, language: r.language,
       topics: r.topics, kind: r.classification, why: r.why, marks: r.noRepo ? {} : marks(r.full_name),
       inLibrary: !!mainSlug(r), license: r.license_spdx || r.license, pushed: r.signal_pushed_at || r.pushed};
@@ -111,9 +111,11 @@ function agentContext(s) {
 /* The page's own actions for the scope: they run here, on your data, not through the agent. */
 function agentActs(s) {
   if (s.kind === 'repo') {
-    const acts = [{label: 'Add to an idea', do: 'idea', arg: s.id}, {label: 'Add to a collection', do: 'collect', arg: s.id}];
-    const r = compareRecord(s.id);
-    if (!r?.noRepo) acts.unshift({label: 'Mark useful', do: 'mark', arg: r?.full_name || s.id});
+    const base = s.id.split('::')[0];
+    const acts = [{label: 'Add to an idea', do: 'idea', arg: base}, {label: 'Add to a collection', do: 'collect', arg: base}];
+    const subject = s.id.includes('::');
+    const r = subject ? subjectRecord(s.id) : compareRecord(s.id);
+    if (!r?.noRepo) acts.unshift({label: 'Mark useful', do: 'mark', arg: subject ? s.id : r?.full_name || s.id});
     return acts;
   }
   if (s.kind === 'repos') return [{label: 'Open the comparison', do: 'compare', arg: s.ids.join('|')}];

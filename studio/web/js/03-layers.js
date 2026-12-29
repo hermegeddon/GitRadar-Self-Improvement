@@ -63,7 +63,7 @@ function toast(text, undo) {
 /* ---- repo hover preview ---- */
 let peekTimer = null, peekFor = null;
 function peekHtml(name) {
-  const r = compareRecord(name); if (!r) return '';
+  const r = name.includes('::') ? subjectRecord(name) : compareRecord(name); if (!r) return '';
   const note = !r.noRepo && marksOf(r.full_name).note;
   return `<h3>${esc(r.full_name)}</h3><div class="d">${esc(r.description || 'No description.')}</div>
     <dl class="facts small"><dt>Stars</dt><dd>${n(r.stars)}</dd><dt>Language</dt><dd>${esc(r.language || 'unknown')}</dd>
@@ -199,7 +199,7 @@ function setEffects(mode) { if (!EFFECTS_MODES.includes(mode)) return; S.setting
 function routeButtons(id, canDefer) {
   const name = attr(id);
   return `${canDefer ? `<button class="btn" data-act="defer-repo" data-name="${name}">Defer / Watch</button>` : ''}
-    <button class="btn" data-act="route-repo" data-name="${name}">Route action...</button>`;
+    <button class="btn" data-act="route-repo" data-name="${attr(id.split('::')[0])}">Route action...</button>`;
 }
 function deferralDetails(name) {
   const d = deferralOf(name);
@@ -240,7 +240,8 @@ ACT['defer-clear'] = el => {
   changeMarks([name], 'deferral', null, 'Cleared deferral on ' + name);
 };
 SUB['defer-save'] = form => {
-  const name = form.dataset.name, row = compareRecord(name) || deferredSignalRow(name);
+  const name = form.dataset.name;
+  const row = name.includes('::') ? subjectRecord(name) : compareRecord(name) || deferredSignalRow(name);
   const until = $('#defer-until').value || null, on_activity = $('#defer-activity').value;
   if (!until && on_activity === 'none') return toast('Choose a date or an activity trigger', null);
   const reason = normalizeNote($('#defer-reason').value);

@@ -1277,7 +1277,7 @@ def finalize_descriptions(repos):
             break
 
 
-def collect_sources(settings, settings_dir):
+def collect_sources(settings, settings_dir, signals_db_path=None):
     """Every source, read into records and notes. Used by build and by refresh."""
     warnings = []
     stats = {"pages_read": 0, "pages_skipped": 0, "lists_read": 0, "state_files_read": 0,
@@ -1291,8 +1291,12 @@ def collect_sources(settings, settings_dir):
     finalize_descriptions(repos)
     note_paths = [resolve_note_path(pattern, settings_dir) for pattern in settings["index.note_paths"]]
     build_from_notes(notes, note_paths, warnings)
-    folder = settings.get("paths.data_dir") or os.path.dirname(settings["index.db_path"])
-    sidecar = settings.get("signals.db_path") or os.path.join(folder, "repo-signals.sqlite")
+    sidecar = signals_db_path or settings.get("signals.db_path")
+    if not sidecar:
+        folder = settings.get("paths.data_dir") or os.path.join(os.path.dirname(_SCRIPT_DIR), "data")
+        sidecar = os.path.join(folder, "repo-signals.sqlite")
+        if not os.path.exists(sidecar):
+            sidecar = os.path.join(os.path.dirname(settings["index.db_path"]), "repo-signals.sqlite")
     by_repo, _ = signals.read_repo_subjects_map(sidecar)
     for key in by_repo.keys() & repos.keys():
         repos[key]["subject_text"] = " ".join(
@@ -1313,7 +1317,7 @@ SHRINK_FLOOR = 50
 REQUIRED_SOURCES = ("index.library_dir", "index.radar_lists_dir", "index.radar_state_dir")
 
 
-def run_refresh(settings, settings_dir, allow_shrink=False):
+def run_refresh(settings, settings_dir, allow_shrink=False, signals_db_path=None):
     """Bring an existing index up to date, atomically, without re-embedding what did not change.
 
     The build is always a full rebuild; this is the cheap daily step. It reads
@@ -1326,7 +1330,7 @@ def run_refresh(settings, settings_dir, allow_shrink=False):
     if not os.path.exists(db_path):
         raise IndexToolError(f"no index at {db_path}; run the build command first")
     with index_lock(db_path):
-        repos, notes, stats, warnings = collect_sources(settings, settings_dir)
+        repos, notes, stats, warnings = collect_sources(settings, settings_dir, signals_db_path=signals_db_path)
         missing = [name for name in REQUIRED_SOURCES
                    if settings.get(name) and f"{name} does not exist; skipped" in warnings]
         if missing:
@@ -1441,9 +1445,9 @@ def _has_table(conn, name):
     return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
 
 
-def run_build(settings, settings_dir):
+def run_build(settings, settings_dir, signals_db_path=None):
     """Rebuild everything. Returns a summary dict; never writes a partial index."""
-    repos, notes, stats, warnings = collect_sources(settings, settings_dir)
+    repos, notes, stats, warnings = collect_sources(settings, settings_dir, signals_db_path=signals_db_path)
 
     embedder = None
     if settings["meaning.enabled"]:
@@ -2942,14 +2946,14 @@ def one_line(note):
     return " ".join(note.split())
 
 
-def sanity_inputs(radar, display):
+def sanity_inputs(radar, display, *, strict_outcomes=False):
     path = radar.SETTINGS.get("studio.state_path") or os.path.join(radar.DATA_DIR, "studio-state.json")
     state = read_json_file(path, [])
     rows = state.get("comparisons") if isinstance(state, dict) else None
     if not isinstance(rows, list):
         rows = []
     comparisons = [row for row in rows if isinstance(row, dict) and isinstance(row.get("repos", []), list)]
-    return display.sanity_inputs(radar, comparisons)
+    return display.sanity_inputs(radar, comparisons, strict_outcomes=strict_outcomes)
 
 
 def bounded_opener(open_request):
@@ -2995,15 +2999,20 @@ def start_decomposition(idea, settings, inputs, phrases, stopwatch, clock_starte
     if settings.get("meaning.enabled"):
         context["embedder"] = open_embedder(settings)
     opener = bounded_opener(decompose.Decomposer(settings).opener)
-    pool = ThreadPoolExecutor(max_workers=1)
+    future = Future()
 
     def compute():
-        result = decompose.decompose_idea(idea, settings=settings, phrases_hint=phrases,
-                                         opener=opener, **context)
-        return result, stopwatch()
+        if not future.set_running_or_notify_cancel():
+            return
+        try:
+            result = decompose.decompose_idea(idea, settings=settings, phrases_hint=phrases,
+                                              opener=opener, **context)
+            future.set_result((result, stopwatch()))
+        except Exception as error:
+            future.set_exception(error)
 
-    future = pool.submit(compute)
-    pool.shutdown(wait=False)
+    # A trickling chunk header can outlive the deadline even after connect returns.
+    threading.Thread(target=compute, daemon=True).start()
 
     def finish():
         try:
@@ -3055,7 +3064,12 @@ def main(argv):
         return 0
     if command == "sanity-check":
         display = DisplayData(radar.SETTINGS, radar.DATA_DIR)
-        report = sanity.run_sanity_check(options["target"], **sanity_inputs(radar, display))
+        try:
+            inputs = sanity_inputs(radar, display, strict_outcomes=True)
+        except radar.OutcomesUnreadable as error:
+            print(error, file=sys.stderr)
+            return 2
+        report = sanity.run_sanity_check(options["target"], **inputs)
         print(render_json(report) if options["json"] else sanity.render_sanity_markdown(report))
         return 2 if report["state"] == "invalid" else 0
 
@@ -3082,7 +3096,8 @@ def main(argv):
     if command == "refresh":
         started = time.monotonic()
         try:
-            summary = run_refresh(settings, settings_dir, allow_shrink=options.get("allow_shrink", False))
+            summary = run_refresh(settings, settings_dir, allow_shrink=options.get("allow_shrink", False),
+                                  signals_db_path=radar.SIGNALS_DB_FILE)
         except IndexLocked as error:
             print(f"gitradar-index.py: {error}", file=sys.stderr)
             return 3
@@ -3109,7 +3124,7 @@ def main(argv):
         return 0
     if command == "build":
         started = time.monotonic()
-        summary = run_build(settings, settings_dir)
+        summary = run_build(settings, settings_dir, signals_db_path=radar.SIGNALS_DB_FILE)
         print_build_summary(summary, db_path, time.monotonic() - started, settings)
         return 0
     if command == "idea-check":

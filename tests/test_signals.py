@@ -127,7 +127,7 @@ class TransportTests(unittest.TestCase):
         body = response(b"x" * 70000)
         with patch.object(cli.urllib.request, "urlopen", return_value=body) as fetch:
             raw = api.manifest("a/pack", "abc123", "Skills/Tool A/SKILL.md")
-        self.assertEqual(len(raw), 65536)
+        self.assertEqual(len(raw), cli.subjects.MAX_MANIFEST_BYTES + 1)
         self.assertEqual(fetch.call_args.args[0].selector, "/repos/a/pack/contents/Skills/Tool%20A/SKILL.md?ref=abc123")
 
     def test_transport_only_consumes_replayable_fields_and_text(self):
@@ -193,6 +193,7 @@ class EnrichmentTests(unittest.TestCase):
         self.unavailable_paths = set()
         self.owner_created = "2020-01-01T00:00:00Z"
         self.paths = ["install.ps1"]
+        self.truncated = False
         self.topics = []
         self.calls = []
         self.opener = Mock()
@@ -261,7 +262,7 @@ class EnrichmentTests(unittest.TestCase):
                     data[alias].update(self.overview_extra)
             return response({"data": data, "errors": errors})
         if path.endswith("/git/trees/abc123?recursive=1"):
-            return response({"truncated": False, "tree": [{"type": "blob", "path": p} for p in self.paths]})
+            return response({"truncated": self.truncated, "tree": [{"type": "blob", "path": p} for p in self.paths]})
         if path.endswith("/commits?per_page=1"):
             if self.commits_error:
                 raise HTTPError(path, self.commits_error, "private", {}, None)
@@ -315,6 +316,60 @@ class EnrichmentTests(unittest.TestCase):
         self.assertEqual(cli.signals.read_subject_relations(self.db)[0]["verified"], 0)
         self.assertIsNone(self.rows()["a/pack"]["subjects_error"])
 
+    def test_truncated_tree_keeps_last_complete_subjects_and_relations(self):
+        self.publish([{"full_name": "a/pack"}])
+        self.paths = [f"skills/{name}/SKILL.md" for name in ("one", "two", "three")]
+        with patch.object(cli.GitHub, "manifest", return_value=b"Moved to https://github.com/org/new"):
+            self.invoke()
+        subjects = cli.signals.read_repo_subjects_map(self.db)[1]
+        edges = cli.signals.read_subject_relations(self.db)
+        self.assertEqual((len(subjects), len(edges)), (3, 3))
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("UPDATE repo_signals SET subjects_head_sha='previous', tree_head_sha='previous'")
+        self.truncated = True
+        self.paths = self.paths[:1]
+        self.calls.clear()
+        self.invoke()
+        self.invoke()
+        self.assertEqual(sum("/git/trees/" in path for path in self.calls), 1)
+        row = self.rows()["a/pack"]
+        self.assertEqual((row["subjects_head_sha"], row["subjects_error"]), ("previous", "tree truncated"))
+        self.assertEqual(cli.signals.read_repo_subjects_map(self.db)[1], subjects)
+        self.assertEqual(cli.signals.read_subject_relations(self.db), edges)
+
+    def test_extra_subject_fetch_refuses_a_truncated_tree_and_partial_pointers(self):
+        api = Mock()
+        api.tree.return_value = ([], {"tree_truncated": True})
+        with self.assertRaisesRegex(cli.FetchError, "tree truncated"):
+            cli.fetch_subjects(api, "a/pack", {}, None)
+        tail = b"\nMoved to https://github.com/org/important-tool-v2"
+        api.manifest.return_value = b"x" * (65545 - len(tail)) + tail
+        paths = ["skills/one/SKILL.md", "skills/two/SKILL.md"]
+        rows = cli.fetch_subjects(api, "a/pack", {"head_sha": "abc123"}, paths)
+        self.assertEqual([r["relations"] for r in rows], [[], []])
+
+    def test_enrich_top_does_not_raise_rubric_cap_but_explicit_rubric_top_does(self):
+        self.publish([{"full_name": f"a/tool{i}"} for i in range(6)])
+        settings = json.loads(self.settings.read_text())
+        settings["signals"].update(rubric_enabled=True, rubric_cap=2)
+        self.settings.write_text(json.dumps(settings))
+        with patch.object(cli.rubric, "score_batch", return_value=({}, {"errors": {}})) as score:
+            self.invoke("--top", "50")
+            self.assertEqual(len(score.call_args.args[0]), 2)
+            self.assertEqual(cli.main(["rubric", "--settings", str(self.settings), "--top", "5"]), 0)
+            self.assertEqual(len(score.call_args.args[0]), 5)
+
+    def test_skip_unreadable_and_blank_rubric_inputs_and_retry_failures_last(self):
+        with closing(cli.signals.open_writer(self.db)) as db, db:
+            for key in ("a/retry", "b/clean", "c/unavailable", "d/blank"):
+                cli.signals.upsert_family(db, key, "overview", {
+                    "description_text": " " if key == "d/blank" else "Tool",
+                    "overview_error": "not found" if key == "c/unavailable" else None})
+            cli.signals.upsert_family(db, "a/retry", "rubric", {"rubric_error": "timeout"})
+        with patch.object(cli.rubric, "score_batch", return_value=({}, {"errors": {}})) as score:
+            self.assertEqual(cli.main(["rubric", "--settings", str(self.settings)]), 0)
+            self.assertEqual(list(score.call_args.args[0]), ["b/clean", "a/retry"])
+
     def test_rubric_reads_only_eligible_pending_rows_with_anchors(self):
         self.publish([{"full_name": "a/pack"}])
         self.invoke()
@@ -343,6 +398,7 @@ class EnrichmentTests(unittest.TestCase):
         settings["signals"]["rubric_enabled"] = True
         self.settings.write_text(json.dumps(settings))
         with closing(cli.signals.open_writer(self.db)) as db, db:
+            cli.signals.upsert_family(db, "a/other", "overview", {"description_text": "Published tool"})
             cli.signals.upsert_family(db, "a/other", "rubric", {"rubric_total": 4, "rubric_pitch_sha256": "old"})
             cli.signals.upsert_family(db, "a/other", "pitch", {"readme_pitch_sha256": "new", "pitch_similarity": 0.95})
         with patch.object(cli.rubric, "score_batch", return_value=({}, {"errors": {}})) as score:

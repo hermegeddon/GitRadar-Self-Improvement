@@ -44,7 +44,18 @@ hook (specific benefit) and doubt (strongest concern), both single-line plain st
 
 def _safe_body(text):
     text = re.sub(r"\r\n?|[\v\f\x1c-\x1e\x85\u2028\u2029]", "\n", text)
-    return re.sub(r"(?m)^(?:[^\S\n]|\x00|[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff])*###", "    ###", text)
+
+    def invisible(c):
+        return (c.isspace() or unicodedata.category(c) in ("Cc", "Cf")
+                or "\ufe00" <= c <= "\ufe0f" or c in "\u034f\u180e\u2800\u3164")
+
+    def indent(line):
+        prefix, marker, rest = line.partition("###")
+        if marker and all(invisible(c) for c in prefix):
+            return "    ###" + rest
+        return line
+
+    return "\n".join(indent(line) for line in text.split("\n"))
 
 
 def _body(row):

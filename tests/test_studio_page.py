@@ -190,6 +190,30 @@ class PageTests(StudioCase):
         self.assertIsNone(self.record(key)[0])
         self.assertIn("Skills & plugins (2)", self.page("library/page/owner-repo1"))
 
+    def test_due_subject_uses_its_own_verdict_and_undo_restores_parent_metadata(self):
+        parent = "owner/repo1"
+        child = parent + "::skills/a"
+        stamp = "2026-01-01T00:00:00Z"
+        self.radar.set_verdict(parent, "irrelevant", now=stamp,
+                               meta=dict(reason_code="security_concern", head_sha="abc1234", pushed_at=stamp))
+        original = self.radar.load_outcomes()["verdict_meta"][parent]
+        self.radar.set_outcome_deferral(child, {"until": "2000-01-01"})
+        tab = self.browser.open(f"http://127.0.0.1:{self.port}/#/today?view=queue")
+        self.assertIn(child, self.browser.drawn(tab))
+        self.browser.evaluate(tab, """$('[data-act="today-sel"][data-name="owner/repo1::skills/a"]').click()""")
+        self.assertEqual(self.selected(tab), child)
+        self.press(tab, "1")
+        self.wait_js(tab, "!marking")
+        self.assertEqual(self.record(child)[0], "useful")
+        self.assertEqual(self.record(parent)[0], "irrelevant")
+
+        self.browser.evaluate(tab, "setMark('owner/repo1', 'notforme')")
+        self.wait_js(tab, "!marking && !marksOf('owner/repo1').verdict")
+        self.assertNotIn(parent, self.radar.load_outcomes()["verdict_meta"])
+        self.browser.evaluate(tab, "undoLast()")
+        self.wait_js(tab, "!marking && marksOf('owner/repo1').verdict === 'irrelevant'")
+        self.assertEqual(self.radar.load_outcomes()["verdict_meta"][parent], original)
+
     def test_check_evidence_and_gap_actions(self):
         tab, _ = self.open_queue()
         self.browser.evaluate(tab, """const current = D.ideas[0];

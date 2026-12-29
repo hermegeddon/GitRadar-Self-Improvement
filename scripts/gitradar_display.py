@@ -79,8 +79,8 @@ class DisplayData:
         self.installs = read_installs_cache(cache_path(settings, data_dir),
                                            ttl_seconds=settings.get("local_installs.ttl_seconds", 900))
 
-    def sanity_inputs(self, radar, comparisons):
-        outcomes = radar.load_outcomes()
+    def sanity_inputs(self, radar, comparisons, *, strict_outcomes=False):
+        outcomes = radar.load_outcomes_strict() if strict_outcomes else radar.load_outcomes()
         return dict(marks=radar.resolve_all_marks(outcomes),
                     verdict_meta=radar.resolve_all_verdict_meta(outcomes), signals_map=self.signals,
                     subjects_map=self.subjects_by_key, relations=self.subject_relations,

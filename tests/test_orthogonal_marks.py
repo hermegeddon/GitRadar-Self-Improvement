@@ -564,6 +564,26 @@ class ApiTests(StoreCase):
     def axes(self, answer):
         return tuple(answer["record"][axis] for axis in ("verdict", "want", "tried", "known", "note"))
 
+    def test_restore_verdict_after_clear_preserves_original_evidence(self):
+        name = "evil/tool::skills/a"
+        meta = dict(verdict="irrelevant", reason_code="security_concern", head_sha="abc1234",
+                    pushed_at=at(1), recorded_at=at(2))
+        self.radar.set_verdict(name, "irrelevant", now=at(2), meta=meta)
+        self.assertEqual(self.studio.data()["verdictMeta"][name], meta)
+        self.assertIsNone(self.post(name=name, verdict=None)[1]["verdict_meta"])
+        for bad in (None, [], {}, dict(meta, head_sha=[]), dict(meta, verdict="useful"),
+                    dict(meta, verdict=[]), dict(meta, recorded_at="bad"), dict(meta, extra="bad")):
+            self.assertEqual(self.post(name=name, verdict="notforme", verdict_meta=bad)[0], 400)
+        for change in (dict(verdict=None), dict(note="other"), dict(verdict="notforme", reason_code="maturity")):
+            self.assertEqual(self.post(name=name, verdict_meta=meta, **change)[0], 400)
+        status, restored = self.post(name=name, verdict="notforme", verdict_meta=meta)
+        self.assertEqual((status, restored["verdict_meta"], restored["record"]["verdict_at"]), (200, meta, at(2)))
+        self.assertEqual(self.radar.load_outcomes_strict()["verdict_meta"][name], meta)
+        changed = self.post(name=name, verdict="notforme", reason_code="maturity")[1]["verdict_meta"]
+        self.assertEqual((changed["reason_code"], changed["head_sha"]), ("maturity", "abc1234"))
+        flipped = self.post(name=name, verdict="useful")[1]["verdict_meta"]
+        self.assertIsNone(flipped["reason_code"])
+
     def test_each_kind_of_change_touches_its_own_axis(self):
         steps = [({"verdict": "useful"}, ("useful", False, False, False, "")),
                  ({"toggle": "want", "value": True}, ("useful", True, False, False, "")),

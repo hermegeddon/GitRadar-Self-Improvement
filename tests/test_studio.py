@@ -144,7 +144,7 @@ class DataTests(StudioCase):
             ])
             db.commit()
         self.radar.set_outcome_note("note/only", "Keep for later")
-        for name in ("c/new", "a/old"):
+        for name in ("c/new", "a/old", "c/new::skills/a", "a/old::skills/a"):
             with self.subTest(name=name):
                 self.radar.set_outcome_deferral(name, {})
                 data = self.studio.data()
@@ -883,6 +883,20 @@ class ServerTests(StudioCase):
         write(os.path.join(self.library, "p.md"), "---\nsummary_source: metadata\n---\n## Research \u2014 today\n")
         page = self.module.parse_page(self.library, "p.md")
         self.assertEqual((page["summary_source"], page["has_research"]), ("metadata", True))
+
+    def test_sanity_refuses_damaged_outcomes(self):
+        Path(self.radar.OUTCOMES_FILE).write_text('{"events":')
+        status, body = self.call("GET", "/api/sanity?target=owner/repo1", headers={"X-GitRadar-Studio": "tok"})
+        self.assertEqual(status, 500)
+        self.assertIn("marks file can't be read", body)
+
+    def test_sanity_and_deferral_private_fields_stay_out_of_agent_context(self):
+        report = {"exact_match": {"reason_code": "secret", "verdict_meta": {"head_sha": "secret"}}}
+        payload = {"sanity": report, "verdictMeta": {"owner/repo1": "secret"},
+                   "deferral": {"reason": "secret", "until": "2026-01-01"}, "decomposition": {"reason": "kept"}}
+        self.assertEqual(self.module.without_notes(payload),
+                         {"sanity": {"exact_match": {}}, "deferral": {"until": "2026-01-01"},
+                          "decomposition": {"reason": "kept"}})
 
     def test_subject_metadata_and_private_sanity(self):
         from contextlib import closing

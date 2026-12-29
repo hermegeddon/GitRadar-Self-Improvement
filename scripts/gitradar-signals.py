@@ -324,7 +324,7 @@ class GitHub:
                     if response.status == 204:
                         return 204, fields, None
                     if raw == "manifest":
-                        return response.status, fields, response.read(subjects.MAX_MANIFEST_BYTES)
+                        return response.status, fields, response.read(subjects.MAX_MANIFEST_BYTES + 1)
                     body = response.read()
                     value = raw_text(body, fields) if raw else json.loads(body)
                     return response.status, fields, value
@@ -627,13 +627,15 @@ def finish_lineage(name, changes, old, data, history, pitch, candidates, now, *,
 
 def fetch_subjects(api, name, overview, paths):
     if paths is None:
-        paths, _ = api.tree(name, overview)
+        paths, tree_stats = api.tree(name, overview)
+        if tree_stats.get("tree_truncated"):
+            raise FetchError("tree truncated")
     stubs = subjects.discover_tree_subjects(name, paths)
     by_path = {stub["manifest_path"]: stub for stub in stubs}
     result = []
     for path in subjects.fetch_subject_paths_for_repo(stubs):
         body = api.manifest(name, overview["head_sha"], path)
-        text = body[:subjects.MAX_MANIFEST_BYTES].decode("utf-8", "replace")
+        text = body[:subjects.MAX_MANIFEST_BYTES + 1].decode("utf-8", "replace")
         result.append(subjects.parse_subject_manifest(by_path[path], text))
     return result
 
@@ -713,6 +715,8 @@ def enrich(db, api, targets, previous, settings, stack, now, generation, snapsho
                     try:
                         if tree.get("tree_error"):
                             raise FetchError("tree unavailable")
+                        if tree.get("tree_truncated", old.get("tree_truncated")):
+                            raise FetchError("tree truncated")
                         discovered = fetch_subjects(api, name, changes["overview"], paths)
                     except (FetchError, OSError, HTTPException, ValueError, TypeError, KeyError) as exc:
                         changes["subjects"] = {"subjects_error": str(exc) if isinstance(exc, FetchError)
@@ -760,7 +764,7 @@ def enrich(db, api, targets, previous, settings, stack, now, generation, snapsho
 
 def run_rubric(radar, args):
     settings = radar.SETTINGS
-    cap = args.top if args.top is not None else settings["signals.rubric_cap"]
+    cap = args.top if args.command == "rubric" and args.top is not None else settings["signals.rubric_cap"]
     if args.dry_run:
         print(f"Dry run, up to {cap} rubric scores.")
         return 0
@@ -768,12 +772,14 @@ def run_rubric(radar, args):
     marks = radar.resolve_all_marks(radar.load_outcomes())
     evidence = sanity.make_evidence(marks, rows)
     eligible = {key: row for key, row in rows.items()
-                if sanity.is_eligible_positive(key, evidence=evidence)}
+                if not row.get("overview_error") and rubric._body(row).strip()
+                and sanity.is_eligible_positive(key, evidence=evidence)}
     scored_before = {key: row for key, row in eligible.items() if row["rubric_total"] is not None}
     unmarked_keys = {key for key in scored_before if evidence.match(key) not in marks}
     pending = [key for key, row in eligible.items()
                if key not in scored_before or row["rubric_pitch_sha256"] != row["readme_pitch_sha256"]]
-    candidates = {key: eligible[key] for key in sorted(pending)[:cap]}
+    pending.sort(key=lambda key: (bool(eligible[key].get("rubric_error")), key))
+    candidates = {key: eligible[key] for key in pending[:cap]}
     if not candidates:
         print("No pending rubric scores.")
         return 0

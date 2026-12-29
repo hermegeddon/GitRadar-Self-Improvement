@@ -12,17 +12,18 @@ const history = {
 };
 const record = (name, marks) => ({name, verdict: null, want: false, tried: false, known: false, note: '', deferral: null, at: '', ...marks});
 // With an api, changes are really sent to it; without one, saving does nothing.
-function app(finds = history, {api, marks = {}, library = [], renamedAliases = {}, deferredSignals = {}} = {}) {
+function app(finds = history, {api, marks = {}, verdictMeta = {}, library = [], renamedAliases = {}, deferredSignals = {}} = {}) {
   const window = {GR_ICONS: {}, addEventListener() {}, GR_DATA: {finds, today: latest, runs: [{}],
     refreshes: [], duplicates: [], score: {}, interests: [], ideas: [], library: [], libraryTotal: 0,
     settings: {sources: [], demandSources: [], learning: {}}}};
   window.GR_DATA.library = library;
+  window.GR_DATA.verdictMeta = verdictMeta;
   window.GR_DATA.deferredSignals = deferredSignals;
   window.GR_DATA.renamedAliases = renamedAliases;
   window.GR_DATA.marks = Object.fromEntries(Object.entries(marks).map(([name, m]) => [name, record(name, m)]));
   const toasts = [];
   const ctx = vm.createContext({window, URLSearchParams, stubApi: api, toasts, document: {addEventListener() {}, querySelector() {return null;}}});
-  for (const file of ['00-util', '01-store', '02-shell', '03-layers', '04-agent', '09-signals', '10-home', '11-today', '12-ideas', '13-library', '14-search-collections', '15-interests-activity-settings']) {
+  for (const file of ['00-util', '01-store', '02-shell', '03-layers', '04-agent', '05-check', '09-signals', '10-home', '11-today', '12-ideas', '13-library', '14-search-collections', '15-interests-activity-settings']) {
     vm.runInContext(fs.readFileSync(path.join(__dirname, '../studio/web/js', file + '.js'), 'utf8'), ctx);
   }
   return vm.runInContext(`
@@ -60,7 +61,7 @@ function app(finds = history, {api, marks = {}, library = [], renamedAliases = {
       UNDO, evName, ideaMap, mapOpen, addSpike, compareRecord, markedOrWatchedRepo, deferredRows, deferralOf,
       repo, repoHref, repoItemKey, findPage, addLibraryPage, inCollections, collectionPage, searchAll, SEARCH_UI, LIB_UI,
       openCompare, openCollectPicker, agentActs, peekHtml, ACT, CHG, INP, S, placeCount, VIEWS,
-      window, effectiveEffects, setEffects, arrangement, queueCount})`, ctx);
+      window, effectiveEffects, setEffects, arrangement, queueCount, sanityReportHtml})`, ctx);
 }
 const names = a => Array.from(a.html.matchAll(/data-act="today-sel" data-name="([^"]+)/g), m => m[1]);
 {
@@ -738,6 +739,60 @@ const five = {[latest]: ['a/1', 'b/2', 'c/3', 'd/4', 'e/5'].map((name, i) => row
   assert.equal(a.toasts.length, count);
 }
 
+{
+  const parent = 'org/pack', child = parent + '::skills/a';
+  const finds = {[latest]: [{...row(parent), description: 'Parent description',
+    subjects: [{subject_key: child, description: 'Specific child'}]}]};
+  const marks = {[parent]: {verdict: 'irrelevant'}, [child]: {deferral: {until: first}}};
+  const page = app(finds, {marks});
+  page.open('view=deferred');
+  assert.deepEqual(names(page), [child]);
+  assert.match(page.html, /data-act="mark" data-m="useful" data-name="org\/pack::skills\/a"/);
+  for (const act of ['route-repo', 'add-idea', 'collect-repo']) {
+    assert.ok(page.html.includes('data-act="' + act + '" data-name="org/pack"'));
+  }
+  for (const act of ['defer-repo', 'ask-repo']) {
+    assert.ok(page.html.includes('data-act="' + act + '" data-name="' + child + '"'));
+  }
+  assert.equal(page.repoHref(child), '#/library/repo/org/pack');
+  assert.match(page.peekHtml(child), /Specific child/);
+  const scope = {kind: 'repo', id: child};
+  const context = page.agentContext(scope).repo;
+  assert.equal(context.name, child);
+  assert.equal(context.description, 'Specific child');
+  assert.equal(context.deferral.state, 'due');
+  assert.deepEqual(Array.from(page.agentActs(scope), action => action.arg), [child, parent, parent]);
+  assert.equal(page.queueCount(), 1);
+  page.open('view=queue');
+  assert.deepEqual(names(page), [child]);
+  page.key('1');
+  assert.equal(page.marks(child).verdict, 'useful');
+  assert.equal(page.marks(parent).verdict, 'irrelevant');
+  assert.equal(page.repo(parent).description, 'Parent description');
+  assert.equal(page.queueCount(), 0);
+
+  const wanted = app(finds, {marks: {[parent]: {want: true}, [child]: {verdict: 'irrelevant'},
+    'org/pack::skills/b': {verdict: 'useful'}}});
+  wanted.open('view=want');
+  assert.deepEqual(names(wanted), [parent]);
+  const childOnly = app(finds, {marks: {[child]: {want: true}}});
+  childOnly.open('view=want');
+  assert.deepEqual(names(childOnly), [child]);
+
+  const unlisted = app({}, {marks: {[child]: {deferral: {on_activity: 'any_push', updated_at: first}}},
+    deferredSignals: {[parent]: {signal_pushed_at: latest}}});
+  assert.equal(unlisted.deferralOf(child).state, 'due');
+  unlisted.open('view=queue');
+  assert.deepEqual(names(unlisted), [child]);
+
+  const html = page.sanityReportHtml({exact_match: {relation_type: '<relation>', install_status: '<install>',
+    caution_flags: ['<flag>'], stale_reason: '<reason>', stale_recheck_suggested: true}});
+  for (const field of ['relation', 'install', 'flag', 'reason']) {
+    assert.ok(html.includes('&lt;' + field + '&gt;'));
+    assert.ok(!html.includes('<' + field + '>'));
+  }
+}
+
 // A save that fails puts back the mark and the row it was made on, and nothing else.
 (async () => {
   const settle = () => new Promise(resolve => setImmediate(resolve));
@@ -1092,6 +1147,36 @@ const five = {[latest]: ['a/1', 'b/2', 'c/3', 'd/4', 'e/5'].map((name, i) => row
     await restoring.refuseTwice([
       ['new/tool', 'n1'], ['old/tool', ''], ['old/tool', 'x'], ['old/tool', 'x'],
     ], {'old/tool': '', 'new/tool': 'n1'});
+  }
+
+  for (const renamed of [false, true]) {
+    const key = 'new/pack::skills/a', owner = renamed ? 'old/pack::skills/a' : key;
+    const meta = {verdict: 'irrelevant', reason_code: 'security_concern', head_sha: 'abcdef1',
+      pushed_at: '2026-01-01T00:00:00Z', recorded_at: '2026-02-01T00:00:00Z'};
+    const writes = [];
+    const page = app({[latest]: [row('new/pack')]}, {
+      marks: {[owner]: {verdict: 'irrelevant'}}, verdictMeta: {[owner]: meta},
+      renamedAliases: {'new/pack': ['old/pack']},
+      async api(method, path, body) {
+        writes.push({...body});
+        const verdict = body.verdict === 'notforme' ? 'irrelevant' : body.verdict;
+        return {record: record(body.name, {verdict}), verdict_meta: body.verdict_meta || null, summary: {}};
+      },
+    });
+    page.open('view=all');
+    assert.equal(page.marks(key).verdict, 'irrelevant');
+    assert.equal(page.marks('new/pack').verdict, null);
+    page.changeMarks([key], 'verdict', renamed ? 'useful' : null, 'Change child verdict');
+    await settle();
+    page.undoLast();
+    await settle();
+    const expected = [{name: owner, verdict: null}, {name: owner, verdict: 'notforme', verdict_meta: meta}];
+    if (renamed) {
+      expected.unshift({name: key, verdict: 'useful'});
+      expected.push({name: key, verdict: null});
+    }
+    assert.deepEqual(writes, expected);
+    assert.equal(page.marks(key).verdict, 'irrelevant');
   }
 
   // Undo must restore the original before clearing the only saved replacement.

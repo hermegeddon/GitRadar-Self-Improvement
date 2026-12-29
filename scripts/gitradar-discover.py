@@ -2177,13 +2177,25 @@ def resolve_verdict_meta(outcomes, finding):
 
 def _update_verdict_meta(data, ident, verdict, meta, stamp):
     entries = data.get("verdict_meta", {})
-    if verdict is None or meta is None:
-        if verdict is None or entries.get(ident, {}).get("verdict") != verdict:
+    previous = entries.get(ident)
+    if verdict is None:
+        entries.pop(ident, None)
+        return
+    if meta is None:
+        if previous and previous["verdict"] != verdict:
             entries.pop(ident, None)
         return
     if not isinstance(meta, dict):
         raise ValueError("verdict metadata must be an object")
     entry = {"recorded_at": stamp, **meta, "verdict": verdict}
+    if previous and previous["verdict"] == verdict:
+        # A repeated mark with a note should keep the original evidence, even after a push.
+        repeat = meta.get("reason_code") is None and "recorded_at" not in meta
+        for field in ("reason_code", "head_sha", "pushed_at"):
+            if field in previous and (repeat or entry.get(field) is None):
+                entry[field] = previous[field]
+        if repeat:
+            entry["recorded_at"] = previous["recorded_at"]
     if not _valid_verdict_meta(ident, entry):
         raise ValueError("invalid verdict metadata")
     data.setdefault("verdict_meta", {})[ident] = entry

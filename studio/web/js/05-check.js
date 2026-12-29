@@ -79,6 +79,7 @@ function sanityReportHtml(report) {
     ['Related', report.related_matches], ['Adopted alternative', report.adopted_alternatives]];
   const detail = row => [row.finding, row.verdict, row.reason_code, row.note, row.description,
     row.age_days != null ? row.age_days + ' days ago' : '', row.head_sha, row.lineage_kind,
+    row.relation_type, row.install_status, ...(row.caution_flags || []), row.stale_reason,
     row.is_archived ? 'Archived' : '', row.stale_recheck_suggested ? 'Recheck suggested' : '', row.source, row.via]
     .filter(Boolean).map(esc).join(' · ');
   return `<p><strong>${esc(report.normalized_key || report.target)}</strong> — ${esc(report.state)}</p>

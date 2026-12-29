@@ -426,6 +426,49 @@ A prose paragraph that follows a glued closing header.
 """
 
 
+class DecompositionDeadlineTests(IndexScriptCase):
+    def test_trickling_chunk_header_cannot_hold_the_process_open(self):
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        started = threading.Event()
+        stop = threading.Event()
+
+        class Drip(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response_only(200)
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                started.set()
+                with contextlib.suppress(OSError):
+                    while not stop.wait(0.05):
+                        self.wfile.write(b"0")
+
+        folder = self.make_folder("drip-")
+        with ThreadingHTTPServer(("127.0.0.1", 0), Drip) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            code = """
+import json, runpy, sys, time
+start = runpy.run_path(sys.argv[1])['start_decomposition']
+start.__globals__['DECOMPOSE_DEADLINE'] = 0.6
+settings = {'decompose.enabled': True, 'decompose.endpoint': sys.argv[2]}
+inputs = dict(marks={}, signals_map={}, installs={}, index_db_path='missing.sqlite')
+finish = start('Parse logs and report changes', settings, inputs, [], time.monotonic, time.monotonic())
+print(json.dumps(finish()[0]))
+"""
+            try:
+                endpoint = f"http://127.0.0.1:{server.server_port}/"
+                result = subprocess.run([sys.executable, "-c", code, str(ROOT / INDEX), endpoint],
+                                        cwd=folder, capture_output=True, text=True, timeout=5)
+            finally:
+                stop.set()
+                server.shutdown()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(started.is_set())
+        self.assertEqual(json.loads(result.stdout)["reason"], "decompose timeout")
+
+
 class DeferralCommandTests(IndexScriptCase):
     def setUp(self):
         folder = self.make_folder("watch-")
@@ -439,6 +482,31 @@ class DeferralCommandTests(IndexScriptCase):
         result = self.run_index(*args, "--settings", self.settings)
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout
+
+    def test_repeated_rejection_with_note_keeps_security_reason_and_original_readings(self):
+        key = "evil/tool"
+        path = Path(self.settings).parent / "repo-signals.sqlite"
+        with contextlib.closing(sqlite3.connect(path)) as db:
+            db.executescript("""ALTER TABLE repo_signals ADD COLUMN head_sha TEXT;
+                UPDATE repo_signals SET repo_norm='evil/tool', head_sha='abcdef123', pushed_at='2026-01-01T00:00:00Z';""")
+        self.command("mark", key, "not-useful", "--reason-code", "security_concern")
+        with contextlib.closing(sqlite3.connect(path)) as db:
+            db.executescript("UPDATE repo_signals SET head_sha='123abcdef', pushed_at='2026-02-01T00:00:00Z';")
+        self.command("mark", key, "not-useful", "--note", "still bad")
+        report = json.loads(self.command("sanity-check", key, "--json"))
+        self.assertFalse(report["stale_recheck_suggested"])
+        exact = report["exact_match"]
+        self.assertEqual((exact["note"], exact["reason_code"], exact["head_sha"]),
+                         ("still bad", "security_concern", "abcdef123"))
+        meta = json.loads(path.with_name("outcomes.json").read_text())["verdict_meta"][key]
+        self.assertEqual(meta["pushed_at"], "2026-01-01T00:00:00Z")
+
+    def test_sanity_refuses_truncated_marks(self):
+        (Path(self.settings).parent / "outcomes.json").write_text('{"events":')
+        result = self.run_index("sanity-check", "evil/tool", "--json", "--settings", self.settings)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("cannot be read", result.stderr)
+        self.assertFalse(result.stdout)
 
     def test_subject_mark_sanity_and_watch_use_parent_readings(self):
         key = "owner/tool::skills/demo"
@@ -513,6 +581,25 @@ class LibraryIndexTests(IndexScriptCase):
         for name, text in pages:
             self.write(library, name, text)
         return folder
+
+    def test_subjects_in_default_data_folder_with_separate_index(self):
+        folder = Path(self.build_library([("widget.md", PAGE_WIDGET)]))
+        shutil.copytree(ROOT / "scripts", folder / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
+        for subdir in ("lists", "state", "data", "search"):
+            (folder / subdir).mkdir()
+        index = folder / "search" / "index.sqlite"
+        settings = self.index_settings(str(folder), db_path=str(index))
+        core = load_module("subject_storage", "scripts/gitradar_signals_core.py")
+        with contextlib.closing(core.open_writer(folder / "data" / "repo-signals.sqlite")) as db, db:
+            core.replace_repo_subjects(db, "acme/widget-maker", "head", [
+                dict(subdir="tools", kind="skill", manifest_path="tools/SKILL.md", description="lookupword")], "now")
+        for action in ("build", "refresh"):
+            result = subprocess.run([sys.executable, str(folder / INDEX), action, "--settings", settings],
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with contextlib.closing(sqlite3.connect(index)) as db:
+                rows = db.execute("SELECT kind FROM items_fts WHERE items_fts MATCH 'lookupword'").fetchall()
+                self.assertEqual(rows, [("repo",)])
 
     def test_subject_text_refresh_and_curated_relation(self):
         folder = self.build_library([("widget.md", PAGE_WIDGET)])

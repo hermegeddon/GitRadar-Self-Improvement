@@ -10,10 +10,11 @@ function changeMarks(names, axis, value, label) {
   const selected = TODAY_UI.sel;
   let successor;
   const backToRow = c => { if (c.name === selected && TODAY_UI.sel === successor) TODAY_UI.sel = selected; };
+  const priorMeta = key => RESTORE_VERDICT_META.get(key) || SYNCED_VERDICT_META[key];
   function restoreAliases(aliases, onFail) {
-    for (const {alias, name, before, revision} of aliases) {
+    for (const {alias, name, before, revision, metaBefore} of aliases) {
       if (AXIS_REV.get(alias + '|' + axis) === revision && sameAxisValue(axis, axisOf(S.marks, alias, axis), BLANK_MARKS[axis])) {
-        setLocalAxis(alias, axis, before, {name}, onFail);
+        setLocalAxis(alias, axis, before, {name}, onFail, metaBefore);
       }
     }
   }
@@ -22,27 +23,29 @@ function changeMarks(names, axis, value, label) {
     changes.forEach(c => {
       // Undo restores each value under the name that owned it before the edit.
       c.ownBefore = axisOf(S.marks, c.key, axis);
+      c.metaBefore = priorMeta(c.key);
       c.aliases = [];
       const saved = axisOf(SYNCED_MARKS, c.key, axis);
       const deferredAliases = [];
       c.saved = saved;
       c.deferredAliases = deferredAliases;
       if (sameAxisValue(axis, value, BLANK_MARKS[axis]) || ['verdict', 'note', 'deferral'].includes(axis)) {
-        for (const alias of D.renamedAliases?.[c.key] || []) {
+        for (const alias of keyAliases(c.key)) {
           const before = axisOf(S.marks, alias, axis);
           if (sameAxisValue(axis, before, BLANK_MARKS[axis])) {
             // A pending edit may already have cleared this alias locally. Only a failed save
             // needs to recover that value. Undo belongs to the edit that cleared it.
             const original = axisOf(SYNCED_MARKS, alias, axis);
             if (!sameAxisValue(axis, c.ownBefore, saved) && !sameAxisValue(axis, original, BLANK_MARKS[axis])) {
-              deferredAliases.push({alias, name: SYNCED_MARKS[alias].name || alias, before: original,
+              deferredAliases.push({alias, metaBefore: SYNCED_VERDICT_META[alias], name: SYNCED_MARKS[alias].name || alias, before: original,
                 revision: AXIS_REV.get(alias + '|' + axis)});
             }
             continue;
           }
           const name = S.marks[alias]?.name || alias;
+          const metaBefore = priorMeta(alias);
           const revision = setLocalAxis(alias, axis, BLANK_MARKS[axis], {name});
-          c.aliases.push({alias, name, before, revision});
+          c.aliases.push({alias, name, before, revision, metaBefore});
         }
       }
       c.revision = setLocalAxis(c.key, axis, value, {name: c.name, ...stamp}, unsaved => {
@@ -61,7 +64,7 @@ function changeMarks(names, axis, value, label) {
       c.revision = setLocalAxis(c.key, axis, c.ownBefore, {name: c.name}, () => {
         // Undo can reinstate an earlier edit that was still waiting for its first save.
         if (sameAxisValue(axis, axisOf(SYNCED_MARKS, c.key, axis), c.saved)) restoreAliases(c.deferredAliases);
-      });
+      }, c.metaBefore);
       restoreAliases(c.aliases, () => {
         // A refused restore must cancel the pending clear without undoing a newer edit.
         const savedNow = axisOf(SYNCED_MARKS, c.key, axis);
@@ -155,17 +158,14 @@ function queueCount() {
   return count + dueOutsideHistory().filter(r => !isQuarantined(r)).length;
 }
 const discoveryKeys = new Set(discoveryHistory.map(f => repoKey(f.full_name)));
-const aliasToCanonical = new Map();
-for (const [name, aliases] of Object.entries(D.renamedAliases || {})) {
-  for (const alias of aliases) aliasToCanonical.set(alias, name);
-}
 /* Everything wanted, including repos marked from the library or the command line that no scan listed. */
 function wantedRows(withTried) {
   const elsewhere = new Map();
   for (const key of Object.keys(S.marks)) {
-    const name = aliasToCanonical.get(key) || key;
+    const name = canonicalMarkKey(key);
     if (discoveryKeys.has(name) || elsewhere.has(name)) continue;
-    elsewhere.set(name, repo(name) || {full_name: S.marks[name]?.name || name});
+    elsewhere.set(name, name.includes('::') ? subjectRecord(name) :
+      compareRecord(name) || {full_name: S.marks[name]?.name || name});
   }
   return discoveryHistory.concat([...elsewhere.values()]).filter(f => {
     const m = marksOf(f.full_name);
@@ -176,11 +176,13 @@ function deferredRows(withSettled) {
   const rows = new Map();
   for (const [key, mark] of Object.entries(S.marks)) {
     if (!mark.deferral) continue;
-    const name = aliasToCanonical.get(key) || key;
+    const name = canonicalMarkKey(key);
+    if (rows.has(name)) continue;
     const current = marksOf(name);
     if (!withSettled && (current.verdict || current.known)) continue;
-    const row = compareRecord(name) || {full_name: name, ...deferredSignalRow(name, name)};
-    rows.set(name, {...row, first: firstSeen.get(name), watch: deferralOf(name)});
+    const row = name.includes('::') ? subjectRecord(name) :
+      compareRecord(name) || {full_name: name, ...deferredSignalRow(name, name)};
+    rows.set(name, {...row, first: firstSeen.get(repoBaseKey(name)), watch: deferralOf(name)});
   }
   return [...rows.values()].sort((a, b) => (b.watch.state === 'due') - (a.watch.state === 'due')
     || (a.watch.until || '9999-12-31').localeCompare(b.watch.until || '9999-12-31'));
@@ -315,8 +317,8 @@ function stackPoints(f) {
 }
 function findPane(row, total) {
   if (!row) return '<p class="muted">Pick a find on the left.</p>';
-  const name = row.full_name;
-  const f = {...repo(name), ...row};
+  const name = row.full_name, base = name.split('::')[0];
+  const f = {...repo(base), ...row};
   const text = repoText(f);
   const hits = interestHits(text); const ideas = ideaMatches(text); const slug = mainSlug(f);
   const key = canonicalCompareKey(name);
@@ -332,11 +334,11 @@ function findPane(row, total) {
     ${deferralDetails(name)}${savedTradeoffs(name)}
     <div class="actions" style="margin-bottom:20px">
       ${routeButtons(name, true)}
-      <button class="btn" data-act="add-idea" data-name="${attr(name)}">${icon('ideas')}Add to idea</button>
-      <button class="btn" data-act="collect-repo" data-name="${attr(name)}">${icon('folderplus')}Add to collection</button>
+      <button class="btn" data-act="add-idea" data-name="${attr(base)}">${icon('ideas')}Add to idea</button>
+      <button class="btn" data-act="collect-repo" data-name="${attr(base)}">${icon('folderplus')}Add to collection</button>
       <button class="btn" data-act="ask-repo" data-name="${attr(name)}">${icon('agent')}Ask agent</button>
       ${slug ? `<a class="btn ghost" href="#/library/page/${encodeURIComponent(slug)}">${icon('library')}Open library page</a>` : ''}
-      <a class="btn ghost" href="${attr(f.url || 'https://github.com/' + name)}" target="_blank" rel="noopener">${icon('external')}Open on GitHub</a></div>
+      <a class="btn ghost" href="${attr(f.url || 'https://github.com/' + base)}" target="_blank" rel="noopener">${icon('external')}Open on GitHub</a></div>
     <section class="section"><h2 style="margin-bottom:6px">Why GitRadar picked it</h2>
       ${f.why ? `<p class="prose" style="margin:0 0 6px">${esc(f.why)}</p>` : ''}
       <p class="ink2" style="margin:0">${hits.length ? `It matches ${hits.length === 1 ? 'your interest' : hits.length + ' of your interests'}: ${hits.map(i => `<a href="#/interests/${encodeURIComponent(i.word)}">${esc(i.word)}</a>`).join(', ')}.` : 'It matches none of your interest words directly.'}</p>

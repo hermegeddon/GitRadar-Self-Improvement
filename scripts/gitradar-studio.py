@@ -1009,8 +1009,9 @@ class Studio:
                   "reasons": {}, "bands": {"high": radar_settings.get("scoring.bands.high"),
                                             "extract": radar_settings.get("scoring.bands.extract")}}
         score = read_score(self.score_path)
-        marks = self.marks()
-        watched = {key for key, mark in marks.items() if mark.get("deferral")}
+        outcomes = self.radar.load_outcomes()
+        marks = self.radar.resolve_all_marks(outcomes)
+        watched = {key.partition("::")[0] for key, mark in marks.items() if mark.get("deferral")}
         for name, old in aliases.items():
             if name in watched or watched.intersection(old):
                 watched.add(name)
@@ -1029,6 +1030,7 @@ class Studio:
                 "duplicates": library["duplicates"], "ideas": ideas, "check": check,
                 "interests": interests, "settings": config, "score": score, "todayListed": len(listed_texts),
                 "realMarks": self.mark_summary(), "marks": marks,
+                "verdictMeta": self.radar.resolve_all_verdict_meta(outcomes),
                 "deferredSignals": {key: display.fields(key) for key in sorted(watched)},
                 "actions": actions, "comparisons": comparisons,
                 "renamedAliases": aliases,
@@ -1376,7 +1378,11 @@ class Studio:
         display = DisplayData(self.radar_settings() or self.settings, self.data_dir)
         comparisons = [row for row in self.state().get("comparisons", [])
                        if _valid_studio_row("comparisons", row)]
-        return sanity.run_sanity_check(target, **display.sanity_inputs(self.radar, comparisons))
+        try:
+            inputs = display.sanity_inputs(self.radar, comparisons, strict_outcomes=True)
+        except self.radar.OutcomesUnreadable:
+            raise StudioError(500, "GitRadar's marks file can't be read") from None
+        return sanity.run_sanity_check(target, **inputs)
 
     def change_mark(self, body):
         """One change to one repo: its verdict, one toggle, its note, or an older page's {mark, undo}."""
@@ -1387,6 +1393,8 @@ class Studio:
         if len(kinds) != 1:
             raise StudioError(400, "send exactly one of verdict, toggle, note, deferral or mark")
         kind = kinds[0]
+        if "verdict_meta" in body and (kind != "verdict" or "reason_code" in body):
+            raise StudioError(400, "verdict_meta can only restore a verdict")
         reason = body.get("reason_code")
         if reason is not None and (kind not in ("verdict", "mark") or
                                    not _is_one_of(body.get(kind), VERDICT_TO_STATE) or
@@ -1400,6 +1408,13 @@ class Studio:
             verdict = body["verdict"]
             if verdict is not None and not _is_one_of(verdict, VERDICT_TO_STATE):
                 raise StudioError(400, f"unknown verdict {verdict!r}")
+            if "verdict_meta" in body:
+                meta = body["verdict_meta"]
+                if (not verdict or not isinstance(meta, dict) or meta.get("verdict") != VERDICT_TO_STATE[verdict]
+                        or not self.radar._valid_verdict_meta(name.lower(), meta)):
+                    raise StudioError(400, "invalid verdict metadata")
+                return self._write_marks(self.radar.set_verdict, name, meta["verdict"],
+                                         now=meta["recorded_at"], meta=meta)
             return self._set_verdict(name, verdict, reason)
         if kind == "toggle":
             toggle, value = body["toggle"], body.get("value")
@@ -1462,7 +1477,8 @@ class Studio:
         except self.radar.OutcomesUnreadable:
             raise StudioError(500, "GitRadar's marks file can't be read, so nothing was changed") from None
         summary = self.mark_summary()
-        return {"name": name, "record": record, "summary": summary, "marks": summary}
+        meta = self.radar.resolve_verdict_meta(self.radar.load_outcomes(), name)
+        return {"name": name, "record": record, "summary": summary, "marks": summary, "verdict_meta": meta}
 
 
 def _is_one_of(value, names):
@@ -1585,12 +1601,15 @@ PRIVATE_PATH = re.compile(
 def without_notes(value):
     """Strip private notes and filesystem locations from nested agent context."""
     if isinstance(value, dict):
-        private = {"verdict_meta", "note", "notes", "roots", "local_installs", "path", "paths"}
+        private = {"verdict_meta", "verdictmeta", "reason_code", "note", "notes", "roots",
+                   "local_installs", "path", "paths"}
         result = {}
         for key, item in value.items():
             field = key.lower().split(".")[-1] if isinstance(key, str) else ""
             if field in private or field.endswith(("_path", "_dir")):
                 continue
+            if field == "deferral" and isinstance(item, dict):
+                item = {k: v for k, v in item.items() if k != "reason"}
             result[without_notes(key)] = without_notes(item)
         return result
     if isinstance(value, list):
