@@ -193,7 +193,8 @@ class PageTests(StudioCase):
     def test_check_evidence_and_gap_actions(self):
         tab, _ = self.open_queue()
         self.browser.evaluate(tab, """const current = D.ideas[0];
-            D.check = {ideaId:current.id, lanes:[], asking:{people:0}, searched:{}, evidence:[],
+            D.check = {ideaId:current.id, idea:current.title, date:'2026-12-11', found:{exists:0},
+              lanes:[], asking:{people:0}, searched:{}, evidence:[],
               decomposition:{sub_capabilities:[{title:'Parse', status:'covered', matches:[{full_name:'sample/parser'}]}],
                 uncovered_gaps:[{title:'New step'}, {title:'new step'}, {title:'Ignore',reason:'Index unavailable'}]}};
             location.hash = '#/ideas/' + current.id + '/evidence'""")
