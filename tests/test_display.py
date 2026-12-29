@@ -205,7 +205,7 @@ class IndexDisplayTests(LearnCase):
                                         "memory", "--settings", self.settings])
 
     def test_decomposition_timeout_still_matches_eligible_holdings(self):
-        self.repos(["owner/repo1"])
+        self.repos(["owner/repo1"], sources=json.dumps(["library"]))
         with patch.object(self.module, "DECOMPOSE_DEADLINE", 0):
             answer, _ = self.answer("memory store", extra=["--decompose"])
         result = answer["decomposition"]
@@ -214,7 +214,7 @@ class IndexDisplayTests(LearnCase):
                             for cap in result["sub_capabilities"] for m in cap["matches"]))
 
     def test_sanity_precedes_learning_and_optional_decomposition(self):
-        self.repos(["owner/repo1", "owner/repo2"])
+        self.repos(["owner/repo1", "owner/repo2"], sources=json.dumps(["library"]))
         self.radar().set_verdict("owner/repo1", "irrelevant")
         with patch.dict(sys.modules, {"gitradar_decompose": None}):
             plain, _ = self.answer("memory")
