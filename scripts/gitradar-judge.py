@@ -160,7 +160,7 @@ class Judge:
             if scores is not None:
                 if anchor:
                     probability = scores.pop(anchor["full_name"])
-                    if _shifted(probability, 0.05, self.drift_threshold):
+                    if Decimal(str(probability)) - Decimal("0.05") >= Decimal(str(self.drift_threshold)):
                         drifting.update(scores)
                         drift_count += 1
                 results.update(scores)

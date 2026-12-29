@@ -327,6 +327,15 @@ class CalibratedJudgeTests(unittest.TestCase):
         self.assertGreater(len(set(positions)), 1)
         self.assertCountEqual(fake.calls[-1]["names"], [names[0], names[3], names[4]])
 
+    def test_perfect_negative_anchor_does_not_drift_at_minimum_threshold(self):
+        name = ROWS[0]["full_name"]
+        fake = FakeJudge({"example/unrelated-weather-cli": 0.0, name: 0.8})
+        judge = self.make_judge(fake, drift_threshold=0.05)
+        scores, outcome = judge.judge("notes", ROWS[:1], seconds=20)
+        self.assertEqual(scores, {name: 0.8})
+        self.assertEqual(len(fake.calls), 1)
+        self.assertIn("2nd read: 0, 3rd read: 0, drifting batches: 0", outcome["detail"])
+
     def test_median_only_for_disagreement_and_mean_otherwise(self):
         a, b = [r["full_name"] for r in ROWS[:2]]
         fake = FakeJudge()
