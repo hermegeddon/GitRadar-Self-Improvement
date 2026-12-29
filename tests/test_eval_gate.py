@@ -40,9 +40,13 @@ class GateTests(unittest.TestCase):
         return code, json.loads(output.getvalue())
 
     def test_reversed_order_and_script_exits_fail_with_json(self):
-        original = gate.runpy.run_path(str(gate.SCRIPTS / "gitradar-index.py"))["vote_order"]
-        with patch.object(gate.runpy, "run_path", return_value={
-                "vote_order": lambda *args: original(*args)[::-1]}):
+        load_script = gate.runpy.run_path
+
+        def reversed_ranker(path):
+            vote_order = load_script(path)["vote_order"]
+            return {"vote_order": lambda *args: vote_order(*args)[::-1]}
+
+        with patch.object(gate.runpy, "run_path", side_effect=reversed_ranker):
             code, result = self.gate()
             self.assertEqual(code, 1)
             self.assertIn("changed rank", result["error"])
