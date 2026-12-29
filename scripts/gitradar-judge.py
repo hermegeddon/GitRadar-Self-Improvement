@@ -17,7 +17,9 @@ settings name, sent only to the judge's own address, and never followed through 
 import http.client
 import os
 from pathlib import Path
+import random
 import stat
+import statistics
 import subprocess
 import sys
 import json
@@ -25,6 +27,7 @@ import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal
 
 QUESTION = ("Does repository #{k} already build the idea described? "
             "(The same product, not just a related tool or a building block.)")
@@ -61,8 +64,26 @@ def state_for(idea, rows):
     return "\n".join(lines)
 
 
+def _shifted(first, second, threshold):
+    # Compare the decimal probabilities at inclusive cutoffs (e.g. 0.70 - 0.45).
+    return abs(Decimal(str(first)) - Decimal(str(second))) >= Decimal(str(threshold))
+
+
+def _negative_anchor(idea, rows):
+    # A fixed positive example cannot represent arbitrary ideas.
+    if any(word in idea.casefold() for word in ("weather", "forecast", "meteorolog")):
+        name, description = "example/chess-opening-db", "Database of classical chess opening lines"
+    else:
+        name, description = "example/unrelated-weather-cli", "Displays local weather forecasts in the terminal"
+    names = {row["full_name"].casefold() for row in rows}
+    while name in names:
+        name += "-sample"
+    return {"full_name": name, "description": description}
+
+
 class Judge:
-    def __init__(self, url, model, token="", timeout=10, workers=8, batch=5, opener=None, sleeper=None):
+    def __init__(self, url, model, token="", timeout=10, workers=8, batch=5, opener=None, sleeper=None,
+                 calibrate=False, drift_threshold=0.20):
         self.url = url
         self.model = model
         self.token = token
@@ -71,6 +92,8 @@ class Judge:
         self.batch = max(1, int(batch or 1))
         self.opener = opener or _default_opener()
         self.sleeper = sleeper or time.sleep
+        self.calibrate = calibrate
+        self.drift_threshold = drift_threshold
 
     def ask(self, idea, rows, timeout):
         """{full_name: probability} for one batch of rows, or raises."""
@@ -101,7 +124,14 @@ class Judge:
                         "judged": 0, "asked": 0}
         stopwatch = stopwatch or time.monotonic
         opened = stopwatch()
-        batches = [rows[start:start + self.batch] for start in range(0, len(rows), self.batch)]
+        anchor = _negative_anchor(idea, rows) if self.calibrate and self.batch >= 3 else None
+        size = self.batch - 1 if anchor else self.batch
+        batches = [rows[start:start + size] for start in range(0, len(rows), size)]
+        if anchor:
+            rng = random.Random(5)
+            for i, batch in enumerate(batches):
+                batches[i] = [*batch, anchor]
+                rng.shuffle(batches[i])
 
         def left():
             return seconds - (stopwatch() - opened)
@@ -124,11 +154,18 @@ class Judge:
         with ThreadPoolExecutor(max_workers=self.workers) as pool:
             answers = list(pool.map(one, batches))
         results, reasons = {}, {}
+        drifting = set()
+        drift_count = 0
         for batch, scores, state in answers:
             if scores is not None:
+                if anchor:
+                    probability = scores.pop(anchor["full_name"])
+                    if Decimal(str(probability)) - Decimal("0.05") >= Decimal(str(self.drift_threshold)):
+                        drifting.update(scores)
+                        drift_count += 1
                 results.update(scores)
             else:
-                reasons[state] = reasons.get(state, 0) + len(batch)
+                reasons[state] = reasons.get(state, 0) + len(batch) - int(anchor is not None)
         asked = len(rows) - reasons.get("stopped", 0)
         if not results:
             state = "failed" if asked else "stopped"
@@ -139,7 +176,39 @@ class Judge:
         detail = f"{len(results)} of {len(rows)} top rows judged"
         if reasons:
             detail += " (" + ", ".join(f"{count} {why}" for why, count in sorted(reasons.items())) + ")"
+        if anchor:
+            second, third = self._reread(rows, results, drifting, left, one)
+            detail += f", 2nd read: {second}, 3rd read: {third}, drifting batches: {drift_count}"
         return results, {"state": state, "detail": detail, "judged": len(results), "asked": asked}
+
+    def _reread(self, rows, results, drifting, left, one):
+        """Only successful rereads change the score. First-pass coverage stays authoritative."""
+        def collect(keys, seed):
+            pending = [row for row in rows if row["full_name"] in keys]
+            random.Random(seed).shuffle(pending)
+            batches = [pending[i:i + self.batch] for i in range(0, len(pending), self.batch)]
+            scores = {}
+            with ThreadPoolExecutor(max_workers=self.workers) as pool:
+                for _, answer, _ in pool.map(one, batches):
+                    if answer is not None:
+                        scores.update(answer)
+            return scores
+
+        boundary = {key for key, p in results.items()
+                    if 0.35 <= p <= 0.65 or (key in drifting and 0.65 < p <= 0.85)}
+        if not boundary or left() <= max(2.5, self.timeout * 0.5):
+            return 0, 0
+        second = collect(boundary, 6)
+        disputed = {key for key, p in second.items() if _shifted(results[key], p, 0.25)}
+        third = {}
+        if disputed and left() > max(1.5, self.timeout * 0.4):
+            third = collect(disputed, 7)
+        for key, p in second.items():
+            if key in third:
+                results[key] = statistics.median([results[key], p, third[key]])
+            else:
+                results[key] = (results[key] + p) / 2.0
+        return len(second), len(third)
 
 
 def reorder(rows, scores):
