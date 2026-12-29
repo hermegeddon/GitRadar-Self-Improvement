@@ -83,6 +83,28 @@ def one_idea(module, settings, idea, limit, phrases=None):
     return json.loads(out.getvalue()), took
 
 
+def suite_ideas(path, split):
+    practice = os.path.dirname(IDEAS)
+    if split == "control":
+        with open(os.path.join(practice, "canaries.json"), encoding="utf-8") as handle:
+            return json.load(handle)["control_ideas"]
+    with open(path, encoding="utf-8") as handle:
+        ideas = json.load(handle)["ideas"]
+    if split == "all":
+        return ideas
+    with open(os.path.join(practice, "splits.json"), encoding="utf-8") as handle:
+        wanted = set(json.load(handle)[split])
+    return [entry for entry in ideas if entry["id"] in wanted]
+
+
+def injected_queries(entry):
+    if entry.get("phrases"):
+        return entry["phrases"]
+    if entry.get("phrase"):
+        return [entry["phrase"]]
+    return list(dict.fromkeys(a["found_by"] for a in entry.get("answers", []) if a.get("found_by")))
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--settings", required=True)
@@ -90,20 +112,17 @@ def main():
     parser.add_argument("--only", default="")
     parser.add_argument("--inject-queries", action="store_true",
                         help="stand the practice file's own queries in for the model's phrases")
+    parser.add_argument("--suite", default=IDEAS)
+    parser.add_argument("--split", choices=("all", "dev", "held_out", "control"), default="all")
     options = parser.parse_args()
 
-    with open(IDEAS, encoding="utf-8") as handle:
-        ideas = json.load(handle)["ideas"]
+    ideas = suite_ideas(options.suite, options.split)
     module = load_index(options.settings)
     results = []
     for entry in ideas:
         if options.only and options.only not in entry["id"]:
             continue
-        phrases = None
-        if options.inject_queries:
-            # The shortest phrase that names the thing - what a good model gives,
-            # and what GitHub's AND semantics can actually match.
-            phrases = entry.get("phrases") or ([entry["phrase"]] if entry.get("phrase") else None)
+        phrases = injected_queries(entry) if options.inject_queries else None
         answer, took = one_idea(module, options.settings, entry["idea"], options.limit, phrases)
         if "error" in answer:
             print(f"{entry['id']}: {answer['error']} after {took}s")

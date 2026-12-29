@@ -93,7 +93,15 @@
     "queue_cap": 40,
     "vitality_window_days": 400,
     "vitality_max_pages": 5,
-    "stale_after_days": 21
+    "stale_after_days": 21,
+    "rubric_enabled": false,
+    "rubric_endpoint": "http://127.0.0.1:8642/v1/chat/completions",
+    "rubric_model": "hermes-agent",
+    "rubric_api_key_env": "",
+    "rubric_timeout": 30,
+    "rubric_allow_remote": false,
+    "subjects_cap": 30,
+    "rubric_cap": 20
   },
   "local_installs": {
     "roots": [],
@@ -180,7 +188,9 @@
     "top": 80,
     "workers": 8,
     "batch": 5,
-    "timeout": 10
+    "timeout": 10,
+    "calibrate": false,
+    "drift_threshold": 0.2
   },
   "github": {
     "search_workers": 8,
@@ -224,5 +234,16 @@
       "github_discussions": false,
       "hacker_news": false
     }
+  },
+  "decompose": {
+    "enabled": false,
+    "endpoint": "http://127.0.0.1:8642/v1/chat/completions",
+    "model": "hermes-agent",
+    "api_key_env": "",
+    "timeout": 8,
+    "allow_remote": false
+  },
+  "sanity": {
+    "stale_days": 90
   }
 }

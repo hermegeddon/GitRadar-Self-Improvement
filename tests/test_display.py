@@ -23,7 +23,7 @@ from test_studio import StudioCase
 sys.path.insert(0, str(ROOT / "scripts"))
 from gitradar_display import DisplayData
 from gitradar_local_installs import scan_local_installs, write_installs_cache
-from gitradar_signals_core import open_writer, record_weekly
+from gitradar_signals_core import SCHEMA_VERSION, open_writer, record_weekly
 
 
 def seed_display(folder):
@@ -161,7 +161,7 @@ class StudioDisplayTests(StudioCase):
             self.assertIsNone(row["readiness_score"])
             self.assertIsNone(row["weekly_activity"]["activity_kind"])
             json.dumps(row, allow_nan=False)
-            db.execute("PRAGMA user_version=3")
+            db.execute(f"PRAGMA user_version={SCHEMA_VERSION + 1}")
             row = self.studio.library_search("repo1")[0]
             self.assertIsNone(row["weekly_activity"])
             self.assertIsNone(row["vitality_tier"])

@@ -12,7 +12,33 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 
 
-SCHEMA_VERSION = 2
+def parse_subject_key(value) -> tuple[str, str | None] | None:
+    if not isinstance(value, str):
+        return None
+    repo, separator, subdir = value.partition("::")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+        return None
+    if not separator:
+        return repo.lower(), None
+    if (not 1 <= len(subdir) <= 160 or "\\" in subdir or "::" in subdir or "::." in value
+            or len(subdir.lower()) > 160 or not subdir.isprintable() or any(p in ("", ".", "..") for p in subdir.split("/"))):
+        return None
+    return repo.lower(), subdir.lower()
+
+
+def canonical_subject_key(value) -> str | None:
+    parsed = parse_subject_key(value)
+    if parsed is None:
+        return None
+    repo, subdir = parsed
+    return f"{repo}::{subdir}" if subdir else repo
+
+
+def is_subject_key(value) -> bool:
+    return parse_subject_key(value) is not None
+
+
+SCHEMA_VERSION = 3
 V2_COLUMNS = {
     "github_repo_id": "INTEGER", "display_name": "TEXT", "fork_count": "INTEGER",
     "description_text": "TEXT", "language": "TEXT", "topics_json": "TEXT",
@@ -21,11 +47,20 @@ V2_COLUMNS = {
     "parent_pushed_at": "TEXT", "parent_is_archived": "INTEGER", "post_fork_commit_days": "INTEGER",
     "lineage_checked_at": "TEXT", "lineage_error": "TEXT",
 }
+V3_COLUMNS = {
+    "rubric_novelty": "INTEGER", "rubric_utility": "INTEGER", "rubric_craft": "INTEGER",
+    "rubric_fit": "INTEGER", "rubric_total": "INTEGER", "rubric_reads": "INTEGER",
+    "rubric_anchor_drift": "INTEGER", "rubric_pitch_sha256": "TEXT",
+    "rubric_checked_at": "TEXT", "rubric_error": "TEXT", "subjects_head_sha": "TEXT",
+    "subjects_count": "INTEGER", "subjects_checked_at": "TEXT", "subjects_error": "TEXT",
+}
+V3_DEFINITIONS = ",\n    ".join(f"{name} {kind}" for name, kind in V3_COLUMNS.items())
 V2_DEFINITIONS = ",\n    ".join(f"{name} {kind}" for name, kind in V2_COLUMNS.items())
 SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS repo_signals (
     repo_norm                   TEXT PRIMARY KEY,
     {V2_DEFINITIONS},
+    {V3_DEFINITIONS},
     -- Shared overview metadata (GraphQL overview provides key even for library rows)
     pushed_at                   TEXT,
     head_sha                    TEXT,
@@ -96,6 +131,21 @@ CREATE TABLE IF NOT EXISTS repo_signals (
     curated_at                  TEXT     -- reserved for Wave 1.1 (#4b)
 );
 
+CREATE TABLE IF NOT EXISTS repo_subjects (
+    subject_key TEXT PRIMARY KEY, repo_norm TEXT NOT NULL, subdir TEXT NOT NULL,
+    kind TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '',
+    manifest_path TEXT NOT NULL, body_bytes INTEGER NOT NULL DEFAULT 0, head_sha TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_subject_repo ON repo_subjects(repo_norm);
+CREATE TABLE IF NOT EXISTS subject_relations (
+    source_key TEXT NOT NULL, target_key TEXT NOT NULL,
+    relation_type TEXT NOT NULL CHECK (relation_type IN ('redirects_to', 'substitutes')),
+    provenance TEXT NOT NULL, verified INTEGER NOT NULL DEFAULT 0 CHECK (verified IN (0, 1)),
+    note TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL,
+    PRIMARY KEY (source_key, target_key, relation_type)
+);
+CREATE INDEX IF NOT EXISTS idx_relation_target ON subject_relations(target_key);
+
 CREATE TABLE IF NOT EXISTS weekly_activity (
     generation        TEXT NOT NULL,
     repo_norm         TEXT NOT NULL,
@@ -111,6 +161,8 @@ CREATE TABLE IF NOT EXISTS weekly_activity (
 
 # Explicit ownership also keeps future curation and model columns out of writes.
 FAMILIES = {
+    "rubric": " ".join(k for k in V3_COLUMNS if k.startswith("rubric_")),
+    "subjects": " ".join(k for k in V3_COLUMNS if k.startswith("subjects_")),
     "overview": "pushed_at head_sha default_branch repo_created_at stars is_fork is_archived "
                 "has_license license_spdx overview_checked_at overview_error "
                 "github_repo_id display_name fork_count description_text language topics_json",
@@ -162,13 +214,13 @@ def open_writer(db_path, *, allow_9p_for_tests=False):
     db.row_factory = sqlite3.Row
     try:
         db.execute("PRAGMA busy_timeout=5000")
-        if db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1, SCHEMA_VERSION):
+        if db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1, 2, SCHEMA_VERSION):
             raise ValueError("unsupported signals schema version")
         if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
             raise ValueError("signals database requires WAL")
         db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA)
         columns = {row[1] for row in db.execute("PRAGMA table_info(repo_signals)")}
-        for name, sql_type in V2_COLUMNS.items():
+        for name, sql_type in (V2_COLUMNS | V3_COLUMNS).items():
             if name not in columns:
                 db.execute(f"ALTER TABLE repo_signals ADD COLUMN {name} {sql_type}")
         for name in ("github_repo_id", "canonical_repo"):
@@ -219,19 +271,19 @@ def _query_map(db, query):
     return {row["repo_norm"]: dict(row) for row in db.execute(query)}
 
 
-def _read_map(db_path, query):
+def _read_rows(db_path, query):
     try:
         path = Path(db_path).resolve()
         if not path.is_file():
-            return {}
+            return []
         uri = "file:" + quote(path.as_posix(), safe="/:") + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True)) as db:
             db.execute("PRAGMA query_only=ON")
             db.execute("PRAGMA busy_timeout=100")
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (1, SCHEMA_VERSION):
-                return {}
-            if version == 1 and query == SIGNAL_QUERY:
+            if version not in (1, 2, SCHEMA_VERSION):
+                return []
+            if version < SCHEMA_VERSION and query == SIGNAL_QUERY:
                 existing = {row[1] for row in db.execute("PRAGMA table_info(repo_signals)")}
                 projection = []
                 for column in SIGNAL_COLUMNS:
@@ -239,9 +291,79 @@ def _read_map(db_path, query):
                     projection.append(column if column in existing else f"{default} AS {column}")
                 query = "SELECT repo_norm, " + ", ".join(projection) + " FROM repo_signals"
             db.row_factory = sqlite3.Row
-            return _query_map(db, query)
+            return [dict(row) for row in db.execute(query)]
     except (OSError, sqlite3.Error):
-        return {}
+        return []
+
+
+def _read_map(db_path, query):
+    return {row["repo_norm"]: row for row in _read_rows(db_path, query)}
+
+
+def read_repo_subjects_map(db_path):
+    by_repo, by_key = {}, {}
+    for row in _read_rows(db_path, "SELECT * FROM repo_subjects ORDER BY subject_key"):
+        by_repo.setdefault(row["repo_norm"], []).append(row)
+        by_key[row["subject_key"]] = row
+    return by_repo, by_key
+
+
+def replace_repo_subjects(conn, repo_norm, tree_head_sha, subjects, now):
+    if parse_subject_key(repo_norm) != (repo_norm, None) or not repo_norm:
+        raise ValueError("expected a canonical repository name")
+    rows = []
+    for subject in subjects:
+        subdir = subject["subdir"]
+        key = canonical_subject_key(f"{repo_norm}::{subdir}")
+        if key is None or canonical_subject_key(subject.get("subject_key", key)) != key:
+            raise ValueError("subject key must match its repository and path")
+        rows.append((key, repo_norm, subdir, subject["kind"], subject.get("name", ""),
+                     subject.get("description", ""), subject["manifest_path"],
+                     subject.get("body_bytes", 0), tree_head_sha))
+
+    # Keep the caller's transaction open even when replacement is its first write.
+    if not conn.in_transaction:
+        conn.execute("BEGIN")
+    conn.execute("SAVEPOINT replace_subjects")
+    try:
+        conn.execute("DELETE FROM repo_subjects WHERE repo_norm=?", (repo_norm,))
+        conn.executemany("""INSERT INTO repo_subjects
+            (subject_key, repo_norm, subdir, kind, name, description, manifest_path, body_bytes, head_sha)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""", rows)
+        upsert_family(conn, repo_norm, "subjects", dict(subjects_head_sha=tree_head_sha,
+                      subjects_count=len(rows), subjects_checked_at=now, subjects_error=None))
+    except Exception:
+        conn.execute("ROLLBACK TO replace_subjects")
+        raise
+    finally:
+        conn.execute("RELEASE replace_subjects")
+
+
+def upsert_subject_relation(conn, source_key, target_key, relation_type, *, provenance,
+                            verified=0, note="", now=None):
+    source, target = canonical_subject_key(source_key), canonical_subject_key(target_key)
+    if not source or not target or source == target:
+        raise ValueError("expected two distinct subject keys")
+    if relation_type not in ("redirects_to", "substitutes") or provenance not in ("human_curated", "detected_pointer"):
+        raise ValueError("invalid subject relation type or provenance")
+    conn.execute("""INSERT INTO subject_relations
+        (source_key, target_key, relation_type, provenance, verified, note, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(source_key, target_key, relation_type)
+        DO UPDATE SET provenance=excluded.provenance, verified=excluded.verified,
+                      note=excluded.note, updated_at=excluded.updated_at
+        WHERE subject_relations.provenance != 'human_curated' OR excluded.provenance = 'human_curated'
+        """, (source, target, relation_type, provenance, verified, note, now or datetime.now(timezone.utc).isoformat()))
+
+
+def delete_subject_relation(conn, source_key, target_key, relation_type=None):
+    return conn.execute("""DELETE FROM subject_relations WHERE source_key=? AND target_key=?
+                        AND (? IS NULL OR relation_type=?)""",
+                        (canonical_subject_key(source_key), canonical_subject_key(target_key),
+                         relation_type, relation_type)).rowcount
+
+
+def read_subject_relations(db_path):
+    return _read_rows(db_path, "SELECT * FROM subject_relations ORDER BY source_key, target_key, relation_type")
 
 
 def utc_time(value):

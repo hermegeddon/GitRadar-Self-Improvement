@@ -29,6 +29,7 @@ import json
 import math
 import os
 import re
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -165,6 +166,24 @@ def _is_env_name(value):
     return isinstance(value, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value) is not None
 
 
+def _is_http_url(value):
+    if not isinstance(value, str):
+        return False
+    try:
+        parts = urllib.parse.urlsplit(value)
+        return parts.scheme in ("http", "https") and bool(parts.hostname) and "@" not in parts.netloc
+    except ValueError:
+        return False
+
+
+def _is_optional_env_name(value):
+    return value in (None, "") or _is_env_name(value)
+
+
+def _is_drift_float(value):
+    return type(value) in (int, float) and 0.05 <= value <= 0.50
+
+
 def _is_https_base_url(value):
     if not isinstance(value, str):
         return False
@@ -190,6 +209,23 @@ def _bounded_count(default, minimum, maximum):
 # dotted key -> Setting(check, default, what the value must be, is_path)
 # A path may be absolute, start with ~, or be relative to the settings file.
 SETTING_SPECS = {
+    "decompose.enabled": Setting(_is_flag, False, "true or false"),
+    "decompose.endpoint": Setting(_is_http_url, "http://127.0.0.1:8642/v1/chat/completions", "an HTTP or HTTPS URL without credentials"),
+    "decompose.model": Setting(_is_text, "hermes-agent", "a non-empty string"),
+    "decompose.api_key_env": Setting(_is_optional_env_name, "", "an optional environment variable name"),
+    "decompose.timeout": _bounded_count(8, 1, 30),
+    "decompose.allow_remote": Setting(_is_flag, False, "true or false"),
+    "signals.rubric_enabled": Setting(_is_flag, False, "true or false"),
+    "signals.rubric_endpoint": Setting(_is_http_url, "http://127.0.0.1:8642/v1/chat/completions", "an HTTP or HTTPS URL without credentials"),
+    "signals.rubric_model": Setting(_is_text, "hermes-agent", "a non-empty string"),
+    "signals.rubric_api_key_env": Setting(_is_optional_env_name, "", "an optional environment variable name"),
+    "signals.rubric_timeout": _bounded_count(30, 5, 180),
+    "signals.rubric_allow_remote": Setting(_is_flag, False, "true or false"),
+    "sanity.stale_days": _bounded_count(90, 14, 730),
+    "judge.calibrate": Setting(_is_flag, False, "true or false"),
+    "judge.drift_threshold": Setting(_is_drift_float, 0.2, "a number from 0.05 to 0.50"),
+    "signals.subjects_cap": _bounded_count(30, 0, 200),
+    "signals.rubric_cap": _bounded_count(20, 0, 200),
     "http.user_agent": Setting(_is_text, "GitRadar/1.0", "a non-empty string"),
     "paths.data_dir": Setting(_is_text, None, "a folder path", True),
     "paths.output_dir": Setting(_is_text, None, "a folder path", True),
@@ -384,7 +420,8 @@ SETTING_SPECS = {
 }
 
 # A value here may be a pasted secret or hold credentials, so it is never echoed back.
-SECRET_SHAPED = {"enrich.api_key_env", "enrich.base_url"}
+SECRET_SHAPED = {"enrich.api_key_env", "enrich.base_url", "decompose.api_key_env",
+                 "decompose.endpoint", "signals.rubric_api_key_env", "signals.rubric_endpoint"}
 
 # Settings that only make sense as a set: all of them or none.
 SETTING_GROUPS = (("enrich.base_url", "enrich.model", "enrich.api_key_env"),)
@@ -1995,6 +2032,7 @@ def recheck_tracked(budget=None, fetch=None, identities=None):
 OUTCOMES_FILE = os.path.join(DATA_DIR, "outcomes.json")
 OUTCOME_STATES = ("irrelevant", "already-known", "investigate", "tried", "useful")
 VERDICT_STATES = ("useful", "irrelevant")  # one at most per repo; the other states are independent toggles
+VERDICT_REASON_CODES = ("maturity", "off_topic", "security_concern", "duplicate", "superseded", "other")
 OUTCOME_NOTE_MAX_CHARS = 2000
 DEFERRAL_TRIGGERS = ("none", "any_push", "substantive_update")
 DEFERRAL_REASON_MAX_CHARS = 500
@@ -2004,6 +2042,13 @@ METRIC_LABEL_NOTE = (
     "filter_accepted counts findings that passed filtering; it is not a "
     "measure of usefulness or adoption"
 )
+
+
+# The sidecar also accepts subject keys before discovery settings have been loaded.
+_subject_keys = runpy.run_path(os.path.join(os.path.dirname(__file__), "gitradar_signals_core.py"))
+parse_subject_key = _subject_keys["parse_subject_key"]
+canonical_subject_key = _subject_keys["canonical_subject_key"]
+is_subject_key = _subject_keys["is_subject_key"]
 
 
 def finding_identity(repo_or_name):
@@ -2029,9 +2074,14 @@ class OutcomesUnreadable(Exception):
     """The marks file is there but cannot be trusted, so a write must leave it alone."""
 
 
+def _valid_mark_identity(ident):
+    # Older outcomes may use free-form finding IDs. Subject syntax is reserved.
+    return bool(ident) and finding_identity(ident) == ident and ("::" not in ident or is_subject_key(ident))
+
+
 def _valid_outcome_event(key, event):
     ident, _, state = key.rpartition("|")
-    if not ident or finding_identity(ident) != ident or state not in OUTCOME_STATES:
+    if not _valid_mark_identity(ident) or state not in OUTCOME_STATES:
         return False
     if not isinstance(event, dict):
         return False
@@ -2045,7 +2095,7 @@ def _valid_outcome_event(key, event):
 
 
 def _valid_outcome_note(ident, entry):
-    return (bool(ident) and finding_identity(ident) == ident and isinstance(entry, dict)
+    return (_valid_mark_identity(ident) and isinstance(entry, dict)
             and isinstance(entry.get("text"), str) and isinstance(entry.get("updated_at", ""), str))
 
 
@@ -2062,13 +2112,47 @@ def _valid_until(until):
 
 
 def _valid_outcome_deferral(ident, entry):
-    if not ident or finding_identity(ident) != ident or not isinstance(entry, dict):
+    if not _valid_mark_identity(ident) or not isinstance(entry, dict):
         return False
     until = entry.get("until")
     trigger = entry.get("on_activity", "none")
     return (_valid_until(until) and trigger in DEFERRAL_TRIGGERS and (bool(until) or trigger != "none")
             and all(entry.get(key) is None or isinstance(entry[key], str) for key in DEFERRAL_BASELINES)
             and all(isinstance(entry.get(key, ""), str) for key in ("reason", "created_at", "updated_at")))
+
+
+def _valid_verdict_meta(ident, entry):
+    if not is_subject_key(ident) or canonical_subject_key(ident) != ident or not isinstance(entry, dict):
+        return False
+    sha = entry.get("head_sha")
+    pushed = entry.get("pushed_at")
+    return (entry.keys() <= {"head_sha", "pushed_at", "reason_code", "verdict", "recorded_at"}
+            and entry.get("verdict") in VERDICT_STATES and valid_outcome_stamp(entry.get("recorded_at"))
+            and (sha is None or isinstance(sha, str) and 0 < len(sha) <= 64)
+            and (pushed is None or valid_outcome_stamp(pushed))
+            and entry.get("reason_code") in (None, *VERDICT_REASON_CODES))
+
+
+def resolve_all_verdict_meta(outcomes):
+    return dict(outcomes.get("verdict_meta", {}))
+
+
+def resolve_verdict_meta(outcomes, finding):
+    return outcomes.get("verdict_meta", {}).get(finding_identity(finding))
+
+
+def _update_verdict_meta(data, ident, verdict, meta, stamp):
+    entries = data.get("verdict_meta", {})
+    if verdict is None or meta is None:
+        if verdict is None or entries.get(ident, {}).get("verdict") != verdict:
+            entries.pop(ident, None)
+        return
+    if not isinstance(meta, dict):
+        raise ValueError("verdict metadata must be an object")
+    entry = {"recorded_at": stamp, **meta, "verdict": verdict}
+    if not _valid_verdict_meta(ident, entry):
+        raise ValueError("invalid verdict metadata")
+    data.setdefault("verdict_meta", {})[ident] = entry
 
 
 def load_outcomes_strict():
@@ -2090,6 +2174,9 @@ def load_outcomes_strict():
         raise OutcomesUnreadable(f"{OUTCOMES_FILE} contains an invalid event, so nothing was changed")
     if not all(_valid_outcome_note(ident, entry) for ident, entry in data.get("notes", {}).items()):
         raise OutcomesUnreadable(f"{OUTCOMES_FILE} contains an invalid note, so nothing was changed")
+    entries = data.get("verdict_meta", {})
+    if not isinstance(entries, dict) or not all(_valid_verdict_meta(k, v) for k, v in entries.items()):
+        raise OutcomesUnreadable(f"{OUTCOMES_FILE} contains invalid verdict metadata")
     deferrals = data.get("deferrals", {})
     if not isinstance(deferrals, dict) or not all(_valid_outcome_deferral(k, v) for k, v in deferrals.items()):
         raise OutcomesUnreadable(f"{OUTCOMES_FILE} contains invalid deferrals, so nothing was changed")
@@ -2115,8 +2202,8 @@ def _outcome_stamp(now=None):
 
 def _outcome_identity(finding):
     ident = finding_identity(finding)
-    if not ident:
-        raise ValueError("finding identity must be non-empty")
+    if not _valid_mark_identity(ident):
+        raise ValueError("invalid finding identity")
     return ident
 
 
@@ -2182,6 +2269,9 @@ def _remove_outcome(data, ident, state, stamp):
         if legacy_note:
             data.setdefault("notes", {})[ident] = {"text": legacy_note, "updated_at": stamp}
     del data["events"][key]
+    entries = data.get("verdict_meta", {})
+    if entries.get(ident, {}).get("verdict") == state:
+        entries.pop(ident)
 
 
 def withdraw_outcome(finding, state):
@@ -2205,7 +2295,7 @@ def withdraw_outcome(finding, state):
         return _normalize_event_row(key, event)
 
 
-def record_mark(finding, state, note=None, source="local", now=None):
+def record_mark(finding, state, note=None, source="local", now=None, meta=None):
     """Record a mark typed by hand, and return the event.
 
     Counted like record_outcome(), but a verdict also displaces every record of the opposite one, and
@@ -2218,6 +2308,7 @@ def record_mark(finding, state, note=None, source="local", now=None):
         note = normalize_outcome_note(note)
     with _outcomes_edit() as data:
         if state in VERDICT_STATES:
+            _update_verdict_meta(data, ident, state, meta, stamp)
             _drop_verdicts(data, ident, stamp, keep=state)
         _count_outcome(data, ident, state, note, source, stamp)
         if note is not None:
@@ -2248,7 +2339,7 @@ def set_outcome_state(finding, state, present, source="studio", now=None):
     return resolve_repo_marks(data, ident)
 
 
-def set_verdict(finding, verdict, source="studio", now=None):
+def set_verdict(finding, verdict, source="studio", now=None, meta=None):
     """Set the repo's one verdict ("useful", "irrelevant") or clear it (None); return its resolved marks.
 
     The opposite verdict goes in the same publish, however often it was recorded, so no reader ever
@@ -2260,6 +2351,7 @@ def set_verdict(finding, verdict, source="studio", now=None):
     stamp = _outcome_stamp(now)
     with _outcomes_edit() as data:
         previous = resolve_repo_marks(data, ident)["verdict"]
+        _update_verdict_meta(data, ident, verdict, meta, stamp)
         _drop_verdicts(data, ident, stamp, keep=verdict)
         if verdict is not None and previous != verdict:
             event = data["events"].setdefault(f"{ident}|{verdict}", _new_outcome(ident, verdict, source, stamp))

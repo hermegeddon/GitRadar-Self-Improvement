@@ -115,7 +115,7 @@ class StoreTests(unittest.TestCase):
 
     def test_wal_reader_sees_commit_and_computes_age_without_mutating_tier(self):
         db = self.writer()
-        for pragma, expected in (("journal_mode", "wal"), ("user_version", 2), ("busy_timeout", 5000)):
+        for pragma, expected in (("journal_mode", "wal"), ("user_version", 3), ("busy_timeout", 5000)):
             self.assertEqual(db.execute("PRAGMA " + pragma).fetchone()[0], expected)
         with db:
             core.upsert_family(db, "a/b", "vitality", {
@@ -186,7 +186,7 @@ class StoreTests(unittest.TestCase):
 
     def test_v1_migration_preserves_curated_slots_and_is_repeatable(self):
         db = sqlite3.connect(self.path)
-        db.executescript(core.SCHEMA.replace(core.V2_DEFINITIONS + ",", "") + """
+        db.executescript(core.SCHEMA.replace(core.V2_DEFINITIONS + ",", "").replace(core.V3_DEFINITIONS + ",", "") + """
             PRAGMA user_version=1;
             INSERT INTO repo_signals (repo_norm, stars, curated_description_sha256,
                 curated_readme_pitch_sha256, curated_at, hook) VALUES ('a/b', 12, 'a', 'b', 'when', 'text');
@@ -194,7 +194,7 @@ class StoreTests(unittest.TestCase):
         db.close()
         for _ in range(2):
             db = self.writer()
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
             self.assertEqual(sum(row["partial"] for row in db.execute("PRAGMA index_list(repo_signals)")), 2)
             db.close()
             row = core.read_repo_signals_map(self.path)["a/b"]
@@ -202,6 +202,55 @@ class StoreTests(unittest.TestCase):
                                               "curated_readme_pitch_sha256", "curated_at", "hook")],
                              [12, "a", "b", "when", "text"])
             self.assertTrue(all(row[k] is None for k in core.V2_COLUMNS))
+
+    def test_legacy_readers_do_not_migrate_and_writer_fills_v3(self):
+        for version in (1, 2):
+            db = sqlite3.connect(self.path)
+            schema = core.SCHEMA.split("CREATE TABLE IF NOT EXISTS repo_subjects")[0]
+            schema = schema.replace(core.V3_DEFINITIONS + ",", "")
+            if version == 1:
+                schema = schema.replace(core.V2_DEFINITIONS + ",", "")
+            db.executescript(schema + f"PRAGMA user_version={version};")
+            db.execute("INSERT INTO repo_signals(repo_norm, stars) VALUES ('a/b', 42)")
+            db.commit()
+            db.close()
+            before = self.path.read_bytes()
+            row = core.read_repo_signals_map(self.path)["a/b"]
+            self.assertEqual(row["stars"], 42)
+            self.assertTrue(all(row[k] is None for k in core.V3_COLUMNS))
+            self.assertEqual(core.read_repo_subjects_map(self.path), ({}, {}))
+            self.assertEqual(core.read_subject_relations(self.path), [])
+            self.assertEqual(self.path.read_bytes(), before)
+            db = self.writer()
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
+            db.close()
+            self.path.unlink()
+
+    def test_subject_replacement_and_relation_ownership(self):
+        db = self.writer()
+        subject = dict(subdir="Skills/A", kind="skill", manifest_path="Skills/A/SKILL.md")
+        key = "a/b::skills/a"
+        with db:
+            core.replace_repo_subjects(db, "a/b", "sha", [subject], "today")
+            with self.assertRaises(sqlite3.IntegrityError):
+                core.replace_repo_subjects(db, "a/b", "later", [subject, subject], "tomorrow")
+        by_repo, by_key = core.read_repo_subjects_map(self.path)
+        self.assertEqual(by_repo["a/b"], [by_key[key]])
+        self.assertEqual(core.read_repo_signals_map(self.path)["a/b"]["subjects_head_sha"], "sha")
+        with db:
+            core.upsert_subject_relation(db, key, "x/y", "redirects_to", provenance="human_curated", verified=1)
+            core.upsert_subject_relation(db, key, "x/y", "redirects_to", provenance="detected_pointer")
+            for target, kind, provenance in [(key.upper(), "redirects_to", "human_curated"),
+                                             ("bad", "redirects_to", "human_curated"),
+                                             ("x/y", "other", "human_curated"), ("x/y", "substitutes", "other")]:
+                with self.assertRaises(ValueError):
+                    core.upsert_subject_relation(db, key, target, kind, provenance=provenance)
+        self.assertEqual(core.read_subject_relations(self.path)[0]["verified"], 1)
+        with db:
+            self.assertEqual(core.delete_subject_relation(db, key, "x/y"), 1)
+            core.replace_repo_subjects(db, "a/b", "new", [], "tomorrow")
+        self.assertEqual(core.read_repo_subjects_map(self.path), ({}, {}))
+        self.assertEqual(core.read_subject_relations(self.path), [])
 
     def test_id_collision_prefers_new_clean_identity_and_resolves_without_writing(self):
         db = self.writer()

@@ -175,6 +175,44 @@ class DeferralTests(StoreCase):
 
 
 class VerdictTests(StoreCase):
+    def test_subject_key_shapes(self):
+        parse = self.radar.parse_subject_key
+        self.assertEqual(parse("Owner/Repo"), ("owner/repo", None))
+        self.assertEqual(parse("Owner/Repo::Tools/A"), ("owner/repo", "tools/a"))
+        for key in (None, "Repo", "a/b/c", "a/b::", "a/b::/x", "a/b::x/", "a/b::x//y",
+                    "a/b::x/./y", "a/b::x/../y", "a/b::.", "a/b::x\\y", "a/b::" + "a"*161):
+            self.assertFalse(self.radar.is_subject_key(key), key)
+
+    def test_metadata_update_clear_and_idempotence(self):
+        key = "a/b::x"
+        self.radar.set_verdict(key, "irrelevant", now=at(1), meta={"reason_code": "maturity"})
+        before = self.stored()
+        self.radar.set_verdict(key, "irrelevant", now=at(2))
+        self.assertEqual(self.stored(), before)
+        self.assertEqual(self.radar.resolve_verdict_meta(before, key.upper()),
+                         dict(verdict="irrelevant", reason_code="maturity", recorded_at=at(1)))
+        with self.assertRaises(ValueError):
+            self.radar.record_mark(key, "useful", note="new", meta={"pushed_at": "bad"})
+        self.assertEqual(self.stored(), before)
+        self.radar.record_mark(key, "useful", meta={"head_sha": "abc"})
+        self.assertEqual(self.stored()["verdict_meta"][key]["verdict"], "useful")
+        self.radar.set_verdict(key, "irrelevant")
+        self.assertNotIn(key, self.stored()["verdict_meta"])
+        self.radar.record_mark(key, "irrelevant", meta={})
+        self.radar.set_verdict(key, None)
+        self.assertNotIn(key, self.radar.resolve_all_verdict_meta(self.stored()))
+
+    def test_unreadable_metadata_prevents_edits(self):
+        entry = dict(verdict="irrelevant", recorded_at=at(1))
+        for metadata in [[], None, {"A/B": entry}, {"a/b": {}}, {"a/b": dict(entry, extra=1)},
+                         {"a/b": dict(entry, recorded_at="never")}, {"a/b": dict(entry, head_sha="")},
+                         {"a/b": dict(entry, reason_code="unknown")}, {"a/b": dict(entry, pushed_at=False)}]:
+            data = dict(events={}, verdict_meta=metadata)
+            Path(self.path()).write_text(json.dumps(data), encoding="utf-8")
+            with self.assertRaises(self.radar.OutcomesUnreadable):
+                self.radar.set_verdict("a/b", "useful")
+            self.assertEqual(self.stored(), data)
+
     def test_a_verdict_displaces_every_record_of_the_other(self):
         for chosen, displaced in (("useful", "irrelevant"), ("irrelevant", "useful")):
             with self.subTest(chosen=chosen):

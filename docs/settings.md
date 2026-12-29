@@ -134,3 +134,20 @@ With `demand.db_path` set and at least one demand source on, `idea-check` ends w
 `scripts/gitradar-demand.py report [--days N] [--json]` answers T1, "does each source earn its place", from what the demand file already holds and your own useful marks (`source` `idea-check`, state `useful`, inside the last 28 days by default). A source's useful finds are marked repos its stored posts name; a find counts for the source only if no other source made it and the idea index says the radar did not already know it (the catalogue alone does not count as the radar knowing). A source is judged only after at least 5 searches and 3 useful marks, and never on its silence: if it refused or failed at least as often as it answered, the verdict is "not answering". Otherwise it either earns its place or is switched off in the plan. The report reads only: it asks nothing, writes nothing and opens the demand file read-only.
 
 Words that describe your own projects belong in this file, not in the script: the defaults for the scoring words are short and generic.
+
+## Idea Check 2.0
+
+- `decompose.enabled` and `signals.rubric_enabled` default to false. Their respective
+  `decompose.endpoint` and `signals.rubric_endpoint` default to
+  `http://127.0.0.1:8642/v1/chat/completions`. Both model settings
+  (`decompose.model` and `signals.rubric_model`) default to `hermes-agent`.
+- `decompose.api_key_env` and `signals.rubric_api_key_env` name optional environment
+  variables and default to empty strings. Remote endpoints require the corresponding
+  `decompose.allow_remote` or `signals.rubric_allow_remote` flag (both false).
+- `decompose.timeout` defaults to 8 seconds (1–30). `signals.rubric_timeout`
+  defaults to 30 seconds (5–180).
+- `signals.subjects_cap` and `signals.rubric_cap` limit repositories per enrichment
+  run to 30 and 20 respectively (0–200).
+- `sanity.stale_days` sets the minimum age for reconsidering a rejection (90 days, 14–730).
+- `judge.calibrate` enables generic judge anchor calibration (false).
+  `judge.drift_threshold` sets the drift threshold (0.20, 0.05–0.50).

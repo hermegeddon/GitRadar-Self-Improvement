@@ -1,0 +1,51 @@
+{
+  "meta": {
+    "basis": "Expected repository and owner identity, with related document and Kubernetes tools grouped conservatively."
+  },
+  "dev": [
+    "markdown-to-pdf",
+    "pdf-merge",
+    "podcast-sync",
+    "k8s-log-tui",
+    "subtitle-timing",
+    "chess-engine",
+    "image-compress",
+    "yaml-lint",
+    "markdown-table-format",
+    "git-standup"
+  ],
+  "held_out": [
+    "photo-gallery-site",
+    "text-to-diagram",
+    "http-load-test",
+    "json-schema-check",
+    "rss-to-email",
+    "csv-to-sqlite",
+    "ssh-tunnel-manager",
+    "dotfiles-installer",
+    "screenshot-ocr",
+    "task-timer"
+  ],
+  "cluster": {
+    "markdown-to-pdf": "document-formatting",
+    "podcast-sync": "podcast-sync",
+    "k8s-log-tui": "kubernetes-tools",
+    "subtitle-timing": "subtitle-timing",
+    "photo-gallery-site": "photo-gallery-site",
+    "chess-engine": "chess-engine",
+    "text-to-diagram": "text-to-diagram",
+    "http-load-test": "http-load-test",
+    "image-compress": "image-compress",
+    "json-schema-check": "json-schema-check",
+    "rss-to-email": "rss-to-email",
+    "git-standup": "git-standup",
+    "csv-to-sqlite": "csv-to-sqlite",
+    "ssh-tunnel-manager": "ssh-tunnel-manager",
+    "yaml-lint": "kubernetes-tools",
+    "dotfiles-installer": "dotfiles-installer",
+    "markdown-table-format": "document-formatting",
+    "pdf-merge": "document-formatting",
+    "screenshot-ocr": "screenshot-ocr",
+    "task-timer": "task-timer"
+  }
+}

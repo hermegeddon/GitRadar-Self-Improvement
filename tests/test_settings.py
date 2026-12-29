@@ -94,6 +94,30 @@ class SettingsCase(unittest.TestCase):
 
 
 class SettingsLoadingTests(SettingsCase):
+    def test_foundation_settings(self):
+        radar = self.load()
+        example = json.loads(EXAMPLE.read_text(encoding="utf-8"))
+        for key, spec in radar.SETTING_SPECS.items():
+            if key.startswith(("decompose.", "sanity.", "signals.rubric_", "signals.subjects_",
+                               "judge.calibrate", "judge.drift_threshold")):
+                group, field = key.split(".")
+                self.assertEqual(example[group][field], spec.default)
+                self.assertTrue(spec.check(spec.default))
+
+        for key in ("decompose.api_key_env", "decompose.endpoint", "signals.rubric_api_key_env",
+                    "signals.rubric_endpoint"):
+            group, field = key.split(".")
+            code, error = self.refused(self.write_settings({group: {field: "bad secret value"}}))
+            self.assertEqual(code, 2)
+            self.assertIn("(not shown)", error)
+            self.assertNotIn("bad secret value", error)
+        for value in [True, 1, 0.04, float("nan"), float("inf"), "0.2"]:
+            self.assertFalse(radar._is_drift_float(value))
+        for value in (None, "", "MY_KEY"):
+            self.assertTrue(radar._is_optional_env_name(value))
+        for url in ("http://[", "https://u@host/path", "file:///path", "http:///path"):
+            self.assertFalse(radar._is_http_url(url))
+
     def test_recuration_limit(self):
         self.assertEqual(self.load().SETTINGS["signals.recuration_cap"], 3)
         for cap in (0, 20):

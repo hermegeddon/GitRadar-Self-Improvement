@@ -78,7 +78,7 @@ def real_marks(radar):
         at = event.get("last_at") or event.get("first_at")
         repo = (event.get("finding") or "").strip().lower()
         when = parse_time(at)
-        if when is None or not repo:
+        if when is None or not repo or "::" in repo:
             continue
         event_times.append(when)
         first = parse_time(event.get("first_at"))

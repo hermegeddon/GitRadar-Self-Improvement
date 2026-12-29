@@ -1,0 +1,458 @@
+{
+  "control_ideas": [
+    {
+      "id": "control-ripgrep",
+      "idea": "search file contents recursively with regular expressions",
+      "answers": [
+        {
+          "repo": "BurntSushi/ripgrep",
+          "found_by": "ripgrep"
+        }
+      ],
+      "replay_candidates": [
+        "sharkdp/fd",
+        "BurntSushi/ripgrep"
+      ]
+    },
+    {
+      "id": "control-jq",
+      "idea": "filter and transform JSON from the command line",
+      "answers": [
+        {
+          "repo": "jqlang/jq",
+          "found_by": "jq"
+        }
+      ],
+      "replay_candidates": [
+        "mikefarah/yq",
+        "jqlang/jq"
+      ]
+    },
+    {
+      "id": "control-fzf",
+      "idea": "interactively fuzzy find a line of text in the terminal",
+      "answers": [
+        {
+          "repo": "junegunn/fzf",
+          "found_by": "fzf"
+        }
+      ],
+      "replay_candidates": [
+        "skim-rs/skim",
+        "junegunn/fzf"
+      ]
+    },
+    {
+      "id": "control-sqlite",
+      "idea": "embed a transactional SQL database in a local file",
+      "answers": [
+        {
+          "repo": "sqlite/sqlite",
+          "found_by": "sqlite"
+        }
+      ],
+      "replay_candidates": [
+        "duckdb/duckdb",
+        "sqlite/sqlite"
+      ]
+    },
+    {
+      "id": "control-ffmpeg",
+      "idea": "transcode audio and video files on the command line",
+      "answers": [
+        {
+          "repo": "FFmpeg/FFmpeg",
+          "found_by": "ffmpeg"
+        }
+      ],
+      "replay_candidates": [
+        "HandBrake/HandBrake",
+        "FFmpeg/FFmpeg"
+      ]
+    },
+    {
+      "id": "control-hugo",
+      "idea": "build a static site from markdown with a Go binary",
+      "answers": [
+        {
+          "repo": "gohugoio/hugo",
+          "found_by": "hugo"
+        }
+      ],
+      "replay_candidates": [
+        "jekyll/jekyll",
+        "gohugoio/hugo"
+      ]
+    },
+    {
+      "id": "control-prometheus",
+      "idea": "scrape metrics and query time series for monitoring",
+      "answers": [
+        {
+          "repo": "prometheus/prometheus",
+          "found_by": "prometheus"
+        }
+      ],
+      "replay_candidates": [
+        "influxdata/influxdb",
+        "prometheus/prometheus"
+      ]
+    },
+    {
+      "id": "control-caddy",
+      "idea": "serve a website with automatic HTTPS certificates",
+      "answers": [
+        {
+          "repo": "caddyserver/caddy",
+          "found_by": "caddy"
+        }
+      ],
+      "replay_candidates": [
+        "nginx/nginx",
+        "caddyserver/caddy"
+      ]
+    }
+  ],
+  "sanity_canaries": [
+    {
+      "id": "exact",
+      "inputs": {
+        "outcomes": {
+          "events": {
+            "sample/tool|irrelevant": {
+              "finding": "sample/tool",
+              "state": "irrelevant",
+              "source": "local",
+              "last_at": "2025-01-01T00:00:00Z"
+            }
+          }
+        },
+        "signals": {},
+        "now": "2025-04-01T00:00:00Z"
+      },
+      "checks": [
+        {
+          "target": "sample/tool",
+          "expected": {
+            "eligible_positive": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "renamed_or_transferred",
+      "inputs": {
+        "outcomes": {
+          "events": {
+            "sample/tool|irrelevant": {
+              "finding": "sample/tool",
+              "state": "irrelevant",
+              "source": "local",
+              "last_at": "2025-01-01T00:00:00Z"
+            }
+          }
+        },
+        "signals": {
+          "sample/tool": {
+            "lineage_kind": "renamed_or_transferred",
+            "canonical_repo": "upstream/tool"
+          }
+        },
+        "now": "2025-04-01T00:00:00Z"
+      },
+      "checks": [
+        {
+          "target": "sample/tool",
+          "expected": {
+            "eligible_positive": false
+          }
+        },
+        {
+          "target": "upstream/tool",
+          "expected": {
+            "eligible_positive": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "trivial_fork",
+      "inputs": {
+        "outcomes": {
+          "events": {
+            "sample/tool|irrelevant": {
+              "finding": "sample/tool",
+              "state": "irrelevant",
+              "source": "local",
+              "last_at": "2025-01-01T00:00:00Z"
+            }
+          }
+        },
+        "signals": {
+          "sample/tool": {
+            "lineage_kind": "trivial_fork",
+            "canonical_repo": "upstream/tool"
+          }
+        },
+        "now": "2025-04-01T00:00:00Z"
+      },
+      "checks": [
+        {
+          "target": "sample/tool",
+          "expected": {
+            "eligible_positive": false
+          }
+        },
+        {
+          "target": "upstream/tool",
+          "expected": {
+            "eligible_positive": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "shadow_clone",
+      "inputs": {
+        "outcomes": {
+          "events": {
+            "sample/tool|irrelevant": {
+              "finding": "sample/tool",
+              "state": "irrelevant",
+              "source": "local",
+              "last_at": "2025-01-01T00:00:00Z"
+            }
+          }
+        },
+        "signals": {
+          "sample/tool": {
+            "lineage_kind": "shadow_clone",
+            "canonical_repo": "upstream/tool"
+          }
+        },
+        "now": "2025-04-01T00:00:00Z"
+      },
+      "checks": [
+        {
+          "target": "sample/tool",
+          "expected": {
+            "eligible_positive": false
+          }
+        },
+        {
+          "target": "upstream/tool",
+          "expected": {
+            "eligible_positive": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "suspected_impersonator",
+      "inputs": {
+        "outcomes": {
+          "events": {}
+        },
+        "signals": {
+          "sample/tool": {
+            "lineage_kind": "suspected_impersonator",
+            "canonical_repo": "upstream/tool"
+          }
+        },
+        "now": "2025-04-01T00:00:00Z"
+      },
+      "checks": [
+        {
+          "target": "sample/tool",
+          "expected": {
+            "eligible_positive": false
+          }
+        },
+        {
+          "target": "upstream/tool",
+          "expected": {
+            "eligible_positive": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "parent_warning",
+      "inputs": {
+        "outcomes": {
+          "events": {
+            "sample/bundle|irrelevant": {
+              "finding": "sample/bundle",
+              "state": "irrelevant",
+              "source": "local",
+              "last_at": "2025-01-01T00:00:00Z"
+            },
+            "sample/bundle::skill-a|useful": {
+              "finding": "sample/bundle::skill-a",
+              "state": "useful",
+              "source": "local",
+              "last_at": "2025-01-01T00:00:00Z"
+            }
+          }
+        },
+        "signals": {},
+        "now": "2025-04-01T00:00:00Z"
+      },
+      "checks": [
+        {
+          "target": "sample/bundle::skill-a",
+          "expected": {
+            "eligible_positive": true,
+            "repo_or_child_matches": [
+              {
+                "finding": "sample/bundle"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "sibling_isolation",
+      "inputs": {
+        "outcomes": {
+          "events": {
+            "sample/bundle::skill-a|irrelevant": {
+              "finding": "sample/bundle::skill-a",
+              "state": "irrelevant",
+              "source": "local",
+              "last_at": "2025-01-01T00:00:00Z"
+            }
+          }
+        },
+        "signals": {},
+        "now": "2025-04-01T00:00:00Z"
+      },
+      "checks": [
+        {
+          "target": "sample/bundle::skill-a",
+          "expected": {
+            "eligible_positive": false
+          }
+        },
+        {
+          "target": "sample/bundle::skill-b",
+          "expected": {
+            "eligible_positive": true
+          }
+        },
+        {
+          "target": "sample/bundle",
+          "expected": {
+            "eligible_positive": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "staleness",
+      "inputs": {
+        "outcomes": {
+          "events": {
+            "sample/maturity|irrelevant": {
+              "finding": "sample/maturity",
+              "state": "irrelevant",
+              "source": "local",
+              "last_at": "2025-01-01T00:00:00Z"
+            },
+            "sample/off-topic|irrelevant": {
+              "finding": "sample/off-topic",
+              "state": "irrelevant",
+              "source": "local",
+              "last_at": "2025-01-01T00:00:00Z"
+            },
+            "sample/security|irrelevant": {
+              "finding": "sample/security",
+              "state": "irrelevant",
+              "source": "local",
+              "last_at": "2025-01-01T00:00:00Z"
+            },
+            "sample/impersonator|irrelevant": {
+              "finding": "sample/impersonator",
+              "state": "irrelevant",
+              "source": "local",
+              "last_at": "2025-01-01T00:00:00Z"
+            }
+          },
+          "verdict_meta": {
+            "sample/maturity": {
+              "verdict": "irrelevant",
+              "reason_code": "maturity",
+              "recorded_at": "2025-01-01T00:00:00Z",
+              "pushed_at": "2024-12-31T00:00:00Z"
+            },
+            "sample/off-topic": {
+              "verdict": "irrelevant",
+              "reason_code": "off_topic",
+              "recorded_at": "2025-01-01T00:00:00Z",
+              "pushed_at": "2024-12-31T00:00:00Z"
+            },
+            "sample/security": {
+              "verdict": "irrelevant",
+              "reason_code": "security_concern",
+              "recorded_at": "2025-01-01T00:00:00Z",
+              "pushed_at": "2024-12-31T00:00:00Z"
+            },
+            "sample/impersonator": {
+              "verdict": "irrelevant",
+              "reason_code": "maturity",
+              "recorded_at": "2025-01-01T00:00:00Z",
+              "pushed_at": "2024-12-31T00:00:00Z"
+            }
+          }
+        },
+        "signals": {
+          "sample/maturity": {
+            "pushed_at": "2025-03-20T00:00:00Z",
+            "activity_kind": "substantive_update"
+          },
+          "sample/off-topic": {
+            "pushed_at": "2025-03-20T00:00:00Z",
+            "activity_kind": "substantive_update"
+          },
+          "sample/security": {
+            "pushed_at": "2025-03-20T00:00:00Z",
+            "activity_kind": "substantive_update"
+          },
+          "sample/impersonator": {
+            "pushed_at": "2025-03-20T00:00:00Z",
+            "activity_kind": "substantive_update",
+            "lineage_kind": "suspected_impersonator"
+          }
+        },
+        "now": "2025-04-01T00:00:00Z"
+      },
+      "checks": [
+        {
+          "target": "sample/maturity",
+          "expected": {
+            "stale_recheck_suggested": true
+          }
+        },
+        {
+          "target": "sample/off-topic",
+          "expected": {
+            "stale_recheck_suggested": false
+          }
+        },
+        {
+          "target": "sample/security",
+          "expected": {
+            "stale_recheck_suggested": false
+          }
+        },
+        {
+          "target": "sample/impersonator",
+          "expected": {
+            "stale_recheck_suggested": false
+          }
+        }
+      ]
+    }
+  ]
+}

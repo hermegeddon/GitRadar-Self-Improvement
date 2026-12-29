@@ -41,6 +41,13 @@ class RealMarksTests(LearnCase):
         self.assertEqual([m["repo"] for m in self.real()], ["a/early", "a/late"])
         self.assertEqual(self.real()[0]["at"], iso(NOON))
 
+    def test_subject_verdicts_do_not_count_as_repo_marks_or_bulk_events(self):
+        self.fixture.add("a/one::skill", "irrelevant", NOON)
+        self.fixture.add("a/one", "useful", NOON)
+        marks = self.real()
+        self.assertEqual([m["repo"] for m in marks], ["a/one"])
+        self.assertEqual(len(marks.event_times), 1)
+
     def test_no_marks_file_is_no_marks(self):
         self.assertEqual(self.learn.real_marks(self.fixture.radar), [])
 
