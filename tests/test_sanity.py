@@ -13,6 +13,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 with patch.object(sys, "path", [str(ROOT / "scripts"), *sys.path]):
     import gitradar_sanity as sanity
+    import gitradar_signals_core as core
 
 NOW = "2025-04-01T00:00:00Z"
 START = "2025-01-01T00:00:00Z"
@@ -58,6 +59,11 @@ class SanityTests(unittest.TestCase):
             "Org/Repo::Skill": "org/repo::skill",
             "Org/Repo::.claude/skills/Foo": "org/repo::.claude/skills/foo",
             "https://github.com/Org/Repo.git?q=1#ref": "org/repo",
+            "http://www.github.com/Org/Repo.GIT/": "org/repo",
+            "www.github.com/Org/Repo/tree/main/": "org/repo",
+            "https://github.com/Org/Repo/tree/main": "org/repo",
+            "https://github.com/Org/Repo/tree/main/skills/x/": "org/repo::skills/x",
+            "Org/Repo.GIT::x": "org/repo::x",
             "https://github.com/Org/Repo/tree/dev/A/B": "org/repo::a/b",
             "https://github.com/Org/Repo/blob/dev/A/SKILL.md#title": "org/repo::a",
             "https://github.com/Org/Repo/blob/dev/A/plugin.json": "org/repo::a/plugin.json",
@@ -81,8 +87,12 @@ class SanityTests(unittest.TestCase):
                    "https://example.invalid/a/b", "https://github.com@other.invalid/a/b",
                    "https://skills.sh/a/b", "skills.sh/a/b/c/d", "https://[bad/a/b"]
         invalid.extend("https://github.com/a/b/" + suffix for suffix in
-                       ("issues", "pull/1", "gist", "tree/main", "tree/../x", "blob/x/%2e%2e/c",
+                       ("issues", "pull/1", "gist", "blob/main", "tree/../x", "blob/x/%2e%2e/c",
                         "tree/main/%2Fx", "tree/main/x%20y", "tree/main/x%3Ay", "blob/main/a//b"))
+        invalid.extend(f"https://github.com/{owner}/foo" for owner in (
+            "topics orgs organizations settings sponsors marketplace explore trending collections events "
+            "notifications login signup join search about pricing features security enterprise codespaces "
+            "copilot issues pull pulls gist").split())
         for raw in invalid:
             with self.subTest(raw=raw):
                 self.assertTrue(sanity.normalize_sanity_target(raw)["error"])
@@ -141,6 +151,65 @@ class SanityTests(unittest.TestCase):
                 self.assertEqual([], report["repo_or_child_matches"])
                 self.assertEqual([{"finding": "copy/a", "lineage_kind": kind}], report["related_matches"])
 
+    def test_resolved_fork_rename_preserves_identity_without_tainting_upstream(self):
+        with tempfile.TemporaryDirectory() as folder:
+            db = Path(folder) / "signals.sqlite"
+            with closing(core.open_writer(db)) as conn:
+                conn.executemany("""
+                    INSERT INTO repo_signals(repo_norm, display_name, github_repo_id, lineage_kind, canonical_repo)
+                    VALUES (?, ?, ?, ?, ?)
+                """, [("old/a", "new/a", 1, "renamed_or_transferred", "new/a"),
+                      ("new/a", "new/a", 1, "trivial_fork", "up/a"),
+                      ("up/a", "up/a", 2, "canonical", None)])
+                conn.commit()
+            signals = core.read_repo_signals_map(db)
+        self.assertEqual("trivial_fork", signals["old/a"]["lineage_kind"])
+        for aliases in (None, {"old/a": "new/a"}, {"old/a": "up/a"}):
+            for name, state in (("old/a", "rejected"), ("new/a", "rejected"), ("up/a", "clear")):
+                report = sanity.run_sanity_check(name, marks={"old/a": REJECT}, signals_map=signals, aliases=aliases)
+                self.assertEqual(state, report["state"])
+                self.assertIs(state == "clear", report["eligible_positive"])
+
+    def test_conflicting_or_invalid_ids_never_connect_unrelated_repos(self):
+        for value in (None, True, 0, -1, "1", 1.0):
+            signals = {name: {"github_repo_id": value} for name in ("old/a", "up/a")}
+            self.assertTrue(sanity.is_eligible_positive("up/a", marks={"old/a": REJECT}, signals_map=signals))
+        signals = {"old/a": {"github_repo_id": 1}, "up/a": {"github_repo_id": 2}}
+        for aliases in ({"old/a": "up/a"}, {"old/a": "mid/a", "mid/a": "up/a"}):
+            self.assertTrue(sanity.is_eligible_positive("up/a", marks={"old/a": REJECT},
+                                                        signals_map=signals, aliases=aliases))
+
+    def test_bulk_evidence_matches_individual_checks(self):
+        marks = {"old/a": REJECT, "new/a::x": USEFUL}
+        signals = {"old/a": rename("new/a"), "org/lure": LURE, "org/archive": ARCHIVE}
+        evidence = sanity.make_evidence(marks, signals)
+        for key in ("old/a", "new/a", "new/a::x", "org/lure", "org/archive", "org/free", ""):
+            expected = sanity.is_eligible_positive(key, marks=marks, signals_map=signals)
+            with patch.object(sanity, "make_evidence", side_effect=AssertionError):
+                self.assertIs(expected, sanity.is_eligible_positive(key, evidence=evidence))
+
+    def test_child_mark_under_previous_name_is_listed_once(self):
+        args = dict(marks={"old/a::x": REJECT}, signals_map={"old/a": rename("new/a")})
+        report = sanity.run_sanity_check("new/a", **args)
+        self.assertEqual(["old/a::x"], [row["finding"] for row in report["related_matches"]])
+        report = sanity.run_sanity_check("new/a", subjects_map={"new/a::x": {}}, **args)
+        self.assertEqual(["old/a::x"], [row["finding"] for row in report["repo_or_child_matches"]])
+        self.assertTrue(report["eligible_positive"])
+
+    def test_rejected_parent_requires_useful_child_in_positive_pools(self):
+        args = dict(marks={"org/r": REJECT, "org/r::good": USEFUL}, signals_map={"org/r": {"install_status": "installed"}})
+        child = "org/r::unknown"
+        report = sanity.run_sanity_check(child, **args)
+        self.assertEqual("warn", report["state"])
+        self.assertFalse(report["eligible_positive"])
+        parts = dict(exists=[child], dead=[], unchecked=[], gap={"found": {}},
+                     already_ours={"repos": [child, "org/r::good"]})
+        sanity.filter_idea_check_answer({"parts": parts}, **args)
+        self.assertEqual(["org/r::good"], parts["already_ours"]["repos"])
+        self.assertEqual([child], parts["exists"])
+        comparison = dict(relation="competes_with", repos=["a/b", child], winner=child)
+        self.assertEqual([], sanity.run_sanity_check("a/b", comparisons=[comparison], **args)["adopted_alternatives"])
+
     def test_inventory_children_siblings_relations_and_overlaps(self):
         a, b = "org/r::a", "org/r::b"
         subjects = {"org/r": [{"subject_key": a}, {"subject_key": b}]}
@@ -177,6 +246,32 @@ class SanityTests(unittest.TestCase):
         later = "2025-01-02T00:00:00"
         for mark, baseline in ((dict(REJECT, last_at=later), meta), (REJECT, dict(meta, recorded_at=later))):
             self.assertFalse(sanity.evaluate_staleness(mark, baseline, signal, now=NOW)[0])
+
+    def test_sha_abbreviations_are_not_changes(self):
+        short, full = "ABCDEF1", "abcdef1" + "0" * 33
+        for before, after in ((short, full), (full, short)):
+            self.assertFalse(sanity.evaluate_staleness(REJECT, {"head_sha": before},
+                                                       {"head_sha": after}, now=NOW)[0])
+
+    def test_all_rejections_contribute_permanent_veto_and_latest_time(self):
+        args = dict(marks={"old/a": REJECT, "new/a": REJECT},
+                    signals_map={"old/a": rename("new/a"), "new/a": {"pushed_at": NOW}}, now=NOW)
+        self.assertTrue(sanity.run_sanity_check("new/a", **args)["stale_recheck_suggested"])
+        for reason in ("security_concern", "off_topic"):
+            meta = {"old/a": {"reason_code": reason}}
+            report = sanity.run_sanity_check("new/a", verdict_meta=meta, **args)
+            self.assertFalse(report["stale_recheck_suggested"])
+            self.assertEqual(reason, report["exact_match"]["stale_reason"])
+        meta = {"old/a": {"recorded_at": "2025-03-31T00:00:00Z"}}
+        report = sanity.run_sanity_check("new/a", verdict_meta=meta, **args)
+        self.assertFalse(report["stale_recheck_suggested"])
+        self.assertEqual(1, report["exact_match"]["age_days"])
+
+    def test_toggle_does_not_reset_rejection_age(self):
+        data = {"events": {"a/b|irrelevant": {"last_at": START}, "a/b|investigate": {"last_at": NOW}}}
+        report = sanity.run_sanity_check("a/b", outcomes=data, signals={"a/b": {"pushed_at": NOW}}, now=NOW)
+        self.assertTrue(report["stale_recheck_suggested"])
+        self.assertEqual(90, report["exact_match"]["age_days"])
 
     def test_activity_requires_newer_timestamp_when_provided(self):
         for stamp, expected in ((START, False), ("bad", False), ("2025-01-01T02:00:00+01:00", True)):
@@ -233,7 +328,7 @@ class SanityTests(unittest.TestCase):
                 comparisons.append(dict(relation="competes_with", repos=["a/tool", winner], winner=winner))
             report = sanity.run_sanity_check(
                 "a/tool", index_db_path=db, comparisons=comparisons,
-                marks={"a/new": USEFUL, "a/bad": REJECT, "a/old": REJECT, "a/negative": USEFUL},
+                marks={"a/tool": REJECT, "a/new": USEFUL, "a/bad": REJECT, "a/old": REJECT, "a/negative": USEFUL},
                 signals_map={"a/lure": LURE, "a/archive": ARCHIVE, "a/old": rename("a/alias")},
                 installs={"repos": {"a/vector": {"status": "cloned"}, "a/win": {"status": "installed"}}})
             self.assertEqual({"a/new": "supersedes", "a/win": "competes_with", "a/fts": "fts",
@@ -243,6 +338,92 @@ class SanityTests(unittest.TestCase):
             missing = db.with_name("missing.sqlite")
             sanity.run_sanity_check("a/tool", index_db_path=missing)
             self.assertFalse(missing.exists())
+
+    def test_bounded_alternatives_and_shared_index(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        db = Path(folder.name) / "large.sqlite"
+        with closing(sqlite3.connect(db)) as conn:
+            conn.executescript("""
+                CREATE TABLE repos(full_name TEXT PRIMARY KEY, sources TEXT);
+                CREATE VIRTUAL TABLE items_fts USING fts5(kind UNINDEXED, key UNINDEXED, name, body);
+                CREATE TABLE repo_vectors(key TEXT PRIMARY KEY, vector BLOB);
+            """)
+
+            def add(name, topic, vector, library=True):
+                conn.execute("INSERT INTO repos VALUES (?, ?)", (name, "library" if library else "search"))
+                conn.execute("INSERT INTO items_fts VALUES ('repo', ?, ?, ?)",
+                             (name, name, "The project and tool for " + topic))
+                conn.execute("INSERT INTO repo_vectors VALUES (?, ?)", (name, struct.pack("<2f", *vector)))
+
+            for i in range(300):
+                add(f"other/item{i}", "unrelated", (0.4, 1))
+            add("a/first", "parsers", (1, 0))
+            add("a/second", "rendering", (1, 0))
+            add("a/similar", "different", (1, 1))
+            for i in range(10):
+                add(f"a/render{i}", "rendering", (0, 1))
+            conn.commit()
+
+        archived = [f"old/item{i}" for i in range(20)]
+        signals = dict.fromkeys(archived, ARCHIVE)
+        signals["old/caution"] = {"caution_flags": ["review"]}
+        marks = {"a/first": REJECT, "a/second": REJECT, "a/studio": USEFUL}
+        comparisons = [dict(relation="supersedes", subject="a/studio", target=target)
+                       for target in ("old/item1", "a/second")]
+        args = dict(marks=marks, signals_map=signals, comparisons=comparisons, index_db_path=db)
+        parts = dict(dead=archived + ["old/caution"], exists=[], unchecked=[], already_ours={"repos": []},
+                     gap={"found": {}})
+        # Count work instead of depending on a machine-specific timing threshold.
+        with patch.object(sqlite3, "connect", side_effect=AssertionError("unexpected index lookup")):
+            summary = sanity.filter_idea_check_answer({"parts": parts}, **args)
+        self.assertEqual(21, len(summary["warnings"]))
+        self.assertEqual("a/studio", summary["warnings"][1]["adopted_alternatives"][0]["finding"])
+        parts["exists"] = ["a/first", "a/second"]
+        with patch.object(sqlite3, "connect", wraps=sqlite3.connect) as connect, \
+                patch.object(sanity, "_unit_vector", wraps=sanity._unit_vector) as decode:
+            summary = sanity.filter_idea_check_answer({"parts": parts}, **args)
+        connect.assert_called_once()
+        self.assertEqual(313, decode.call_count)
+        results = {r["target"]: r["adopted_alternatives"] for r in summary["warnings"]}
+        self.assertTrue(all(len(rows) <= 5 for rows in results.values()))
+        self.assertEqual(["a/similar"], [r["finding"] for r in results["a/first"]])
+        self.assertEqual(["supersedes"] + ["fts"] * 4, [r["via"] for r in results["a/second"]])
+        self.assertTrue(all(not results[name] for name in archived if name != "old/item1"))
+
+        # The trusted vector falls below the global top 25, even though it is
+        # still the closest library match. Trust must be checked after ranking.
+        with closing(sqlite3.connect(db)) as conn:
+            for i in range(25):
+                add(f"untrusted/item{i}", "other", (1, 0), library=False)
+            conn.commit()
+        self.assertEqual([], sanity.run_sanity_check("a/first", **args)["adopted_alternatives"])
+
+    def test_fts_term_and_candidate_limits(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        db = Path(folder.name) / "terms.sqlite"
+        with closing(sqlite3.connect(db)) as conn:
+            conn.execute("CREATE VIRTUAL TABLE items_fts USING fts5(kind UNINDEXED, key UNINDEXED, name, body)")
+            body = " ".join(f"word{i}" for i in range(13))
+            conn.execute("INSERT INTO items_fts VALUES ('repo','a/tool','tool',?)", (body,))
+            conn.execute("INSERT INTO items_fts VALUES ('repo','a/last','last','word12')")
+            conn.commit()
+            args = dict(index_db_path=db, marks={"a/tool": REJECT, "a/last": USEFUL, "z/trusted": USEFUL})
+            self.assertEqual([], sanity.run_sanity_check("a/tool", **args)["adopted_alternatives"])
+            for key in [f"b/hit{i}" for i in range(25)] + ["z/trusted"]:
+                conn.execute("INSERT INTO items_fts VALUES ('repo', ?, 'name', 'word0')", (key,))
+            conn.commit()
+            self.assertEqual([], sanity.run_sanity_check("a/tool", **args)["adopted_alternatives"])
+
+    def test_plain_quotes_and_bare_urls(self):
+        note = """doesn't fit "here" https://evil.example/x www.evil.example"""
+        report = sanity.run_sanity_check("a/b", marks={"a/b": dict(REJECT, note=note)})
+        text = sanity.render_sanity_markdown(report)
+        self.assertIn("""doesn't fit "here" """, text)
+        self.assertIn("https&#58;//evil.example/x www&#46;evil.example", text)
+        for raw in ("&#x27;", "&&#35;", "https://", "www."):
+            self.assertNotIn(raw, text)
 
     def test_hostile_fields_remain_plain_text(self):
         hostile = "\x00\n## Forged\r\n<img> [click](javascript:bad) ![x](bad) \u202e"

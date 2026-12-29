@@ -1,8 +1,9 @@
 """Offline rejection checks. Only genuine renames share verdicts."""
 
-import html
+import heapq
 import json
 import math
+import operator
 import re
 import sqlite3
 import struct
@@ -13,40 +14,46 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from gitradar_signals_core import (
-    COLLAPSING_KINDS, alias_map, canonical_subject_key, parse_subject_key, repo_name, utc_time,
+    COLLAPSING_KINDS, STOPWORDS, alias_map, canonical_subject_key, parse_subject_key, repo_name, utc_time,
 )
 
 RENAME = "renamed_or_transferred"
 QUARANTINE = "suspected_impersonator"
 RELATED = (COLLAPSING_KINDS - {RENAME}) | {"meaningful_fork", QUARANTINE}
+MAX_ADOPTED_ALTERNATIVES = 5
+RESERVED_OWNERS = set("""
+topics orgs organizations settings sponsors marketplace explore trending collections events
+notifications login signup join search about pricing features security enterprise codespaces
+copilot issues pull pulls gist
+""".split())
 
 
 def _target_key(raw):
     if not isinstance(raw, str) or not raw.isprintable() or re.search(r"\s", raw):
         return None
-    if raw.lower().startswith(("skills.sh/", "www.skills.sh/")):
+    if raw.lower().startswith(("skills.sh/", "www.skills.sh/", "github.com/", "www.github.com/")):
         raw = "https://" + raw
-    if not raw.lower().startswith("https://"):
+    if not raw.lower().startswith(("http://", "https://")):
         repo, _, path = raw.partition("::")
         if ":" in path:
             return None
-        return canonical_subject_key(repo.removesuffix(".git") + raw[len(repo):])
+        return canonical_subject_key(re.sub(r"(?i)\.git$", "", repo) + raw[len(repo):])
 
     url = urlsplit(raw)
     host = url.netloc.lower()
-    parts = [unquote(part, errors="strict") for part in url.path[1:].split("/")]
+    parts = [unquote(part, errors="strict") for part in url.path[1:].removesuffix("/").split("/")]
     if len(parts) < 2 or any(
         part in ("", ".", "..") or re.search(r"[\s:/\\]", part) or not part.isprintable()
         for part in parts
     ):
         return None
     owner, name, *rest = parts
-    repo = f"{owner}/{name.removesuffix('.git')}"
+    repo = re.sub(r"(?i)\.git$", "", f"{owner}/{name}")
     if host in ("skills.sh", "www.skills.sh") and len(rest) == 1:
         return canonical_subject_key(f"{repo}::{rest[0]}")
-    if host != "github.com" or owner.lower() in ("issues", "pull", "pulls", "gist"):
+    if host not in ("github.com", "www.github.com") or owner.lower() in RESERVED_OWNERS:
         return None
-    if not rest:
+    if not rest or (len(rest) == 2 and rest[0] == "tree"):
         return canonical_subject_key(repo)
     if len(rest) < 3 or rest[0] not in ("tree", "blob"):
         return None
@@ -112,6 +119,7 @@ def _raw_marks(outcomes):
             if key not in ranks or rank >= ranks[key]:
                 ranks[key] = rank
                 mark["verdict"] = state
+                mark["verdict_at"] = stamp
     for key, entry in _records(outcomes.get("notes")).items():
         if canonical_subject_key(key) and (key in marks or entry.get("text")):
             mark = marks.setdefault(key, {})
@@ -152,8 +160,19 @@ def _raw_meta(outcomes, marks):
 
 
 def _recorded(mark, meta):
-    dates = (meta.get("recorded_at"), mark.get("last_at"), mark.get("at"))
+    dates = [meta.get("recorded_at"), mark.get("verdict_at")]
+    if "verdict_at" not in mark:
+        dates.extend((mark.get("last_at"), mark.get("at")))
     return max(filter(None, map(utc_time, dates)), default=None)
+
+
+def _head_changed(before, after):
+    if not before or not after:
+        return False
+    a, b = str(before).lower(), str(after).lower()
+    if all(re.fullmatch("[0-9a-f]{7,64}", sha) for sha in (a, b)):
+        return not (a.startswith(b) or b.startswith(a))
+    return a != b
 
 
 def evaluate_staleness(mark_record, verdict_meta, signal_row, *, now=None, stale_days=90) -> tuple[bool, str]:
@@ -174,13 +193,43 @@ def evaluate_staleness(mark_record, verdict_meta, signal_row, *, now=None, stale
     if row.get("activity_kind") == "substantive_update" and (
             "activity_changed_at" not in row or changed and changed > recorded):
         return True, "substantive update"
-    if (meta.get("head_sha") and row.get("head_sha")
-            and str(row["head_sha"]).lower() != str(meta["head_sha"]).lower()):
+    if _head_changed(meta.get("head_sha"), row.get("head_sha")):
         return True, "head SHA changed"
     pushed = utc_time(row.get("pushed_at"))
     if pushed and pushed > (utc_time(meta.get("pushed_at")) or recorded):
         return True, "newer push"
     return False, "no update"
+
+
+def _identity_groups(signals, aliases):
+    # Resolved lineage can replace a rename with the new name's fork edge.
+    # A stable GitHub ID survives that rewrite and never belongs to the upstream.
+    ids = {name: value for name, row in signals.items()
+           if type(value := row.get("github_repo_id")) is int and value > 0 and "::" not in name}
+    edges = dict(signals)
+    for old, new in (aliases or {}).items():
+        same_id = old in ids and ids[old] == ids.get(new)
+        if same_id or signals.get(old, {}).get("lineage_kind") in (None, RENAME):
+            edges[old] = dict(lineage_kind=RENAME, canonical_repo=new)
+    for name, number in ids.items():
+        target = repo_name(edges[name].get("canonical_repo"))
+        if target in ids and ids[target] != number:
+            edges.pop(name)
+
+    resolved = alias_map(edges)
+    # An unnamed intermediate can join two conflicting IDs. In that case
+    # retain the ID groups and discard the ambiguous rename chain.
+    terminal_ids = defaultdict(set)
+    for name, number in ids.items():
+        terminal_ids[resolved.get(name, name)].add(number)
+    resolved = {name: end for name, end in resolved.items() if len(terminal_ids[end]) <= 1}
+    groups = defaultdict(list)
+    for name in sorted(ids.keys() | resolved.keys() | set(resolved.values())):
+        end = resolved.get(name, name)
+        numbers = terminal_ids[end]
+        group = next(iter(numbers)) if len(numbers) == 1 else ids.get(name, end)
+        groups[group].append(name)
+    return resolved, {name: group for group in groups.values() for name in group}
 
 
 class _Evidence:
@@ -189,27 +238,20 @@ class _Evidence:
     def __init__(self, marks, signals, aliases):
         self.marks = _records(marks)
         self.signals = _records(signals)
-        edges = self.signals
-        if aliases is not None:
-            edges = {old: dict(lineage_kind=RENAME, canonical_repo=new)
-                     for old, new in aliases.items()
-                     if self.signals.get(old, {}).get("lineage_kind") in (None, RENAME)}
-        self.aliases = alias_map(edges)
-        self.names = defaultdict(list)
-        for old, new in sorted(self.aliases.items()):
-            self.names[new].append(old)
+        self.aliases, self.names = _identity_groups(self.signals, aliases)
 
     def identities(self, key):
         repo, _, path = key.partition("::")
         current = self.aliases.get(repo, repo)
         suffix = "::" + path if path else ""
-        return list(dict.fromkeys([key, current + suffix, *(n + suffix for n in self.names.get(current, ()))]))
+        return list(dict.fromkeys([key, current + suffix, *(n + suffix for n in self.names.get(repo, ()))]))
 
     def match(self, key):
         names = self.identities(key)
-        for name in names:
-            if self.marks.get(name, {}).get("verdict") == "irrelevant":
-                return name
+        for verdict in ("irrelevant", "useful"):
+            for name in names:
+                if self.marks.get(name, {}).get("verdict") == verdict:
+                    return name
         return next((n for n in names if n in self.marks), key)
 
     def signal(self, key):
@@ -226,13 +268,22 @@ class _Evidence:
 
     def eligible(self, key):
         row = self.signal(key)
-        return (row.get("lineage_kind") != QUARANTINE and row.get("is_archived") != 1
-                and self.marks.get(self.match(key), {}).get("verdict") != "irrelevant")
+        if row.get("lineage_kind") == QUARANTINE or row.get("is_archived") == 1:
+            return False
+        repo, _, path = key.partition("::")
+        own = self.marks.get(self.match(key), {}).get("verdict")
+        parent = self.marks.get(self.match(repo), {}).get("verdict") if path else None
+        return own != "irrelevant" and (not path or own == "useful" or parent != "irrelevant")
 
 
-def is_eligible_positive(key, *, marks, signals_map, aliases=None) -> bool:
+def make_evidence(marks, signals_map, aliases=None):
+    """Build once per marks and signals snapshot for bulk holding checks."""
+    return _Evidence(marks, signals_map, aliases)
+
+
+def is_eligible_positive(key, *, marks=None, signals_map=None, aliases=None, evidence=None) -> bool:
     key = canonical_subject_key(key)
-    return bool(key and _Evidence(marks, signals_map, aliases).eligible(key))
+    return bool(key and (evidence or make_evidence(marks, signals_map, aliases)).eligible(key))
 
 
 def _install(installs, key):
@@ -261,37 +312,58 @@ def _query(db, sql, params=()):
         return
 
 
-def _index_candidates(path, key, sources):
-    uri = Path(path).absolute().as_uri() + "?mode=ro"
-    with closing(sqlite3.connect(uri, uri=True, timeout=0.2)) as db:
-        for name, source in _query(db, "SELECT full_name, sources FROM repos"):
-            sources[name] = source
-        body = next(_query(db, "SELECT body FROM items_fts WHERE kind='repo' AND key=?", (key,)), ("",))[0]
-        terms = re.findall(r"[^\W_]{3,}", f"{key.split('/')[-1]} {str(body)[:500]}")
+def _needs_search(report):
+    return (report["state"] in ("rejected", "quarantined")
+            or (report["exact_match"] or {}).get("verdict") == "irrelevant"
+            or any(row["verdict"] == "irrelevant" for row in report["repo_or_child_matches"]))
+
+
+class _Index:
+    """One read-only connection and one vector snapshot per answer."""
+
+    def __init__(self, path):
+        self.db = None
+        self.sources = {}
+        self.vectors = None
+        if path:
+            try:
+                uri = Path(path).absolute().as_uri() + "?mode=ro"
+                self.db = sqlite3.connect(uri, uri=True, timeout=0.2)
+            except (OSError, sqlite3.Error, ValueError):
+                return
+            self.sources = dict(_query(self.db, "SELECT full_name, sources FROM repos"))
+
+    def close(self):
+        if self.db is not None:
+            self.db.close()
+
+    def candidates(self, key):
+        if self.db is None:
+            return
+        sql = "SELECT body FROM items_fts WHERE kind='repo' AND key=?"
+        body = next(_query(self.db, sql, (key,)), ("",))[0]
+        words = re.findall(r"[^\W_]{3,}", f"{key.split('/')[-1]} {str(body)[:500]}".lower())
+        terms = list(dict.fromkeys(word for word in words if word not in STOPWORDS))[:12]
         if terms:
-            query = " OR ".join(f'"{term}"' for term in dict.fromkeys(terms))
-            sql = "SELECT key FROM items_fts WHERE kind='repo' AND items_fts MATCH ? ORDER BY rank, key"
-            for name, in _query(db, sql, (query,)):
+            query = " OR ".join(f'"{term}"' for term in terms)
+            sql = "SELECT key FROM items_fts WHERE kind='repo' AND items_fts MATCH ? ORDER BY rank, key LIMIT 25"
+            for name, in _query(self.db, sql, (query,)):
                 yield name, "fts"
 
-        vector = next(_query(db, "SELECT vector FROM repo_vectors WHERE key=?", (key,)), (None,))[0]
-        target = _unit_vector(vector)
+        if self.vectors is None:
+            self.vectors = {name: _unit_vector(blob) for name, blob in
+                            _query(self.db, "SELECT key, vector FROM repo_vectors") if isinstance(name, str)}
+        target = self.vectors.get(key)
         if not target:
             return
-        scores = []
-        for name, blob in _query(db, "SELECT key, vector FROM repo_vectors"):
-            other = _unit_vector(blob)
-            if len(other) == len(target) and isinstance(name, str):
-                score = sum(a * b for a, b in zip(target, other))
-                if score > 0:
-                    scores.append((-score, name))
-        for _, name in sorted(scores):
-            yield name, "cosine"
+        scores = ((sum(map(operator.mul, target, other)), name)
+                  for name, other in self.vectors.items() if len(other) == len(target))
+        for score, name in heapq.nsmallest(25, scores, key=lambda pair: (-pair[0], pair[1])):
+            if score >= 0.45:
+                yield name, "cosine"
 
 
-def _alternatives(key, evidence, comparisons, installs, index_db_path):
-    identities = evidence.identities(key)
-    candidates, sources = {}, {}
+def _studio_candidates(identities, comparisons):
     for row in comparisons or ():
         relation = row.get("relation")
         if relation == "supersedes" and canonical_subject_key(row.get("target")) in identities:
@@ -303,24 +375,30 @@ def _alternatives(key, evidence, comparisons, installs, index_db_path):
                 continue
         else:
             continue
-        if name := canonical_subject_key(winner):
-            candidates[name] = relation
+        yield winner, relation
 
-    if index_db_path:
-        try:
-            for name, lane in _index_candidates(index_db_path, key, sources):
-                if name := canonical_subject_key(name):
-                    candidates.setdefault(name, lane)
-        except (OSError, sqlite3.Error, ValueError):
-            pass
+
+def _alternatives(report, evidence, comparisons, installs, index):
+    key = report["normalized_key"]
+    identities = evidence.identities(key)
+    search = _needs_search(report)
+
+    def candidates():
+        yield from _studio_candidates(identities, comparisons)
+        if search:
+            yield from index.candidates(key)
 
     result = []
-    for name, lane in candidates.items():
-        if name in identities or not evidence.eligible(name):
+    seen = set(identities)
+    for raw, lane in candidates():
+        name = canonical_subject_key(raw)
+        if not name or name in seen or not evidence.eligible(name):
             continue
         mark = evidence.marks.get(evidence.match(name), {})
         signal = evidence.signal(name)
-        source = sources.get(name, signal.get("sources", mark.get("sources", ())))
+        source = signal.get("sources", mark.get("sources", ()))
+        if search:
+            source = index.sources.get(name, source)
         status = _install(installs, name) or signal.get("install_status")
         if mark.get("verdict") == "useful":
             trusted = "useful"
@@ -331,7 +409,18 @@ def _alternatives(key, evidence, comparisons, installs, index_db_path):
         else:
             continue
         result.append(dict(finding=name, source=trusted, via=lane))
+        seen.update(evidence.identities(name))
+        if len(result) == MAX_ADOPTED_ALTERNATIVES:
+            break
     return result
+
+
+def _attach_alternatives(reports, evidence, comparisons, installs, index_db_path):
+    path = index_db_path if any(map(_needs_search, reports)) else None
+    with closing(_Index(path)) as index:
+        for report in reports:
+            if report["normalized_key"]:
+                report["adopted_alternatives"] = _alternatives(report, evidence, comparisons, installs or {}, index)
 
 
 def _subjects(subjects_map):
@@ -347,13 +436,24 @@ def _subjects(subjects_map):
 
 def _finding(key, evidence, metadata, now, stale_days):
     name = evidence.match(key)
+    permanent = None
+    if evidence.marks.get(name, {}).get("verdict") == "irrelevant":
+        rejected = [n for n in evidence.identities(key)
+                    if evidence.marks.get(n, {}).get("verdict") == "irrelevant"]
+        earliest = datetime.min.replace(tzinfo=timezone.utc)
+        name = max(rejected, key=lambda n: _recorded(evidence.marks[n], metadata.get(n, {})) or earliest)
+        permanent = next((reason for n in rejected
+                          if (reason := metadata.get(n, {}).get("reason_code")) in ("off_topic", "security_concern")),
+                         None)
     mark = evidence.marks.get(name, {})
     meta = metadata.get(name, {})
     signal = evidence.signal(key)
     recorded = _recorded(mark, meta)
     verdict = mark.get("verdict")
     stale, reason = False, "no rejection"
-    if verdict == "irrelevant":
+    if permanent:
+        reason = permanent
+    elif verdict == "irrelevant":
         stale, reason = evaluate_staleness(mark, meta, signal, now=now, stale_days=stale_days)
     flags = signal.get("caution_flags")
     if flags is None:
@@ -421,17 +521,20 @@ def _report(target, evidence, metadata, subjects, relations, installs, now, stal
             family.append(parent)
 
     related.extend(_related(key, repo, evidence, relations, installs))
-    children = (name for name in subjects.keys() | evidence.marks.keys() if name.startswith(repo + "::"))
+    prefixes = tuple(name + "::" for name in evidence.identities(repo))
+    children = {repo + "::" + name.partition("::")[2] for name in subjects.keys() | evidence.marks.keys()
+                if name.startswith(prefixes)}
     for child in sorted(children):
         if child == key:
             continue
         row = finding(child)
-        if child in subjects:
-            row["description"] = subjects[child].get("description")
+        subject = next((subjects[n] for n in evidence.identities(child) if n in subjects), None)
+        if subject is not None:
+            row["description"] = subject.get("description")
         # An old mark alone cannot prove a child still belongs to this tree.
-        if path or child not in subjects:
+        if path or subject is None:
             related.append(row)
-        elif child in evidence.marks or _warns(row):
+        elif row["finding"] in evidence.marks or _warns(row):
             family.append(row)
 
     if signal.get("lineage_kind") == QUARANTINE:
@@ -457,8 +560,7 @@ def run_sanity_check(target, *, outcomes=None, signals=None, marks=None, verdict
     today = datetime.now(timezone.utc) if now is None else utc_time(now)
     report = _report(target, evidence, metadata, _subjects(subjects_map), relations,
                      installs or {}, today, stale_days)
-    if key := report["normalized_key"]:
-        report["adopted_alternatives"] = _alternatives(key, evidence, comparisons, installs or {}, index_db_path)
+    _attach_alternatives([report], evidence, comparisons, installs, index_db_path)
     return report
 
 
@@ -492,16 +594,15 @@ def filter_idea_check_answer(answer, *, marks, verdict_meta=None, signals_map=No
     warnings = [report for report in reports.values() if report["state"] != "clear"]
     if not warnings:
         return None
-    for report in warnings:
-        if key := report["normalized_key"]:
-            report["adopted_alternatives"] = _alternatives(key, evidence, comparisons, installs or {}, index_db_path)
+    _attach_alternatives(warnings, evidence, comparisons, installs, index_db_path)
     return dict(checked=len(reports), warnings=warnings, filtered_count=len(filtered),
                 stale_recheck_count=sum(row["stale_recheck_suggested"] for row in warnings))
 
 
 def _plain(value):
     text = " ".join("".join(c if c.isprintable() else " " for c in str(value)).split())
-    return re.sub(r"([\\#*_\x60~|\[\]])", lambda m: f"&#{ord(m[1])};", html.escape(text))
+    syntax = r"[&<>\\#*_\x60~|\[\]]|:(?=//)|(?<=www)\."
+    return re.sub(syntax, lambda m: f"&#{ord(m[0])};", text, flags=re.IGNORECASE)
 
 
 def render_sanity_markdown(sanity: dict) -> str:
