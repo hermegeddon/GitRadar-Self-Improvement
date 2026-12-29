@@ -1,0 +1,288 @@
+"""Offline checks for private decomposition and trusted building blocks."""
+
+import ast
+import io
+import json
+import sqlite3
+import struct
+import tempfile
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from test_gitradar import ROOT, load_module
+
+
+dec = load_module("decompose", "scripts/gitradar_decompose.py")
+# Use the production schema without importing the POSIX-only index CLI on Windows.
+_index = ast.parse((ROOT / "scripts/gitradar-index.py").read_text(encoding="utf-8"))
+SCHEMA = next(ast.literal_eval(node.value) for node in _index.body if isinstance(node, ast.Assign)
+              and any(isinstance(t, ast.Name) and t.id == "SCHEMA" for t in node.targets))
+ENABLED = {"decompose.enabled": True}
+
+
+def capability(title, i=1, platform="any"):
+    return {"id": f"cap-{i}", "title": title, "queries": [title], "required_platform": platform}
+
+
+def plan(n=3):
+    titles = ("ingest", "archive", "export", "share", "publish", "tag")
+    return {"sub_capabilities": [capability(title, i) for i, title in enumerate(titles[:n], 1)]}
+
+
+def completion(data):
+    content = data if isinstance(data, str) else json.dumps(data)
+    return io.BytesIO(json.dumps({"choices": [{"message": {"content": content}}]}).encode())
+
+
+class DecomposerTests(unittest.TestCase):
+    def test_loopback_requires_exact_host_and_no_credentials(self):
+        for url in ("https://localhost", "http://127.0.0.1:8080/chat", "https://[::1]:443/"):
+            self.assertTrue(dec.is_loopback_url(url), url)
+        for url in ("http://localhost.example.org", "file://localhost", "http://@localhost",
+                    "http://user:pass@127.0.0.1", "http://localhost@example.org", "http://[::1]extra",
+                    "http://localhost:bad", "http://[::", "http://localhost\n", None):
+            self.assertFalse(dec.is_loopback_url(url), url)
+
+    def test_disabled_remote_and_no_budget_never_open(self):
+        opener = Mock()
+        self.assertEqual(dec.Decomposer({}, opener=opener).decompose("sync")["reason"], "decompose disabled")
+        remote = ENABLED | {"decompose.endpoint": "https://example.org/chat"}
+        for allow in (False, 1, "true"):
+            client = dec.Decomposer(remote | {"decompose.allow_remote": allow}, opener=opener)
+            self.assertEqual(client.decompose("sync")["reason"], "non-loopback endpoint refused")
+        client = dec.Decomposer(remote | {"decompose.allow_remote": True}, opener=opener)
+        self.assertEqual(client.decompose("sync", timeout=0)["method"], "deterministic")
+        opener.assert_not_called()
+        opener.return_value = completion(plan())
+        self.assertEqual(client.decompose("sync")["method"], "llm")
+
+    def test_proxy_free_and_no_redirect(self):
+        with patch("urllib.request.getproxies", return_value={"http": "http://example.org"}) as proxies:
+            opener = dec.Decomposer(ENABLED).opener.__self__
+            proxies.assert_not_called()
+        redirects = [h for h in opener.handlers if isinstance(h, urllib.request.HTTPRedirectHandler)]
+        self.assertEqual(len(redirects), 1)
+        req = urllib.request.Request("http://localhost")
+        for code in (301, 302, 303, 307, 308):
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                redirects[0].redirect_request(req, None, code, "", {}, "https://example.org")
+            caught.exception.close()
+
+    def test_scrub_before_send_and_use_configured_request(self):
+        opener = Mock(return_value=completion(plan()))
+        settings = ENABLED | {"decompose.model": "sample", "decompose.api_key_env": "TEST_KEY",
+                              "decompose.timeout": 6}
+        client = dec.Decomposer(settings, {"TEST_KEY": "placeholder"}, opener)
+        sections = {"problem": ["keep", {"notes": "omit", "Note": "omit", "mvp": "/mnt/omit"}],
+                    "notes": ["omit"], "mvp": "file:///tmp/omit"}
+        result = client.decompose("https://example.org\nNotes: omit\n/home/omit\n/Users/omit\n"
+                                  + r"C:\Program Files\omit",
+                                  brief_sections=sections, phrases_hint=[r"\\omit\share"], timeout=2)
+        self.assertEqual(result["method"], "llm")
+        request, = opener.call_args.args
+        self.assertEqual(opener.call_args.kwargs["timeout"], 2)
+        self.assertEqual(request.get_header("Authorization"), "Bearer placeholder")
+        body = json.loads(request.data)
+        self.assertNotIn("omit", str(body))
+        self.assertNotIn("placeholder", str(body))
+        self.assertIn("keep", str(body))
+        self.assertIn("https://example.org", str(body))
+        self.assertEqual(body["model"], "sample")
+        self.assertEqual((body["temperature"], body["max_tokens"]), (0, 600))
+        self.assertEqual(body["chat_template_kwargs"], {"enable_thinking": False})
+
+    def test_schema_boundaries_and_trimming(self):
+        for n in range(3, 6):
+            response = plan(n)
+            response["sub_capabilities"][0]["queries"] = [" ingest "]
+            client = dec.Decomposer(ENABLED, opener=Mock(return_value=completion(response)))
+            result = client.decompose("storage")
+            self.assertEqual(result["sub_capabilities"], plan(n)["sub_capabilities"])
+            self.assertEqual((result["method"], result["reason"]), ("llm", ""))
+            self.assertEqual(result["constraints"]["platform"], "any")
+
+    def test_malformed_output_falls_back_wholesale(self):
+        invalid = ["not JSON", [], {}, plan(2), plan(6), plan() | {"constraints": {"platform": "bad"}}]
+        for change in ({"id": "cap-2"}, {"title": "archive"}, {"title": "bad\ntext"},
+                       {"title": "x" * 121}, {"title": "<img>"}, {"required_platform": "other"},
+                       {"queries": ["<b>"]}, {"queries": [""]}, {"queries": "text"},
+                       {"queries": ["a"] * 5}, {"notes": "x"}):
+            response = plan()
+            response["sub_capabilities"][0].update(change)
+            invalid.append(response)
+        for data in invalid:
+            with self.subTest(data=data):
+                client = dec.Decomposer(ENABLED, opener=Mock(return_value=completion(data)))
+                result = client.decompose("sync")
+                self.assertTrue(result["reason"])
+                self.assertEqual(dict(result, reason=""), dec.deterministic_decompose("sync"))
+
+    def test_transport_errors_do_not_expose_details(self):
+        for error in (TimeoutError("private"), urllib.error.HTTPError("private", 503, "", {}, None)):
+            result = dec.Decomposer(ENABLED, opener=Mock(side_effect=error)).decompose("sync")
+            self.assertEqual(result["method"], "deterministic")
+            self.assertNotIn("private", str(result))
+
+    def test_clauses_hints_and_facets(self):
+        result = dec.deterministic_decompose("Scan and index, scan; store\nshare",
+                                             phrases_hint=["publish"], brief_sections={"notes": "omit"})
+        self.assertEqual([c["title"] for c in result["sub_capabilities"]],
+                         ["Scan", "index", "store", "share", "publish"])
+        for idea in ("", "sync", "sync and sync", "a; b"):
+            caps = dec.deterministic_decompose(idea)["sub_capabilities"]
+            self.assertEqual(len({c["title"] for c in caps}), 3)
+            self.assertTrue(all(c["queries"][0] for c in caps))
+
+
+class HoldingsTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = Path(folder.name) / "index #1.sqlite"
+        self.db = sqlite3.connect(self.path)
+        self.addCleanup(self.db.close)
+        self.db.executescript(SCHEMA)
+
+    def add(self, key, body, library=True, vector=None):
+        sources = ["library"] if library else ["discovery"]
+        self.db.execute("INSERT INTO repos(full_name, display_name, description, sources) VALUES(?,?,?,?)",
+                        (key, key, body, json.dumps(sources)))
+        self.db.execute("INSERT INTO items_fts VALUES('repo',?,?,?)", (key, key, body))
+        if vector:
+            self.db.execute("INSERT INTO repo_vectors VALUES(?,?)", (key, struct.pack("<2f", *vector)))
+        self.db.commit()
+
+    def match(self, query="ingest", platform="any", **kwargs):
+        return dec.match_trusted_building_blocks(
+            [capability(query, platform=platform)], index_db_path=self.path, **kwargs)[0]
+
+    def test_zero_bleed_before_limit_or_vector_fusion(self):
+        for key in ("bad/ingest", "new/ingest", "lure/ingest", "old/ingest", "raw/ingest", "end/ingest"):
+            self.add(key, "ingest " * 20, library=key != "raw/ingest", vector=(1, 0))
+        self.add("good/tool", "ingest", vector=(0, 1))
+        marks = {"bad/ingest": {"verdict": "irrelevant"}, "previous/name": "irrelevant",
+                 "start/tool": "irrelevant", "good/tool::child": "irrelevant"}
+        signals = {"previous/name": {"lineage_kind": "renamed_or_transferred", "canonical_repo": "New/Ingest"},
+                   "lure/ingest": {"lineage_kind": "suspected_impersonator", "canonical_repo": "good/tool"},
+                   "old/ingest": {"is_archived": 1}}
+        aliases = {"start/tool": "middle/tool", "middle/tool": "end/ingest"}
+        for embedder in (None, lambda text: [1, 0]):
+            cap = self.match(marks=marks, signals_map=signals, aliases=aliases, embedder=embedder,
+                             installs={"bad/ingest": "installed"}, limit_per_cap=10)
+            self.assertEqual([m["full_name"] for m in cap["matches"]], ["good/tool"])
+            self.assertEqual(cap["status"], "covered")
+
+    def test_trust_and_provenance_with_inventory(self):
+        for key in ("a/tool", "b/tool", "c/tool", "d/tool", "e/tool"):
+            self.add(key, "ingest", library=key == "a/tool")
+        installs = {"repos": {"c/tool": {"status": "installed"}, "d/tool": {"status": "cloned"},
+                              "e/tool": {"status": "possible_overlap"}}}
+        cap = self.match(installs=installs, marks={"b/tool": {"verdict": "useful", "note": "omit"}})
+        self.assertNotIn("omit", str(cap))
+        self.assertEqual({m["full_name"]: m["provenance_tier"] for m in cap["matches"]},
+                         {"a/tool": "human_curated", "b/tool": "human_curated",
+                          "c/tool": "upstream_fact", "d/tool": "upstream_fact"})
+
+    def test_key_predicate_and_shared_predicate(self):
+        self.add("a/tool", "ingest")
+        self.assertEqual(self.match(eligible_fn=lambda key: False)["status"], "gap")
+
+        def eligible(key, *, marks, signals_map, aliases):
+            return marks[key]["verdict"] == "useful" and not signals_map and aliases == {}
+
+        cap = self.match(eligible_fn=eligible, marks={"a/tool": {"verdict": "useful"}}, aliases={})
+        self.assertEqual(cap["status"], "covered")
+
+    def test_adoption_caveats_and_weak_lexical_match(self):
+        self.add("a/tool", "ingest")
+        base = {"platform_fit": "windows-ok", "buy_in": "self-contained", "license_spdx": "MIT"}
+        for change, reason in (({"platform_fit": "macos-only"}, "macos-only"),
+                               ({"platform_fit": None}, "unknown"), ({"buy_in": "paid-api"}, "paid-api"),
+                               ({"buy_in": "hardware"}, "hardware"), ({"buy_in": "external-service"}, "external-service"),
+                               ({"caution_flags_json": '["no_license"]'}, "no_license"),
+                               ({"test_count": 0}, "no_tests_detected"), ({"vitality_tier": "one-burst"}, "one-burst")):
+            with self.subTest(change=change):
+                cap = self.match(platform="windows-ok", signals_map={"a/tool": base | change})
+                self.assertEqual(cap["status"], "partial")
+                self.assertIn(reason, str(cap["conditions"]))
+        self.assertEqual(self.match("ingest unrelated words")["status"], "partial")
+        self.assertEqual(self.match('""" * : ()')["status"], "gap")
+
+    def test_viable_alternative_survives_limit(self):
+        self.add("a/ingest", "ingest ingest")
+        self.add("b/tool", "ingest")
+        cap = self.match(signals_map={"a/ingest": {"buy_in": "hardware"}}, limit_per_cap=1)
+        self.assertEqual(cap["status"], "covered")
+        self.assertEqual(cap["matches"][0]["full_name"], "b/tool")
+
+    def test_vector_boost_and_budget_degradation(self):
+        self.add("a/tool", "ingest", vector=(0, 10))
+        self.add("b/tool", "ingest", vector=(3, 0))
+        self.add("c/tool", "synonym", vector=(4, 1))
+        baseline = self.match()
+        self.assertEqual(len(baseline["matches"]), 2)
+        calls = []
+
+        class Embedder:
+            def encode_query(self, text, timeout=None):
+                calls.append(timeout)
+                return [2, 0]
+
+        result = self.match(embedder=Embedder(), deadline_left=lambda: 2)
+        self.assertEqual([m["full_name"] for m in result["matches"]], ["b/tool", "c/tool", "a/tool"])
+        self.assertEqual(result["matches"][0]["score"], 1)
+        self.assertEqual(self.match(embedder=Embedder(), deadline_left=lambda: 0), baseline)
+        self.assertEqual(calls, [2])
+        self.assertEqual(self.match(embedder=lambda text: 1 / 0), baseline)
+        self.assertEqual(self.match(embedder=lambda text: [1, 2, 3]), baseline)
+
+        def expire(text):
+            nonlocal remaining
+            remaining = 0
+            return [1, 0]
+
+        remaining = 1
+        self.assertEqual(self.match(embedder=expire, deadline_left=lambda: remaining), baseline)
+
+    def test_stale_vectors_and_note_rows_cannot_create_coverage(self):
+        self.add("a/tool", "unrelated", vector=(1, 0))
+        self.db.execute("INSERT INTO items_fts VALUES('note','a/tool','ingest','ingest')")
+        self.db.execute("INSERT INTO meta VALUES('embed_model','old')")
+        self.db.commit()
+        embedder = Mock()
+        embedder.describe.return_value = {"model": "new"}
+        embedder.encode_query.return_value = [1, 0]
+        self.assertEqual(self.match(embedder=embedder)["status"], "gap")
+        embedder.encode_query.assert_not_called()
+
+    def test_summary_global_constraints_and_missing_index(self):
+        self.add("a/tool", "ingest")
+        self.add("b/tool", "archive")
+        response = plan() | {"constraints": {"platform": "windows-ok"}}
+        before = self.path.read_bytes()
+        result = dec.decompose_idea("storage", settings=ENABLED, index_db_path=self.path,
+                                    opener=Mock(return_value=completion(response)),
+                                    signals_map={"a/tool": {"platform_fit": "windows-ok"}})
+        self.assertEqual(result["summary"], {"total": 3, "covered": 1, "partial": 1, "gaps": 1})
+        self.assertEqual(result["uncovered_gaps"][0]["title"], "export")
+        self.assertTrue(result["uncovered_gaps"][0]["reason"])
+        self.assertEqual(self.path.read_bytes(), before)
+        missing = self.path.with_suffix(".missing")
+        result = dec.decompose_idea("storage", settings={}, index_db_path=missing)
+        self.assertEqual(result["summary"]["gaps"], 3)
+        self.assertFalse(missing.exists())
+
+    def test_markdown_keeps_untrusted_content_inline(self):
+        attack = "\n## forged\n<script> [click](javascript:alert(1))"
+        self.add("a/tool", "ingest " + attack)
+        cap = self.match(signals_map={"a/tool": {"caution_flags": [attack]}})
+        cap["title"] = attack
+        cap["matches"][0]["link"] = "https://github.com/a/tool)" + attack
+        markdown = dec.render_decomposition_markdown({"sub_capabilities": [cap]})
+        self.assertTrue(markdown.startswith("## Building blocks & coverage gaps\n"))
+        self.assertIn("forged", markdown)
+        for unsafe in ("## forged", "<", "[click]", "](", "https://"):
+            self.assertNotIn(unsafe, markdown)
