@@ -13,15 +13,19 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 
 def parse_subject_key(value) -> tuple[str, str | None] | None:
-    if not isinstance(value, str):
+    if not isinstance(value, str) or value != value.strip():
         return None
     repo, separator, subdir = value.partition("::")
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) or any(
+            part in (".", "..") for part in repo.split("/")):
         return None
     if not separator:
         return repo.lower(), None
-    if (not 1 <= len(subdir) <= 160 or "\\" in subdir or "::" in subdir or "::." in value
-            or len(subdir.lower()) > 160 or not subdir.isprintable() or any(p in ("", ".", "..") for p in subdir.split("/"))):
+
+    if (not 1 <= len(subdir) <= 160 or len(subdir.lower()) > 160 or not subdir.isprintable()
+            or subdir != subdir.strip() or "\\" in subdir or "::" in subdir
+            or subdir.startswith(":") or re.match(r"^[A-Za-z]:", subdir)
+            or any(part.lower() in ("", ".", "..", ".git") for part in subdir.split("/"))):
         return None
     return repo.lower(), subdir.lower()
 
@@ -311,31 +315,38 @@ def read_repo_subjects_map(db_path):
 def replace_repo_subjects(conn, repo_norm, tree_head_sha, subjects, now):
     if parse_subject_key(repo_norm) != (repo_norm, None) or not repo_norm:
         raise ValueError("expected a canonical repository name")
-    rows = []
+    rows = {}
     for subject in subjects:
         subdir = subject["subdir"]
+        if not isinstance(subdir, str):
+            raise ValueError("subject subdir must be a relative path")
         key = canonical_subject_key(f"{repo_norm}::{subdir}")
         if key is None or canonical_subject_key(subject.get("subject_key", key)) != key:
             raise ValueError("subject key must match its repository and path")
-        rows.append((key, repo_norm, subdir, subject["kind"], subject.get("name", ""),
+        rows.setdefault(key, (key, repo_norm, subdir, subject["kind"], subject.get("name", ""),
                      subject.get("description", ""), subject["manifest_path"],
                      subject.get("body_bytes", 0), tree_head_sha))
 
     # Keep the caller's transaction open even when replacement is its first write.
-    if not conn.in_transaction:
+    started_transaction = not conn.in_transaction
+    if started_transaction:
         conn.execute("BEGIN")
     conn.execute("SAVEPOINT replace_subjects")
     try:
         conn.execute("DELETE FROM repo_subjects WHERE repo_norm=?", (repo_norm,))
         conn.executemany("""INSERT INTO repo_subjects
             (subject_key, repo_norm, subdir, kind, name, description, manifest_path, body_bytes, head_sha)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""", rows)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""", rows.values())
         upsert_family(conn, repo_norm, "subjects", dict(subjects_head_sha=tree_head_sha,
                       subjects_count=len(rows), subjects_checked_at=now, subjects_error=None))
     except Exception:
-        conn.execute("ROLLBACK TO replace_subjects")
+        if started_transaction:
+            conn.rollback()
+        else:
+            conn.execute("ROLLBACK TO replace_subjects")
+            conn.execute("RELEASE replace_subjects")
         raise
-    finally:
+    else:
         conn.execute("RELEASE replace_subjects")
 
 
@@ -346,6 +357,8 @@ def upsert_subject_relation(conn, source_key, target_key, relation_type, *, prov
         raise ValueError("expected two distinct subject keys")
     if relation_type not in ("redirects_to", "substitutes") or provenance not in ("human_curated", "detected_pointer"):
         raise ValueError("invalid subject relation type or provenance")
+    if provenance == "detected_pointer":
+        verified = 0
     conn.execute("""INSERT INTO subject_relations
         (source_key, target_key, relation_type, provenance, verified, note, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(source_key, target_key, relation_type)
@@ -355,11 +368,11 @@ def upsert_subject_relation(conn, source_key, target_key, relation_type, *, prov
         """, (source, target, relation_type, provenance, verified, note, now or datetime.now(timezone.utc).isoformat()))
 
 
-def delete_subject_relation(conn, source_key, target_key, relation_type=None):
+def delete_subject_relation(conn, source_key, target_key, relation_type=None, *, provenance=None):
     return conn.execute("""DELETE FROM subject_relations WHERE source_key=? AND target_key=?
-                        AND (? IS NULL OR relation_type=?)""",
+                        AND (? IS NULL OR relation_type=?) AND (? IS NULL OR provenance=?)""",
                         (canonical_subject_key(source_key), canonical_subject_key(target_key),
-                         relation_type, relation_type)).rowcount
+                         relation_type, relation_type, provenance, provenance)).rowcount
 
 
 def read_subject_relations(db_path):

@@ -194,7 +194,9 @@ class VerdictTests(StoreCase):
         with self.assertRaises(ValueError):
             self.radar.record_mark(key, "useful", note="new", meta={"pushed_at": "bad"})
         self.assertEqual(self.stored(), before)
-        self.radar.record_mark(key, "useful", meta={"head_sha": "abc"})
+        self.radar.record_mark(key, "irrelevant", now=at(3))
+        self.assertEqual(self.stored()["verdict_meta"][key], dict(before["verdict_meta"][key], recorded_at=at(3)))
+        self.radar.record_mark(key, "useful", meta={"head_sha": "abcdef1"})
         self.assertEqual(self.stored()["verdict_meta"][key]["verdict"], "useful")
         self.radar.set_verdict(key, "irrelevant")
         self.assertNotIn(key, self.stored()["verdict_meta"])
@@ -204,14 +206,29 @@ class VerdictTests(StoreCase):
 
     def test_unreadable_metadata_prevents_edits(self):
         entry = dict(verdict="irrelevant", recorded_at=at(1))
-        for metadata in [[], None, {"A/B": entry}, {"a/b": {}}, {"a/b": dict(entry, extra=1)},
+        self.put(event("a/b", "irrelevant", at(1)))
+        events = self.stored()["events"]
+        for metadata in [[], None, {"a/b": 5}, {"x/orphan": entry}, {"a/b": dict(entry, verdict="useful")},
+                         {"a/b": dict(entry, head_sha="zz not a sha")}, {"a/b": dict(entry, head_sha="abc")},
+                         {"a/b": dict(entry, pushed_at="2025-01-01")}, {"a/b": dict(entry, recorded_at="2025-01-01T01:02:03")}, {"A/B": entry}, {"a/b": {}}, {"a/b": dict(entry, extra=1)},
                          {"a/b": dict(entry, recorded_at="never")}, {"a/b": dict(entry, head_sha="")},
                          {"a/b": dict(entry, reason_code="unknown")}, {"a/b": dict(entry, pushed_at=False)}]:
-            data = dict(events={}, verdict_meta=metadata)
+            data = dict(events=events, verdict_meta=metadata)
+            self.assertEqual(self.radar.resolve_all_verdict_meta(data), {})
+            self.assertIsNone(self.radar.resolve_verdict_meta(data, "a/b"))
             Path(self.path()).write_text(json.dumps(data), encoding="utf-8")
             with self.assertRaises(self.radar.OutcomesUnreadable):
                 self.radar.set_verdict("a/b", "useful")
             self.assertEqual(self.stored(), data)
+
+    def test_legacy_writers_cannot_publish_orphaned_metadata(self):
+        self.radar.set_verdict("a/b", "irrelevant", now=at(0), meta={"reason_code": "other"})
+        self.radar.set_outcome_state("a/b", "useful", True, now=at(1))
+        self.assertEqual(self.radar.load_outcomes_strict()["verdict_meta"], {})
+        self.radar.set_verdict("a/b", "useful", now=at(1), meta={})
+        with mock.patch.object(self.radar, "_outcome_stamp", return_value=at(2)):
+            self.radar.record_outcome("a/b", "irrelevant", source="studio")
+        self.assertEqual(self.radar.load_outcomes_strict()["verdict_meta"], {})
 
     def test_a_verdict_displaces_every_record_of_the_other(self):
         for chosen, displaced in (("useful", "irrelevant"), ("irrelevant", "useful")):

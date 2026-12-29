@@ -226,14 +226,33 @@ class StoreTests(unittest.TestCase):
             db.close()
             self.path.unlink()
 
+    def test_discover_and_sidecar_subject_keys_agree(self):
+        from test_gitradar import load_module
+        discover = load_module("subject_parity", "scripts/gitradar-discover.py", testcase=self)
+        valid = ["A/B", "A/B::.claude/Skills/Foo", "a/b::x.v2/y z", "a/b::" + "x"*160]
+        invalid = [None, {}, "", "../..", "./b", "a/..", "a/b/c", " a/b", "a/b::x ",
+                   "a/b:: x", "a/b::", "a/b::C:/x", "a/b:::x", "a/b::/x", "a/b::x/",
+                   "a/b::x//y", "a/b::x/./y", "a/b::x/../y", "a/b::.gIT/x", "a/b::x/.git",
+                   "a/b::x\\y", "a/b::x::y", "a/b::x\nz", "a/b::" + "x"*161]
+        for key in valid + invalid:
+            with self.subTest(key=key):
+                for module in (core, discover):
+                    self.assertEqual(module.is_subject_key(key), key in valid)
+                    self.assertEqual(module.canonical_subject_key(key), key.lower() if key in valid else None)
+                self.assertEqual(core.parse_subject_key(key), discover.parse_subject_key(key))
+
     def test_subject_replacement_and_relation_ownership(self):
         db = self.writer()
         subject = dict(subdir="Skills/A", kind="skill", manifest_path="Skills/A/SKILL.md")
         key = "a/b::skills/a"
         with db:
-            core.replace_repo_subjects(db, "a/b", "sha", [subject], "today")
+            core.replace_repo_subjects(db, "a/b", "sha", [subject, dict(subject, subdir="skills/a")], "today")
             with self.assertRaises(sqlite3.IntegrityError):
-                core.replace_repo_subjects(db, "a/b", "later", [subject, subject], "tomorrow")
+                core.replace_repo_subjects(db, "a/b", "later", [dict(subject, kind=None)], "tomorrow")
+            self.assertTrue(db.in_transaction)
+        with self.assertRaises(sqlite3.IntegrityError):
+            core.replace_repo_subjects(db, "a/b", "later", [dict(subject, manifest_path=None)], "tomorrow")
+        self.assertFalse(db.in_transaction)
         by_repo, by_key = core.read_repo_subjects_map(self.path)
         self.assertEqual(by_repo["a/b"], [by_key[key]])
         self.assertEqual(core.read_repo_signals_map(self.path)["a/b"]["subjects_head_sha"], "sha")
@@ -247,7 +266,11 @@ class StoreTests(unittest.TestCase):
                     core.upsert_subject_relation(db, key, target, kind, provenance=provenance)
         self.assertEqual(core.read_subject_relations(self.path)[0]["verified"], 1)
         with db:
-            self.assertEqual(core.delete_subject_relation(db, key, "x/y"), 1)
+            core.upsert_subject_relation(db, key, "x/y", "substitutes", provenance="detected_pointer", verified=1)
+            row = db.execute("SELECT verified FROM subject_relations WHERE relation_type='substitutes'").fetchone()
+            self.assertEqual(row[0], 0)
+            self.assertEqual(core.delete_subject_relation(db, key, "x/y", provenance="detected_pointer"), 1)
+            self.assertEqual(core.delete_subject_relation(db, key, "x/y", "redirects_to"), 1)
             core.replace_repo_subjects(db, "a/b", "new", [], "tomorrow")
         self.assertEqual(core.read_repo_subjects_map(self.path), ({}, {}))
         self.assertEqual(core.read_subject_relations(self.path), [])

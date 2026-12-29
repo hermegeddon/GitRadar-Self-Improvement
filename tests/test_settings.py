@@ -113,9 +113,12 @@ class SettingsLoadingTests(SettingsCase):
             self.assertNotIn("bad secret value", error)
         for value in [True, 1, 0.04, float("nan"), float("inf"), "0.2"]:
             self.assertFalse(radar._is_drift_float(value))
-        for value in (None, "", "MY_KEY"):
+        self.assertFalse(radar._is_optional_env_name(None))
+        for value in ("", "MY_KEY"):
             self.assertTrue(radar._is_optional_env_name(value))
-        for url in ("http://[", "https://u@host/path", "file:///path", "http:///path"):
+        for url in ("http://[", "https://u@host/path", "file:///path", "http:///path",
+                    "https://host:99999", "http://host:bad", "http://host/#",
+                    "https://host/?token=example", "https://host/here now"):
             self.assertFalse(radar._is_http_url(url))
 
     def test_recuration_limit(self):

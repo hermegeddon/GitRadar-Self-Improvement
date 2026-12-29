@@ -86,6 +86,8 @@ def one_idea(module, settings, idea, limit, phrases=None):
 def suite_ideas(path, split):
     practice = os.path.dirname(IDEAS)
     if split == "control":
+        if os.path.abspath(path) != IDEAS:
+            raise ValueError("--split control cannot be combined with a custom suite")
         with open(os.path.join(practice, "canaries.json"), encoding="utf-8") as handle:
             return json.load(handle)["control_ideas"]
     with open(path, encoding="utf-8") as handle:
@@ -114,14 +116,24 @@ def main():
                         help="stand the practice file's own queries in for the model's phrases")
     parser.add_argument("--suite", default=IDEAS)
     parser.add_argument("--split", choices=("all", "dev", "held_out", "control"), default="all")
+    parser.add_argument("--out", default=OUT)
+    parser.add_argument("--include-controls", action="store_true")
     options = parser.parse_args()
 
-    ideas = suite_ideas(options.suite, options.split)
+    try:
+        ideas = suite_ideas(options.suite, options.split)
+    except ValueError as error:
+        parser.error(str(error))
+    if not ideas:
+        parser.error("empty suite or split")
+    if options.include_controls and options.split != "control":
+        ideas += suite_ideas(IDEAS, "control")
+    ideas = [entry for entry in ideas if options.only in entry["id"]]
+    if not ideas:
+        parser.error("no matching ideas")
     module = load_index(options.settings)
     results = []
     for entry in ideas:
-        if options.only and options.only not in entry["id"]:
-            continue
         phrases = injected_queries(entry) if options.inject_queries else None
         answer, took = one_idea(module, options.settings, entry["idea"], options.limit, phrases)
         if "error" in answer:
@@ -148,7 +160,7 @@ def main():
         print(f"{entry['id']:20} pool {len(pool)}/{len(wanted)}  top20 {len(top)}/{len(wanted)}"
               f"  rows {len(order)}  {took}s  searches {results[-1]['searches']}/{len(live.get('phrases') or [])}"
               f"  {answer['budget'].get('phases')}  {lanes}", flush=True)
-    with open(OUT, "w", encoding="utf-8") as handle:
+    with open(options.out, "w", encoding="utf-8") as handle:
         json.dump({"settings": options.settings, "limit": options.limit,
                    "ideas": results}, handle, indent=2)
     pool_total = sum(len(item.get("pool", [])) for item in results)
@@ -157,7 +169,7 @@ def main():
     ideas_with_top = sum(1 for item in results if item.get("top20"))
     print(f"\npool {pool_total}/{answers_total} answers, top20 {top_total}/{answers_total},"
           f" ideas with a top-20 answer {ideas_with_top}/{len(results)}")
-    print(f"wrote {os.path.normpath(OUT)}")
+    print(f"wrote {os.path.normpath(options.out)}")
     return 0
 
 

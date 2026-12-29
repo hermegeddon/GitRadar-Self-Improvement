@@ -9,9 +9,46 @@
           "found_by": "ripgrep"
         }
       ],
-      "replay_candidates": [
-        "sharkdp/fd",
-        "BurntSushi/ripgrep"
+      "replay_lists": [
+        [
+          "ggreer/the_silver_searcher",
+          "Genivia/ugrep",
+          "beyondgrep/ack3",
+          "phiresky/ripgrep-all",
+          "sharkdp/fd",
+          "junegunn/fzf",
+          "jhawthorn/fzy",
+          "jhspetersson/fselect",
+          "monochromegane/the_platinum_searcher",
+          "google/codesearch",
+          "sourcegraph/zoekt",
+          "universal-ctags/ctags",
+          "gitleaks/gitleaks",
+          "BurntSushi/ripgrep",
+          "dandavison/delta",
+          "Wilfred/difftastic",
+          "sharkdp/bat",
+          "tree-sitter/tree-sitter",
+          "boyter/scc",
+          "BurntSushi/xsv"
+        ],
+        [
+          "dandavison/delta",
+          "Wilfred/difftastic",
+          "sharkdp/bat",
+          "tree-sitter/tree-sitter",
+          "BurntSushi/ripgrep",
+          "boyter/scc",
+          "BurntSushi/xsv",
+          "dnGrep/dnGrep",
+          "jqlang/jq",
+          "lotabout/skim",
+          "phiresky/ripgrep-all",
+          "sharkdp/fd",
+          "junegunn/fzf",
+          "jhawthorn/fzy",
+          "jhspetersson/fselect"
+        ]
       ]
     },
     {
@@ -23,9 +60,46 @@
           "found_by": "jq"
         }
       ],
-      "replay_candidates": [
-        "mikefarah/yq",
-        "jqlang/jq"
+      "replay_lists": [
+        [
+          "mikefarah/yq",
+          "kislyuk/yq",
+          "itchyny/gojq",
+          "noahgorstein/jqp",
+          "PaulJuliusMartinez/jless",
+          "TomWright/dasel",
+          "tidwall/gjson",
+          "tidwall/sjson",
+          "tidwall/jj",
+          "antonmedv/fx",
+          "expr-lang/expr",
+          "hairyhenderson/gomplate",
+          "stedolan/jqplay",
+          "jqlang/jq",
+          "jmespath/jmespath.py",
+          "jmespath/jp",
+          "dinedal/textql",
+          "nushell/nushell",
+          "johnkerl/miller",
+          "jehiah/json2csv"
+        ],
+        [
+          "jmespath/jmespath.py",
+          "jmespath/jp",
+          "dinedal/textql",
+          "nushell/nushell",
+          "jqlang/jq",
+          "johnkerl/miller",
+          "jehiah/json2csv",
+          "dbohdan/structured-text-tools",
+          "homeport/dyff",
+          "chmln/sd",
+          "noahgorstein/jqp",
+          "PaulJuliusMartinez/jless",
+          "TomWright/dasel",
+          "tidwall/gjson",
+          "tidwall/sjson"
+        ]
       ]
     },
     {
@@ -37,9 +111,46 @@
           "found_by": "fzf"
         }
       ],
-      "replay_candidates": [
-        "skim-rs/skim",
-        "junegunn/fzf"
+      "replay_lists": [
+        [
+          "lotabout/skim",
+          "jhawthorn/fzy",
+          "peco/peco",
+          "mooz/percol",
+          "junegunn/fzf.vim",
+          "nvim-telescope/telescope.nvim",
+          "ibhagwan/fzf-lua",
+          "sharkdp/fd",
+          "BurntSushi/ripgrep",
+          "ajeetdsouza/zoxide",
+          "rupa/z",
+          "wting/autojump",
+          "atuinsh/atuin",
+          "junegunn/fzf",
+          "jesseduffield/lazygit",
+          "sxyazi/yazi",
+          "gokcehan/lf",
+          "jarun/nnn",
+          "ranger/ranger",
+          "charmbracelet/gum"
+        ],
+        [
+          "jesseduffield/lazygit",
+          "sxyazi/yazi",
+          "gokcehan/lf",
+          "jarun/nnn",
+          "junegunn/fzf",
+          "ranger/ranger",
+          "charmbracelet/gum",
+          "charmbracelet/bubbletea",
+          "sharkdp/bat",
+          "marlonrichert/zsh-autocomplete",
+          "mooz/percol",
+          "junegunn/fzf.vim",
+          "nvim-telescope/telescope.nvim",
+          "ibhagwan/fzf-lua",
+          "sharkdp/fd"
+        ]
       ]
     },
     {
@@ -51,9 +162,46 @@
           "found_by": "sqlite"
         }
       ],
-      "replay_candidates": [
-        "duckdb/duckdb",
-        "sqlite/sqlite"
+      "replay_lists": [
+        [
+          "duckdb/duckdb",
+          "libsql/libsql",
+          "sql-js/sql.js",
+          "rqlite/rqlite",
+          "benbjohnson/litestream",
+          "superfly/litefs",
+          "asg017/sqlite-vec",
+          "simonw/datasette",
+          "simonw/sqlite-utils",
+          "mattn/go-sqlite3",
+          "rusqlite/rusqlite",
+          "WiseLibs/better-sqlite3",
+          "dinedal/textql",
+          "sqlite/sqlite",
+          "pocketbase/pocketbase",
+          "boltdb/bolt",
+          "etcd-io/bbolt",
+          "google/leveldb",
+          "facebook/rocksdb",
+          "sled-rs/sled"
+        ],
+        [
+          "pocketbase/pocketbase",
+          "boltdb/bolt",
+          "etcd-io/bbolt",
+          "google/leveldb",
+          "sqlite/sqlite",
+          "facebook/rocksdb",
+          "sled-rs/sled",
+          "cberner/redb",
+          "akumuli/Akumuli",
+          "apache/arrow",
+          "rqlite/rqlite",
+          "benbjohnson/litestream",
+          "superfly/litefs",
+          "asg017/sqlite-vec",
+          "simonw/datasette"
+        ]
       ]
     },
     {
@@ -65,9 +213,46 @@
           "found_by": "ffmpeg"
         }
       ],
-      "replay_candidates": [
-        "HandBrake/HandBrake",
-        "FFmpeg/FFmpeg"
+      "replay_lists": [
+        [
+          "HandBrake/HandBrake",
+          "mpv-player/mpv",
+          "videolan/vlc",
+          "GStreamer/gstreamer",
+          "avidemux/avidemux2",
+          "mltframework/shotcut",
+          "mltframework/mlt",
+          "obsproject/obs-studio",
+          "yt-dlp/yt-dlp",
+          "PyAV-Org/PyAV",
+          "kkroening/ffmpeg-python",
+          "BtbN/FFmpeg-Builds",
+          "ImageMagick/ImageMagick",
+          "FFmpeg/FFmpeg",
+          "libvips/libvips",
+          "webmproject/libvpx",
+          "videolan/x264",
+          "xiph/opus",
+          "xiph/flac",
+          "mkver/mkvtoolnix"
+        ],
+        [
+          "libvips/libvips",
+          "webmproject/libvpx",
+          "videolan/x264",
+          "xiph/opus",
+          "FFmpeg/FFmpeg",
+          "xiph/flac",
+          "mkver/mkvtoolnix",
+          "GPAC/gpac",
+          "abema/go-mp4",
+          "axiomatic-systems/Bento4",
+          "GStreamer/gstreamer",
+          "avidemux/avidemux2",
+          "mltframework/shotcut",
+          "mltframework/mlt",
+          "obsproject/obs-studio"
+        ]
       ]
     },
     {
@@ -79,9 +264,46 @@
           "found_by": "hugo"
         }
       ],
-      "replay_candidates": [
-        "jekyll/jekyll",
-        "gohugoio/hugo"
+      "replay_lists": [
+        [
+          "jekyll/jekyll",
+          "getzola/zola",
+          "11ty/eleventy",
+          "gatsbyjs/gatsby",
+          "withastro/astro",
+          "vuejs/vitepress",
+          "docsifyjs/docsify",
+          "mkdocs/mkdocs",
+          "squidfunk/mkdocs-material",
+          "sphinx-doc/sphinx",
+          "facebook/docusaurus",
+          "hexojs/hexo",
+          "getpelican/pelican",
+          "gohugoio/hugo",
+          "spf13/cobra",
+          "rust-lang/mdBook",
+          "honkit/honkit",
+          "netlify/build",
+          "Azure/static-web-apps-cli",
+          "HugoBlox/hugo-blox-builder"
+        ],
+        [
+          "spf13/cobra",
+          "rust-lang/mdBook",
+          "honkit/honkit",
+          "netlify/build",
+          "gohugoio/hugo",
+          "Azure/static-web-apps-cli",
+          "HugoBlox/hugo-blox-builder",
+          "google/docsy",
+          "theNewDynamic/gohugo-theme-ananke",
+          "alex-shpak/hugo-book",
+          "gatsbyjs/gatsby",
+          "withastro/astro",
+          "vuejs/vitepress",
+          "docsifyjs/docsify",
+          "mkdocs/mkdocs"
+        ]
       ]
     },
     {
@@ -93,9 +315,46 @@
           "found_by": "prometheus"
         }
       ],
-      "replay_candidates": [
-        "influxdata/influxdb",
-        "prometheus/prometheus"
+      "replay_lists": [
+        [
+          "grafana/grafana",
+          "VictoriaMetrics/VictoriaMetrics",
+          "influxdata/influxdb",
+          "prometheus/alertmanager",
+          "prometheus/node_exporter",
+          "prometheus/blackbox_exporter",
+          "prometheus/client_golang",
+          "prometheus/pushgateway",
+          "open-telemetry/opentelemetry-collector",
+          "thanos-io/thanos",
+          "cortexproject/cortex",
+          "grafana/mimir",
+          "grafana/loki",
+          "prometheus/prometheus",
+          "grafana/tempo",
+          "netdata/netdata",
+          "influxdata/telegraf",
+          "vectordotdev/vector",
+          "jaegertracing/jaeger",
+          "elastic/elasticsearch"
+        ],
+        [
+          "grafana/tempo",
+          "netdata/netdata",
+          "influxdata/telegraf",
+          "vectordotdev/vector",
+          "prometheus/prometheus",
+          "jaegertracing/jaeger",
+          "elastic/elasticsearch",
+          "graphite-project/graphite-web",
+          "timescale/timescaledb",
+          "openobserve/openobserve",
+          "prometheus/alertmanager",
+          "prometheus/node_exporter",
+          "prometheus/blackbox_exporter",
+          "prometheus/client_golang",
+          "prometheus/pushgateway"
+        ]
       ]
     },
     {
@@ -107,9 +366,46 @@
           "found_by": "caddy"
         }
       ],
-      "replay_candidates": [
-        "nginx/nginx",
-        "caddyserver/caddy"
+      "replay_lists": [
+        [
+          "nginx/nginx",
+          "apache/httpd",
+          "traefik/traefik",
+          "haproxy/haproxy",
+          "envoyproxy/envoy",
+          "cloudflare/pingora",
+          "lighttpd/lighttpd1.4",
+          "h2o/h2o",
+          "openresty/openresty",
+          "varnishcache/varnish-cache",
+          "certbot/certbot",
+          "go-acme/lego",
+          "acmesh-official/acme.sh",
+          "caddyserver/caddy",
+          "FiloSottile/mkcert",
+          "tailscale/tailscale",
+          "caddyserver/xcaddy",
+          "caddy-dns/cloudflare",
+          "nginx/unit",
+          "jedisct1/dnscrypt-proxy"
+        ],
+        [
+          "FiloSottile/mkcert",
+          "tailscale/tailscale",
+          "caddyserver/xcaddy",
+          "caddy-dns/cloudflare",
+          "caddyserver/caddy",
+          "nginx/unit",
+          "jedisct1/dnscrypt-proxy",
+          "containous/whoami",
+          "mholt/caddy-l4",
+          "tinyproxy/tinyproxy",
+          "haproxy/haproxy",
+          "envoyproxy/envoy",
+          "cloudflare/pingora",
+          "lighttpd/lighttpd1.4",
+          "h2o/h2o"
+        ]
       ]
     }
   ],
@@ -206,7 +502,8 @@
         {
           "target": "upstream/tool",
           "expected": {
-            "eligible_positive": true
+            "eligible_positive": true,
+            "repo_or_child_matches": []
           }
         }
       ]
@@ -338,13 +635,15 @@
         {
           "target": "sample/bundle::skill-b",
           "expected": {
-            "eligible_positive": true
+            "eligible_positive": true,
+            "repo_or_child_matches": []
           }
         },
         {
           "target": "sample/bundle",
           "expected": {
-            "eligible_positive": true
+            "eligible_positive": true,
+            "repo_or_child_matches": []
           }
         }
       ]
@@ -377,6 +676,30 @@
               "state": "irrelevant",
               "source": "local",
               "last_at": "2025-01-01T00:00:00Z"
+            },
+            "sample/young|irrelevant": {
+              "finding": "sample/young",
+              "state": "irrelevant",
+              "source": "local",
+              "last_at": "2025-01-02T00:00:00Z"
+            },
+            "sample/inactive|irrelevant": {
+              "finding": "sample/inactive",
+              "state": "irrelevant",
+              "source": "local",
+              "last_at": "2024-12-02T00:00:00Z"
+            },
+            "sample/push-only|irrelevant": {
+              "finding": "sample/push-only",
+              "state": "irrelevant",
+              "source": "local",
+              "last_at": "2025-01-01T00:00:00Z"
+            },
+            "sample/activity-only|irrelevant": {
+              "finding": "sample/activity-only",
+              "state": "irrelevant",
+              "source": "local",
+              "last_at": "2025-01-01T00:00:00Z"
             }
           },
           "verdict_meta": {
@@ -403,6 +726,30 @@
               "reason_code": "maturity",
               "recorded_at": "2025-01-01T00:00:00Z",
               "pushed_at": "2024-12-31T00:00:00Z"
+            },
+            "sample/young": {
+              "verdict": "irrelevant",
+              "reason_code": "maturity",
+              "recorded_at": "2025-01-02T00:00:00Z",
+              "pushed_at": "2024-11-20T00:00:00Z"
+            },
+            "sample/inactive": {
+              "verdict": "irrelevant",
+              "reason_code": "maturity",
+              "recorded_at": "2024-12-02T00:00:00Z",
+              "pushed_at": "2024-11-20T00:00:00Z"
+            },
+            "sample/push-only": {
+              "verdict": "irrelevant",
+              "reason_code": "maturity",
+              "recorded_at": "2025-01-01T00:00:00Z",
+              "pushed_at": "2024-11-20T00:00:00Z"
+            },
+            "sample/activity-only": {
+              "verdict": "irrelevant",
+              "reason_code": "maturity",
+              "recorded_at": "2025-01-01T00:00:00Z",
+              "pushed_at": "2024-11-20T00:00:00Z"
             }
           }
         },
@@ -423,6 +770,22 @@
             "pushed_at": "2025-03-20T00:00:00Z",
             "activity_kind": "substantive_update",
             "lineage_kind": "suspected_impersonator"
+          },
+          "sample/young": {
+            "pushed_at": "2025-03-20T00:00:00Z",
+            "activity_kind": "substantive_update"
+          },
+          "sample/inactive": {
+            "pushed_at": "2024-11-20T00:00:00Z",
+            "activity_kind": "unchanged"
+          },
+          "sample/push-only": {
+            "pushed_at": "2025-03-20T00:00:00Z",
+            "activity_kind": "minor_or_code_push"
+          },
+          "sample/activity-only": {
+            "pushed_at": "2024-11-20T00:00:00Z",
+            "activity_kind": "substantive_update"
           }
         },
         "now": "2025-04-01T00:00:00Z"
@@ -450,6 +813,30 @@
           "target": "sample/impersonator",
           "expected": {
             "stale_recheck_suggested": false
+          }
+        },
+        {
+          "target": "sample/young",
+          "expected": {
+            "stale_recheck_suggested": false
+          }
+        },
+        {
+          "target": "sample/inactive",
+          "expected": {
+            "stale_recheck_suggested": false
+          }
+        },
+        {
+          "target": "sample/push-only",
+          "expected": {
+            "stale_recheck_suggested": true
+          }
+        },
+        {
+          "target": "sample/activity-only",
+          "expected": {
+            "stale_recheck_suggested": true
           }
         }
       ]

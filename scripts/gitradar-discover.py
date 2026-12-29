@@ -29,7 +29,6 @@ import json
 import math
 import os
 import re
-import runpy
 import subprocess
 import sys
 import tempfile
@@ -167,17 +166,20 @@ def _is_env_name(value):
 
 
 def _is_http_url(value):
-    if not isinstance(value, str):
+    if not isinstance(value, str) or re.search(r"[\s?#]", value):
         return False
     try:
         parts = urllib.parse.urlsplit(value)
-        return parts.scheme in ("http", "https") and bool(parts.hostname) and "@" not in parts.netloc
+        # Accessing port validates its range and syntax.
+        port = parts.port
+        return (parts.scheme in ("http", "https") and bool(parts.hostname) and "@" not in parts.netloc
+                and (port is not None or not parts.netloc.endswith(":")))
     except ValueError:
         return False
 
 
 def _is_optional_env_name(value):
-    return value in (None, "") or _is_env_name(value)
+    return value == "" or _is_env_name(value)
 
 
 def _is_drift_float(value):
@@ -2044,11 +2046,35 @@ METRIC_LABEL_NOTE = (
 )
 
 
-# The sidecar also accepts subject keys before discovery settings have been loaded.
-_subject_keys = runpy.run_path(os.path.join(os.path.dirname(__file__), "gitradar_signals_core.py"))
-parse_subject_key = _subject_keys["parse_subject_key"]
-canonical_subject_key = _subject_keys["canonical_subject_key"]
-is_subject_key = _subject_keys["is_subject_key"]
+# Discovery supports single-file installations. Parity with the sidecar is tested.
+def parse_subject_key(value) -> tuple[str, str | None] | None:
+    if not isinstance(value, str) or value != value.strip():
+        return None
+    repo, separator, subdir = value.partition("::")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) or any(
+            part in (".", "..") for part in repo.split("/")):
+        return None
+    if not separator:
+        return repo.lower(), None
+
+    if (not 1 <= len(subdir) <= 160 or len(subdir.lower()) > 160 or not subdir.isprintable()
+            or subdir != subdir.strip() or "\\" in subdir or "::" in subdir
+            or subdir.startswith(":") or re.match(r"^[A-Za-z]:", subdir)
+            or any(part.lower() in ("", ".", "..", ".git") for part in subdir.split("/"))):
+        return None
+    return repo.lower(), subdir.lower()
+
+
+def canonical_subject_key(value) -> str | None:
+    parsed = parse_subject_key(value)
+    if parsed is None:
+        return None
+    repo, subdir = parsed
+    return f"{repo}::{subdir}" if subdir else repo
+
+
+def is_subject_key(value) -> bool:
+    return parse_subject_key(value) is not None
 
 
 def finding_identity(repo_or_name):
@@ -2127,18 +2153,27 @@ def _valid_verdict_meta(ident, entry):
     sha = entry.get("head_sha")
     pushed = entry.get("pushed_at")
     return (entry.keys() <= {"head_sha", "pushed_at", "reason_code", "verdict", "recorded_at"}
-            and entry.get("verdict") in VERDICT_STATES and valid_outcome_stamp(entry.get("recorded_at"))
-            and (sha is None or isinstance(sha, str) and 0 < len(sha) <= 64)
-            and (pushed is None or valid_outcome_stamp(pushed))
+            and entry.get("verdict") in VERDICT_STATES and valid_outcome_stamp(entry.get("recorded_at"), require_timezone=True)
+            and (sha is None or isinstance(sha, str) and re.fullmatch(r"[0-9a-fA-F]{7,64}", sha) is not None)
+            and (pushed is None or valid_outcome_stamp(pushed, require_timezone=True))
             and entry.get("reason_code") in (None, *VERDICT_REASON_CODES))
 
 
+def _verdict_meta_entries(data):
+    entries = data.get("verdict_meta")
+    if not isinstance(entries, dict) or not entries:
+        return {}
+    marks = resolve_all_marks(data)
+    return {ident: dict(entry) for ident, entry in entries.items() if _valid_verdict_meta(ident, entry)
+            and entry["verdict"] == marks.get(ident, {}).get("verdict")}
+
+
 def resolve_all_verdict_meta(outcomes):
-    return dict(outcomes.get("verdict_meta", {}))
+    return _verdict_meta_entries(outcomes)
 
 
 def resolve_verdict_meta(outcomes, finding):
-    return outcomes.get("verdict_meta", {}).get(finding_identity(finding))
+    return _verdict_meta_entries(outcomes).get(finding_identity(finding))
 
 
 def _update_verdict_meta(data, ident, verdict, meta, stamp):
@@ -2175,7 +2210,7 @@ def load_outcomes_strict():
     if not all(_valid_outcome_note(ident, entry) for ident, entry in data.get("notes", {}).items()):
         raise OutcomesUnreadable(f"{OUTCOMES_FILE} contains an invalid note, so nothing was changed")
     entries = data.get("verdict_meta", {})
-    if not isinstance(entries, dict) or not all(_valid_verdict_meta(k, v) for k, v in entries.items()):
+    if not isinstance(entries, dict) or len(entries) != len(_verdict_meta_entries(data)):
         raise OutcomesUnreadable(f"{OUTCOMES_FILE} contains invalid verdict metadata")
     deferrals = data.get("deferrals", {})
     if not isinstance(deferrals, dict) or not all(_valid_outcome_deferral(k, v) for k, v in deferrals.items()):
@@ -2191,6 +2226,8 @@ def _outcomes_edit():
         before = copy.deepcopy(data)
         yield data
         if data != before:
+            if data.get("verdict_meta"):
+                data["verdict_meta"] = _verdict_meta_entries(data)
             atomic_write_json(OUTCOMES_FILE, data)
 
 
@@ -2308,6 +2345,9 @@ def record_mark(finding, state, note=None, source="local", now=None, meta=None):
         note = normalize_outcome_note(note)
     with _outcomes_edit() as data:
         if state in VERDICT_STATES:
+            previous = data.get("verdict_meta", {}).get(ident)
+            if meta is None and previous and previous["verdict"] == state:
+                meta = dict(previous, recorded_at=stamp)
             _update_verdict_meta(data, ident, state, meta, stamp)
             _drop_verdicts(data, ident, stamp, keep=state)
         _count_outcome(data, ident, state, note, source, stamp)
@@ -2383,14 +2423,14 @@ def _outcome_time(text):
     return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
 
 
-def valid_outcome_stamp(value):
+def valid_outcome_stamp(value, *, require_timezone=False):
     if not isinstance(value, str) or not 1 <= len(value) <= 64:
         return False
     try:
-        datetime.fromisoformat(value.replace("Z", "+00:00"))
+        stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
         return False
-    return True
+    return not require_timezone or stamp.tzinfo is not None
 
 
 def _normalise_deferral(entry):

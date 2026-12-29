@@ -123,6 +123,23 @@ The file is checked before the run does anything. An unknown key (the message su
 | `studio.agent_timeout` | `150` | Seconds to wait for the agent's answer. |
 | `studio.port` | `8823` | The loopback port `gitradar-studio.py serve` listens on when `--port` is not given. |
 | `learning.enabled` | `false` | Off: the idea check never reads the learning script and the order is the text ranking, byte for byte. On: if a learned version has been activated the idea check applies it; with none active nothing changes. |
+| `decompose.enabled` | `false` | Enable capability decomposition. |
+| `decompose.endpoint` | `"http://127.0.0.1:8642/v1/chat/completions"` | Chat completions endpoint for decomposition. |
+| `decompose.model` | `"hermes-agent"` | Model used for capability decomposition. |
+| `decompose.api_key_env` | `""` | Environment variable holding the optional API key. |
+| `decompose.timeout` | `8` | Request timeout in seconds (1–30). |
+| `decompose.allow_remote` | `false` | Allow remote decomposition endpoints. |
+| `sanity.stale_days` | `90` | Minimum rejection age before reconsideration, in days (14–730). |
+| `judge.calibrate` | `false` | Enable generic judge anchor calibration. |
+| `judge.drift_threshold` | `0.2` | Minimum drift for recalibration (0.05–0.50). |
+| `signals.subjects_cap` | `30` | Subject discovery budget in repositories per run (0–200). |
+| `signals.rubric_enabled` | `false` | Enable offline rubric scoring. |
+| `signals.rubric_endpoint` | `"http://127.0.0.1:8642/v1/chat/completions"` | Chat completions endpoint for rubric scoring. |
+| `signals.rubric_model` | `"hermes-agent"` | Model used for rubric scoring. |
+| `signals.rubric_api_key_env` | `""` | Environment variable holding the optional rubric API key. |
+| `signals.rubric_cap` | `20` | Rubric scoring budget in repositories per run (0–200). |
+| `signals.rubric_timeout` | `30` | Request timeout in seconds (5–180). |
+| `signals.rubric_allow_remote` | `false` | Allow remote rubric endpoints. |
 | `learning.record_impressions` | `false` | Off: nothing is recorded. On: each idea check appends what it showed (the idea, the repos and their order) to a private local file, so a later mark can be tested against the list it came from. |
 | `learning.min_marks` | `100` | How many real, usable marks learning needs before it will train at all. Below it, training refuses and says how many more are needed. Values under 50 are refused. |
 | `demand.sources.github_issues` | `false` | Switches on GitHub issues as a demand source: who opened an issue asking for this, with a dated link. |
@@ -134,20 +151,3 @@ With `demand.db_path` set and at least one demand source on, `idea-check` ends w
 `scripts/gitradar-demand.py report [--days N] [--json]` answers T1, "does each source earn its place", from what the demand file already holds and your own useful marks (`source` `idea-check`, state `useful`, inside the last 28 days by default). A source's useful finds are marked repos its stored posts name; a find counts for the source only if no other source made it and the idea index says the radar did not already know it (the catalogue alone does not count as the radar knowing). A source is judged only after at least 5 searches and 3 useful marks, and never on its silence: if it refused or failed at least as often as it answered, the verdict is "not answering". Otherwise it either earns its place or is switched off in the plan. The report reads only: it asks nothing, writes nothing and opens the demand file read-only.
 
 Words that describe your own projects belong in this file, not in the script: the defaults for the scoring words are short and generic.
-
-## Idea Check 2.0
-
-- `decompose.enabled` and `signals.rubric_enabled` default to false. Their respective
-  `decompose.endpoint` and `signals.rubric_endpoint` default to
-  `http://127.0.0.1:8642/v1/chat/completions`. Both model settings
-  (`decompose.model` and `signals.rubric_model`) default to `hermes-agent`.
-- `decompose.api_key_env` and `signals.rubric_api_key_env` name optional environment
-  variables and default to empty strings. Remote endpoints require the corresponding
-  `decompose.allow_remote` or `signals.rubric_allow_remote` flag (both false).
-- `decompose.timeout` defaults to 8 seconds (1–30). `signals.rubric_timeout`
-  defaults to 30 seconds (5–180).
-- `signals.subjects_cap` and `signals.rubric_cap` limit repositories per enrichment
-  run to 30 and 20 respectively (0–200).
-- `sanity.stale_days` sets the minimum age for reconsidering a rejection (90 days, 14–730).
-- `judge.calibrate` enables generic judge anchor calibration (false).
-  `judge.drift_threshold` sets the drift threshold (0.20, 0.05–0.50).
