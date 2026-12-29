@@ -270,5 +270,148 @@ class ModuleTests(unittest.TestCase):
         self.assertEqual([row["full_name"] for row in ordered], ["high", "none", "low"])
 
 
+class CalibratedJudgeTests(unittest.TestCase):
+    def setUp(self):
+        self.module = load_judge()
+
+    def make_judge(self, opener, **options):
+        settings = dict(token="fixture", batch=3, workers=1, timeout=5, calibrate=True)
+        return self.module.Judge(JUDGE_URL, "test", opener=opener, **(settings | options))
+
+    def test_default_and_explicit_off_preserve_wire_bytes_and_calls(self):
+        for options in ({}, {"calibrate": False}):
+            requests = []
+
+            def opener(request, timeout):
+                requests.append(request.data)
+                return Answer({"answers": {f"r{k}": {"noul": 0.5} for k in range(1, 4)}})
+
+            judge = self.module.Judge(JUDGE_URL, "test", token="fixture", workers=1, batch=3,
+                                      opener=opener, **options)
+            scores, outcome = judge.judge("notes", ROWS[:6], seconds=20)
+            self.assertEqual(len(requests), 2)
+            for start, data in zip((0, 3), requests):
+                lines = [f"#{i+1} acme/tool-{n}: tool number {n} for notes"
+                         for i, n in enumerate(range(start, start + 3))]
+                questions = {
+                    f"r{k}": {"type": "noul", "instructions": (
+                        f"Does repository #{k} already build the idea described? "
+                        "(The same product, not just a related tool or a building block.)")}
+                    for k in range(1, 4)
+                }
+                expected = {"model": "test", "state": "Idea: notes\n\n" + "\n".join(lines),
+                            "questions": questions}
+                self.assertEqual(data, json.dumps(expected).encode())
+            self.assertEqual(scores, {r["full_name"]: 0.5 for r in ROWS[:6]})
+            self.assertEqual(outcome, dict(asked=6, judged=6, state="ok", detail="6 of 6 top rows judged"))
+
+    def test_local_drift_boundary_and_candidate_only_counts(self):
+        names = [r["full_name"] for r in ROWS]
+        anchor = "example/unrelated-weather-cli"
+        probabilities = dict(zip(names, [0.85, 0.86, 0.75, 0.65, 0.35, 0.34, 0.66, 0.8]))
+        fake = FakeJudge(probabilities)
+
+        def opener(request, timeout):
+            probabilities[anchor] = 0.25 if len(fake.calls) == 0 else 0.24
+            return fake(request, timeout)
+
+        scores, outcome = self.make_judge(opener).judge("notes", ROWS, seconds=20)
+        self.assertEqual(scores, {k: probabilities[k] for k in names})
+        self.assertEqual(outcome, dict(asked=8, judged=8, state="ok",
+                                       detail="8 of 8 top rows judged, 2nd read: 3, 3rd read: 0, drifting batches: 1"))
+        self.assertEqual(len(fake.calls), 5)
+        positions = []
+        for call in fake.calls[:4]:
+            self.assertEqual(len(call["names"]), 3)
+            positions.append(call["names"].index(anchor))
+        self.assertGreater(len(set(positions)), 1)
+        self.assertCountEqual(fake.calls[-1]["names"], [names[0], names[3], names[4]])
+
+    def test_median_only_for_disagreement_and_mean_otherwise(self):
+        a, b = [r["full_name"] for r in ROWS[:2]]
+        fake = FakeJudge()
+        plans = [{a: 0.5, b: 0.5}, {a: 0.75, b: 0.74}, {a: 0.1}]
+
+        def opener(request, timeout):
+            fake.probabilities = plans[len(fake.calls)]
+            return fake(request, timeout)
+
+        scores, outcome = self.make_judge(opener).judge("notes", ROWS[:2], seconds=20)
+        self.assertEqual(scores, {a: 0.5, b: 0.62})
+        self.assertEqual(fake.calls[2]["names"], [a])
+        self.assertIn("2nd read: 2, 3rd read: 1", outcome["detail"])
+
+    def test_clock_at_each_guard_keeps_completed_reads(self):
+        name = ROWS[0]["full_name"]
+        for timeout, seconds, count, expected in [(2, 3.5, 1, 0.5), (10, 6, 1, 0.5),
+                                                   (2, 4, 2, 0.75), (10, 6.5, 2, 0.75)]:
+            fake = FakeJudge({name: 0.5})
+            now = 0
+
+            def opener(request, timeout):
+                nonlocal now
+                now += 1 if not fake.calls else 1.5
+                response = fake(request, timeout)
+                fake.probabilities[name] = 1.0
+                return response
+
+            judge = self.make_judge(opener, timeout=timeout)
+            scores, outcome = judge.judge("notes", ROWS[:1], seconds=seconds, stopwatch=lambda: now)
+            self.assertEqual(len(fake.calls), count)
+            self.assertEqual(scores, {name: expected})
+            self.assertEqual(outcome["state"], "ok")
+
+    def test_custom_drift_and_decimal_disagreement_are_inclusive(self):
+        name = ROWS[0]["full_name"]
+        fake = FakeJudge({"example/unrelated-weather-cli": 0.15})
+
+        def opener(request, timeout):
+            fake.probabilities[name] = [0.70, 0.45, 0.60][len(fake.calls)]
+            return fake(request, timeout)
+
+        judge = self.make_judge(opener, drift_threshold=0.10)
+        scores, outcome = judge.judge("notes", ROWS[:1], seconds=20)
+        self.assertEqual(scores, {name: 0.60})
+        self.assertIn("3rd read: 1, drifting batches: 1", outcome["detail"])
+
+    def test_weather_swap_collision_and_small_batch(self):
+        chess = "example/chess-opening-db"
+        for rows, expected in [(ROWS[:1], chess), ([item(chess)], chess + "-sample")]:
+            fake = FakeJudge()
+            scores, outcome = self.make_judge(fake).judge("Weather forecast CLI", rows, seconds=10)
+            self.assertIn(expected, fake.judged())
+            self.assertEqual(scores, {rows[0]["full_name"]: 0.1})
+            self.assertEqual(outcome["asked"], 1)
+        fake = FakeJudge({row["full_name"]: 0.5 for row in ROWS})
+        self.make_judge(fake, batch=2).judge("notes", ROWS, seconds=10)
+        self.assertEqual(fake.judged(), [row["full_name"] for row in ROWS])
+
+    def test_failed_or_stopped_batches_count_candidates_only(self):
+        name = ROWS[0]["full_name"]
+        fake = FakeJudge(fail={name})
+        judge = self.make_judge(fake)
+        scores, outcome = judge.judge("notes", ROWS[:3], seconds=10)
+        self.assertEqual(scores, {ROWS[2]["full_name"]: 0.1})
+        self.assertEqual((outcome["asked"], outcome["judged"]), (3, 1))
+        self.assertIn("2 HTTP 503", outcome["detail"])
+        scores, outcome = judge.judge("notes", ROWS[:3], seconds=0)
+        self.assertEqual(outcome["asked"], 0)
+        self.assertIn("3 stopped", outcome["detail"])
+
+    def test_failed_reread_keeps_first(self):
+        name = ROWS[0]["full_name"]
+        fake = FakeJudge({name: 0.5})
+
+        def opener(request, timeout):
+            answer = fake(request, timeout)
+            fake.fail.add(name)
+            return answer
+
+        scores, outcome = self.make_judge(opener).judge("notes", ROWS[:1], seconds=20)
+        self.assertEqual(scores, {name: 0.5})
+        self.assertEqual(len(fake.calls), 2)
+        self.assertIn("2nd read: 0", outcome["detail"])
+
+
 if __name__ == "__main__":
     unittest.main()
