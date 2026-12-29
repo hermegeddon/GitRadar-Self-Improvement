@@ -69,13 +69,47 @@ class DecomposerTests(unittest.TestCase):
         for note in ("- Notes: secret", "**Notes:** secret", "## Notes\nsecret",
                      "Notes:\n  secret\n  more", "scan; note: secret", "* __Note__: secret"):
             with self.subTest(note=note):
-                text = next(dec._texts(note + "\nsecret\n## MVP\nkeep\n## Notes\nsecret\n\nresume"))
+                text = next(dec._texts(note + "\nsecret\n## Notes\nsecret\n\nsecret two\n## MVP\nkeep"))
                 self.assertNotIn("secret", text)
                 self.assertNotIn("more", text)
                 self.assertIn("keep", text)
-                self.assertIn("resume", text)
                 if note.startswith("scan"):
                     self.assertIn("scan", text)
+
+    def test_blank_lines_after_note_headings_and_labels(self):
+        cases = (("## Notes\n\nsecret", ""),
+                 ("Notes:\n\n- secret\n\nkeep", "keep"),
+                 ("## Notes\n\nsecret one\n\nsecret two\n\n## MVP\nkeep", "## MVP\nkeep"),
+                 ("Notes: secret\n\nkeep", "keep"))
+        for value, expected in cases:
+            with self.subTest(value=value):
+                self.assertEqual(next(dec._texts(value)).strip(), expected)
+
+    def test_url_protection_stops_before_adjacent_private_paths(self):
+        cases = ('["https://a.example","/home/alice/secret"]',
+                 r'"https://a.example","C:\Users\alice\secret"',
+                 "https://a.example,/home/alice/secret")
+        for value in cases:
+            with self.subTest(value=value):
+                text = next(dec._texts(value))
+                self.assertIn("https://a.example", text)
+                self.assertIn("[private path]", text)
+                self.assertNotIn("alice", text)
+                self.assertNotIn("secret", text)
+        url = "https://docs.python.org/3/library/sqlite3.html"
+        self.assertEqual(next(dec._texts(url)), url)
+
+    def test_prices_and_rates_are_not_home_paths(self):
+        text = "Track $5/month plans and handle ~10/min requests"
+        self.assertEqual(next(dec._texts(text)), text)
+        for path in ("~alice.smith/secret", "~alice-b/secret", "$HOME/secret/x", r"$env:USERPROFILE\secret"):
+            with self.subTest(path=path):
+                self.assertEqual(next(dec._texts(path)), "[private path]")
+
+    def test_camel_case_private_fields_are_skipped(self):
+        fields = dict.fromkeys(("privateNotes", "userNote", "clonePath", "localInstalls"), "secret")
+        fields["projectGoal"] = "keep"
+        self.assertEqual(list(dec._texts(fields)), ["keep"])
 
     def test_preserve_public_urls_and_scrub_adjacent_paths(self):
         urls = "https://docs.python.org/3/library/sqlite3.html http://example.org/dev/run/"

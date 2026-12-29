@@ -24,12 +24,12 @@ BUY_IN = ("any", "self-contained", "paid-api", "hardware", "external-service", "
 DEFAULTS = {"platform": "any", "buy_in_preference": "any"}
 STOP_WORDS = frozenset("a an the and for to of with in on from that is into my".split())
 PRIVATE_PATH = re.compile(
-    r"""(?i)(?:file://|(?<!\w)[a-z]:[\\/]|\\\\|(?<![\w:/])//(?=\w)|(?<!\w)~\w*[\\/]|"""
-    r"""%\w+%[\\/]|\$\{?\w+\}?[\\/]|/(?:home|users|mnt|tmp|var|etc|opt|root|"""
+    r"""(?i)(?:file://|(?<!\w)[a-z]:[\\/]|\\\\|(?<![\w:/])//(?=\w)|(?<!\w)~(?:[a-z_][\w.-]*)?[\\/]|"""
+    r"""%\w+%[\\/]|\$\{?[a-z_][\w:]*\}?[\\/]|/(?:home|users|mnt|tmp|var|etc|opt|root|"""
     r"""private|srv|usr|nix|proc|sys|dev|run|media|volumes|applications|library)[\\/])"""
     r"""(?:[^\r\n"<>\\/]*[\\/])*[^\r\n"'<>;,]*"""
 )
-PUBLIC_URL = re.compile(r"(https?://\S+)", re.I)
+PUBLIC_URL = re.compile(r"""(https?://[^\s"'`<>,;|)\]}]+)""", re.I)
 NOTE_LABEL = re.compile(
     r"(?:^|;)\s*(?:[-+*]\s+)?(?:#{1,6}\s+)?[*_]*notes?[*_]*\s*(?:[:=]|$)", re.I)
 PROMPT = (
@@ -84,15 +84,19 @@ def _scrub_paths(text):
 
 def _without_notes(text):
     lines = []
-    in_notes = False
+    in_notes = ""
     for line in text.splitlines():
-        if not line.strip() or re.match(r"^\s*#{1,6}\s", line):
-            in_notes = False
+        heading = re.match(r"^\s*#{1,6}\s", line)
+        blank = not line.strip()
+        if heading or (blank and in_notes == "body"):
+            in_notes = ""
         if in_notes:
+            if in_notes == "label" and not blank:
+                in_notes = "body"
             continue
         label = NOTE_LABEL.search(line)
         if label:
-            in_notes = True
+            in_notes = "section" if heading else "body" if line[label.end():].strip() else "label"
             line = line[:label.start()]
         lines.append(line)
     return "\n".join(lines)
@@ -106,7 +110,7 @@ def _texts(value, depth=0):
         yield _scrub_paths(_without_notes(value))
     elif isinstance(value, dict):
         for key, item in value.items():
-            field = str(key).strip().lower()
+            field = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", str(key).strip()).lower()
             if re.search(r"(?:^|[_\W])notes?(?:$|[_\W])", field):
                 continue
             if field.split(".")[-1] in {"roots", "paths", "path", "local_installs"}:
