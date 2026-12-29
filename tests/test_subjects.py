@@ -107,26 +107,112 @@ class ManifestTests(unittest.TestCase):
             row = parse(text, manifest)
             self.assertEqual(row["name"], "Alpha Beta")
             self.assertEqual(row["description"], "A " + "x" * 238)
-        self.assertEqual(parse("name: " + "a" * 150)["name"], "a" * 120)
+        self.assertEqual(parse("---\nname: " + "a" * 150 + "\n---")["name"], "a" * 120)
+
+    def test_multiline_scalars_and_inline_comments(self):
+        for scalar, expected in [
+            ("first line\n  continues here # comment", "first line continues here"),
+            ('"first line\n  continues # here" # comment', "first line continues # here"),
+            ("'first line\n  it''s here' # comment", "first line it's here"),
+            ("\n  indented C# # comment", "indented C#"),
+            ('"unfinished', "unfinished"),
+            ("'unfinished", "unfinished"),
+        ]:
+            with self.subTest(scalar=scalar):
+                row = parse(f'---\nname: "x" # comment\ndescription: {scalar}\n---')
+                self.assertEqual((row["name"], row["description"]), ("x", expected))
+
+    def test_block_indentation_and_chomping_indicators(self):
+        for header in (">2", "|2-", ">+3", "|-1 # note"):
+            with self.subTest(header=header):
+                row = parse(f"---\ndescription: {header}\n   first\n   second # literal\n---")
+                self.assertEqual(row["description"], "first second # literal")
+
+    def test_markdown_body_cannot_define_metadata_but_can_point_to_another_skill(self):
+        body = "# Title\nname: injected body\ndescription: Moved to o/r::x"
+        row = parse(body)
+        self.assertEqual((row["name"], row["description"]), ("alpha", ""))
+        self.assertEqual(row["relations"][0]["target_key"], "o/r::x")
+        self.assertEqual(parse(body, "plugin.yaml")["name"], "injected body")
+
+    def test_non_text_inputs_are_empty(self):
+        for raw in (None, b"Moved to o/r::x", 42, {"name": "test"}):
+            self.assertEqual(parse(raw), parse(""))
+
+    def test_comparisons_survive_and_empty_display_names_fall_back_to_repo(self):
+        rows = discover("skills/<script>/SKILL.md", "other/SKILL.md")
+        stub = next(row for row in rows if row["leaf_slug"] == "<script>")
+        row = subjects.parse_subject_manifest(
+            stub, "---\nname: <b></b>\ndescription: files < 5MB and > 2KB are <i>ok</i>\n---")
+        self.assertEqual((row["name"], row["description"]), ("pack", "files 5MB and 2KB are ok"))
 
     def test_malformed_binary_and_wrong_type_fallback(self):
         for raw in ("{", "[]", '{"name": 42, "description": []}', "[" * 2000 + "]" * 2000):
             row = parse(raw, "plugin.json")
             self.assertEqual((row["name"], row["description"]), ("alpha", ""))
-        row = parse("name: unsafe\n\x00moved to org/pack::bad")
+        row = parse("---\nname: unsafe\n---\n\x00moved to org/pack::bad")
         self.assertEqual((row["name"], row["description"], row["relations"]), ("alpha", "", []))
 
     def test_limit_counts_bytes_and_drops_partial_targets(self):
         tail = "\nmoved to org/pack::short"
         text = "é" * ((65536 - len(tail)) // 2) + tail + "longer\nname: late"
-        row = parse(text)
+        row = parse(text, "plugin.yaml")
         self.assertEqual(row["body_bytes"], len(text.encode()))
         self.assertEqual(row["relations"], [])
         self.assertEqual(row["name"], "alpha")
-        self.assertEqual(parse("name: first\n" + "x" * 65536)["name"], "first")
+        self.assertEqual(parse("---\nname: first\n---\n" + "x" * 65536)["name"], "first")
 
 
 class PointerTests(unittest.TestCase):
+    def test_negation_continues_across_wrapping_but_stops_at_sentence_or_paragraph(self):
+        for text in ("This skill is not\na fork of o/r::x.", "It cannot be a substitute for o/r::x.",
+                     "It is not (as v1.2 said) a fork of o/r::x"):
+            self.assertEqual(parse(text)["relations"], [])
+        for boundary in (". ", ".\n\n", "\n  \n", "; "):
+            rows = parse("No setup" + boundary + "Moved to o/r::x")["relations"]
+            self.assertEqual([r["target_key"] for r in rows], ["o/r::x"])
+
+    def test_reserved_routes_and_non_manifest_files_are_not_subjects(self):
+        reserved = ("Settings", "sponsors", "orgs", "topics", "marketplace", "issues", "pull",
+                    "pulls", "gist", "explore", "trending", "search", "login", "about", "security")
+        routes = [f"{name}/tool" for name in reserved]
+        routes.extend(["o/r/blob/main/README.md", "org/pack/blob/main/skills/alpha/README.md"])
+        for route in routes:
+            with self.subTest(route=route):
+                self.assertEqual(parse(f"Moved to https://github.com/{route}")["relations"], [])
+        rows = parse("Moved to github.com/o/r/blob/main/x/.claude-plugin/plugin.json")["relations"]
+        self.assertEqual([r["target_key"] for r in rows], ["o/r::x"])
+
+    def test_skills_listing_rejects_only_own_repo_and_leaf(self):
+        rows = parse("Mirror of https://skills.sh/Org/Pack/Alpha\nMirror of skills.sh/org/pack/beta\n"
+                     "Mirror of skills.sh/org/tools/alpha\nMirror of org/pack::alpha")["relations"]
+        self.assertEqual([r["target_key"] for r in rows],
+                         ["org/pack::beta", "org/tools::alpha", "org/pack::alpha"])
+
+    def test_sentence_end_wrappers(self):
+        for target in ("`o/r::x`.", '"o/r::x".', "'o/r::x'.", "**o/r::x**.",
+                       "(https://github.com/o/r/tree/main/x)."):
+            with self.subTest(target=target):
+                rows = parse("Moved to " + target)["relations"]
+                self.assertEqual([r["target_key"] for r in rows], ["o/r::x"])
+        self.assertEqual(parse("Moved to `o/r::..`.")["relations"], [])
+
+    def test_relation_flood_keeps_only_first_twenty_unique_edges(self):
+        text = "\n".join(f"fork of a/b::{i:x}" for i in range(3871))
+        self.assertLessEqual(len(text.encode()), 65536)
+        rows = parse(text)["relations"]
+        self.assertEqual([r["target_key"] for r in rows], [f"a/b::{i:x}" for i in range(20)])
+
+    def test_json_fields_have_separate_context_and_share_deduplication_and_limit(self):
+        fields = {"description": "Code copied from", "homepage": "https://github.com/o/r"}
+        self.assertEqual(parse(json.dumps(fields), "plugin.json")["relations"], [])
+        fields = {"name": "No setup", "description": "Moved to o/r::x", "alias": "Moved to o/r::x",
+                  "origin": "Copied from o/r::x"}
+        fields.update({str(i): f"Moved to o/r::{i}" for i in range(25)})
+        rows = parse(json.dumps(fields), "plugin.json")["relations"]
+        self.assertEqual([r["target_key"] for r in rows], ["o/r::x"] * 2 + [f"o/r::{i}" for i in range(18)])
+        self.assertEqual([r["relation_type"] for r in rows[:2]], ["redirects_to", "substitutes"])
+
     def test_phrases_and_directions(self):
         for relation, phrases in [
             ("redirects_to", ["moved to", "redirects to", "superseded by", "replaced by", "mirror of"]),
