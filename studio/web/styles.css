@@ -475,3 +475,6 @@ div.field{display:flex;flex-direction:column;gap:6px;font-weight:500}
 #route-peers{height:auto}
 .cmp-section select{max-width:240px}
 .compare .prov-chip{font-weight:500}
+
+.subject-list { overflow-wrap: anywhere; }
+.subject-list .chip { white-space: normal; }

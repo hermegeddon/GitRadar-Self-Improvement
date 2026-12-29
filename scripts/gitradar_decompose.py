@@ -515,7 +515,8 @@ def _eligibility(eligible_fn, **context):
             kwargs["evidence"] = factory(**inputs)
     if "evidence" in kwargs or "evidence" in bound:
         for name in ("marks", "signals_map", "aliases"):
-            kwargs.pop(name, None)
+            if name in parameters and parameters[name].default is not inspect.Parameter.empty:
+                kwargs.pop(name, None)
 
     for name in ("key", "target"):
         if name in parameters and parameters[name].kind == inspect.Parameter.KEYWORD_ONLY:

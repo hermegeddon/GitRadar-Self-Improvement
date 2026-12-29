@@ -233,6 +233,7 @@ function logEvent(text, ideaId) { S.log.unshift({at: new Date().toISOString(), t
 const REPOS = new Map();
 const PAGE_BY_KEY = new Map();
 function repoKey(name) { return String(name || '').toLowerCase(); }
+function repoBaseKey(name) { return repoKey(name).split('::')[0]; }
 function isQuarantined(row) { return row.lineage_kind === 'suspected_impersonator'; }
 function mergeReplacements(target, row) {
   if (!row.replaced_repos?.length) return;
@@ -247,7 +248,9 @@ const POLLED_FIELDS = ['vitality_tier', 'vitality_stale', 'days_since_last_commi
   'caution_flags', 'activity_kind', 'activity_changed_at', 'pitch_similarity', 'weekly_activity',
   'signal_pushed_at', 'head_sha', 'is_archived', 'has_license', 'license_spdx', 'test_count', 'commit_count',
   'hook', 'doubt', 'saturated', 'execution_doubt'];
-const SIGNAL_FIELDS = [...POLLED_FIELDS, 'install_status', 'install_source'];
+const SIGNAL_FIELDS = [...POLLED_FIELDS, 'install_status', 'install_source', 'subjects', 'repo_relations',
+  'subjects_count', 'rubric_total', 'rubric_reads', 'rubric_anchor_drift', 'rubric_novelty',
+  'rubric_utility', 'rubric_craft', 'rubric_fit'];
 function copySignals(target, row) {
   mergeReplacements(target, row);
   for (const key of LINEAGE_FIELDS) {
@@ -310,7 +313,7 @@ var PAGES = null;
 })();
 PAGES = new Map(D.library.map(p => [p.slug, p]));
 D.library.forEach(indexLibraryPage);
-function repo(name) { return REPOS.get(repoKey(name)); }
+function repo(name) { return REPOS.get(repoBaseKey(name)); }
 function pageState(slug) { return S.lib[slug] || (S.lib[slug] = {}); }
 function pageTags(p) { return (S.lib[p.slug] && S.lib[p.slug].tags) || p.tags; }
 function pageStatus(p) { return (S.lib[p.slug] && S.lib[p.slug].status) || p.status || 'evaluated'; }

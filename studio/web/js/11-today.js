@@ -324,7 +324,7 @@ function findPane(row, total) {
   return `<div class="pane-head"><div class="muted small">Find ${row.pos} of ${total} · First seen ${fdate(row.first)}${stackPoints(row) ? ' · ' + stackPoints(row) : ''}</div>
     ${Number.isFinite(row.original_score) ? `<div class="small ink2">Rescored with the current stack at scan time · saved score ${row.original_score.toFixed(2)}</div>` : ''}
     <h1 style="margin:2px 0 6px">${esc(f.full_name)}</h1>
-    <p class="prose" style="margin:0">${esc(f.description || 'No description.')}</p>${signalBadges(f)}${lineageNotes(f)}</div>
+    <p class="prose" style="margin:0">${esc(f.description || 'No description.')}</p>${signalBadges(f)}${lineageNotes(f)}${subjectSection(f)}</div>
   <div style="max-width:780px">
     ${markBar(name, true)}
     <p class="muted small" style="margin:0 0 16px">Keys 1 to 5 mark the selected find. ${esc(markWords(name))}.</p>

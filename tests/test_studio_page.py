@@ -170,6 +170,47 @@ class PageTests(StudioCase):
         self.assertTrue(text.strip(), f"#/{route}: the Studio drew nothing")
         return text
 
+    def test_subjects_are_text_and_marks_are_scoped(self):
+        from contextlib import closing
+        import gitradar_signals_core as core
+
+        key = "owner/repo1"
+        with closing(core.open_writer(self.radar.SIGNALS_DB_FILE)) as db, db:
+            core.upsert_family(db, key, "rubric", {"rubric_total": 9})
+            core.replace_repo_subjects(db, key, "head", [
+                dict(subdir=x, kind="skill", manifest_path=x + "/SKILL.md", name="<script>",
+                     description="<img src=x onerror=alert(1)>") for x in ("skills/a", "<script>")], "now")
+        tab, text = self.open_queue()
+        self.assertIn("Rubric 9/12 (AI)", text)
+        self.assertIn("Skills & plugins (2)", text)
+        self.assertFalse(self.browser.evaluate(tab, "!!document.querySelector('.subject-list :is(img, script)')"))
+        self.browser.evaluate(tab, """document.querySelector('.subject-list [data-m="useful"][data-name="owner/repo1::skills/a"]').click()""")
+        self.wait_js(tab, "!marking")
+        self.assertEqual(self.record(key + "::skills/a")[0], "useful")
+        self.assertIsNone(self.record(key)[0])
+        self.assertIn("Skills & plugins (2)", self.page("library/page/owner-repo1"))
+
+    def test_check_evidence_and_gap_actions(self):
+        tab, _ = self.open_queue()
+        self.browser.evaluate(tab, """const current = D.ideas[0];
+            D.check = {ideaId:current.id, lanes:[], asking:{people:0}, searched:{}, evidence:[],
+              decomposition:{sub_capabilities:[{title:'Parse', status:'covered', matches:[{full_name:'sample/parser'}]}],
+                uncovered_gaps:[{title:'New step'}, {title:'new step'}, {title:'Ignore',reason:'Index unavailable'}]}};
+            location.hash = '#/ideas/' + current.id + '/evidence'""")
+        self.wait_js(tab, """document.querySelector('[data-act="add-block"]')""")
+        self.browser.evaluate(tab, """$('[data-act="add-block"]').click()""")
+        self.wait_js(tab, "ideaEvidence(D.ideas[0]).some(e => e.rel === 'build' && e.name === 'sample/parser')")
+        self.browser.evaluate(tab, """const form = $('[data-submit="sanity-check"]');
+            form.elements.target.value = 'sample/parser'; form.requestSubmit()""")
+        self.wait_js(tab, """$('[data-submit="sanity-check"] [role=status]').textContent.includes('clear')""")
+        self.browser.evaluate(tab, "location.hash = '#/ideas/' + D.ideas[0].id + '/plan'")
+        self.wait_js(tab, """document.querySelector('[data-act="add-gaps"]')""")
+        self.browser.evaluate(tab, """$('[data-act="add-gaps"]').click()""")
+        check = "ideaTasks(D.ideas[0]).filter(t => ['new step','ignore'].includes(t.text.toLowerCase())).length"
+        self.assertEqual(self.browser.evaluate(tab, check), 1)
+        self.browser.evaluate(tab, "undoLast()")
+        self.assertEqual(self.browser.evaluate(tab, check), 0)
+
     def test_quarantine_hidden_on_home_and_queue_until_revealed(self):
         import sqlite3
         from contextlib import closing

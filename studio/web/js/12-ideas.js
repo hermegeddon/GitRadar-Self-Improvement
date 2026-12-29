@@ -137,10 +137,49 @@ function evRows(i, items, seen) {
       ${stars}${e.added ? `<button class="btn ghost sm" data-act="ev-remove" data-idea="${i.id}" data-id="${attr(e.id)}">Remove</button>` : ''}</div>`;
   }).join('');
 }
+function latestDecomposition(id) {
+  return D.check?.ideaId === id ? D.check.decomposition : null;
+}
+function canAddBlock(i, name) {
+  const r = repo(name);
+  return marksOf(name).verdict !== 'irrelevant' && !r?.is_archived && !(r && isQuarantined(r))
+    && !ideaEvidence(i).some(e => e.rel === 'build' && evidenceKey(e) === canonicalCompareKey(name));
+}
+function buildingBlockButton(i, match) {
+  if (!canAddBlock(i, match.full_name)) return '';
+  return `<button class="btn sm" data-act="add-block" data-idea="${attr(i.id)}"
+    data-name="${attr(match.full_name)}">Add to Could build on</button>`;
+}
+ACT['add-block'] = el => {
+  const {idea: id, name} = el.dataset;
+  const i = idea(id);
+  const cap = latestDecomposition(id)?.sub_capabilities?.find(c => c.matches?.some(m => m.full_name === name));
+  if (!i || !cap || !canAddBlock(i, name)) return;
+  const st = ideaState(id);
+  const item = {id: 'add-' + uid(), name, rel: 'build', kind: 'repo', why: cap.title, source: 'Idea check'};
+  doAction('Added to Could build on', () => { (st.added ||= []).push(item); },
+    () => { st.added = st.added.filter(e => e.id !== item.id); });
+};
+SUB['sanity-check'] = async form => {
+  const target = form.elements.target.value.trim();
+  const output = form.querySelector('[role=status]');
+  output.textContent = 'Checking…';
+  try {
+    const report = await api('GET', '/api/sanity?target=' + encodeURIComponent(target));
+    output.innerHTML = sanityReportHtml(report);
+  } catch (error) {
+    output.textContent = 'Could not check this target. ' + error.message;
+  }
+};
+function sanityLookup() {
+  return `<form data-submit="sanity-check" class="section">
+    <label class="field">Repository, skill or URL<input class="input" name="target" required maxlength="300" placeholder="owner/repo::skills/example"></label>
+    <button class="btn" type="submit">Sanity check</button><div role="status"></div></form>`;
+}
 function ideaEvidenceTab(i) {
   const ev = ideaEvidence(i); const seen = new Map();
-  const head = D.check && D.check.ideaId === i.id ? `<div style="margin-bottom:20px">${checkSummaryHtml(D.check)}</div>` : evidenceBanner(i);
-  return head + RELS.map(rel => { const items = ev.filter(e => e.rel === rel.id); return `<section class="ev-group"><h2>${labelCount(esc(rel.label), items.length)}</h2><p class="q">${esc(rel.q)}</p>
+  const head = D.check && D.check.ideaId === i.id ? `<div style="margin-bottom:20px">${checkSummaryHtml(D.check, match => buildingBlockButton(i, match))}</div>` : evidenceBanner(i);
+  return sanityLookup() + head + RELS.map(rel => { const items = ev.filter(e => e.rel === rel.id); return `<section class="ev-group"><h2>${labelCount(esc(rel.label), items.length)}</h2><p class="q">${esc(rel.q)}</p>
     ${items.length ? evRows(i, items, seen)
     : `<p class="empty-line">${EMPTY} ${rel.id === 'asking' ? 'An idea check searches GitHub issues, discussions and Hacker News for people asking.' : rel.id === 'build' ? 'Use "Add to idea" on any repo to put it here.' : ''}</p>`}</section>`; }).join('');
 }
@@ -202,10 +241,30 @@ function mapOpen(el) {
 }
 ACT['map-open'] = el => mapOpen(el);
 
+function newGaps(i) {
+  const seen = new Set(ideaTasks(i).map(t => t.text.trim().toLowerCase()));
+  const titles = [];
+  for (const gap of latestDecomposition(i.id)?.uncovered_gaps || []) {
+    const title = gap.title.trim(), key = title.toLowerCase();
+    if (gap.reason === 'Index unavailable' || !title || seen.has(key)) continue;
+    titles.push(title);
+    seen.add(key);
+  }
+  return titles;
+}
+ACT['add-gaps'] = el => {
+  const i = idea(el.dataset.idea);
+  const rows = newGaps(i).map(text => ({id: uid(), text, done: false}));
+  if (!rows.length) return;
+  const ids = new Set(rows.map(t => t.id));
+  doAction('Added gaps to Next steps', () => { ideaTasks(i).push(...rows); },
+    () => { ideaState(i.id).tasks = ideaTasks(i).filter(t => !ids.has(t.id)); });
+};
 function ideaPlan(i) {
   const tasks = ideaTasks(i);
   return `<div style="max-width:820px">${i.gonogo ? `<div class="note" style="margin-bottom:16px">${icon('interests')}<div class="grow"><strong>Go or no-go test.</strong> Go ahead only if it can ${inlineMd(i.gonogo.replace(/^[A-Z]/, c => c.toLowerCase()))}</div></div>` : ''}
     <div class="section-head"><h2>Next steps</h2><span class="muted">${tasks.filter(t => t.done).length} of ${tasks.length} done</span><button class="btn" data-act="send-build" data-id="${i.id}">${icon('send')}Send to build</button></div>
+    ${newGaps(i).length ? `<button class="btn" data-act="add-gaps" data-idea="${attr(i.id)}">Add gaps to Next steps</button>` : ''}
     ${tasks.length ? '' : `<p class="empty-line">${EMPTY} Add the first step below.</p>`}
     <div>${tasks.map(t => `<div class="task-row ${t.done ? 'done' : ''}"><label class="check"><input type="checkbox" data-change="task-done" data-idea="${i.id}" data-id="${t.id}" ${t.done ? 'checked' : ''} aria-label="Done: ${attr(t.text)}"></label>
       <span class="when">${esc(t.when || 'Added by you')}</span><div class="main">${esc(t.text)}</div><button class="btn ghost icon sm" data-act="task-del" data-idea="${i.id}" data-id="${t.id}" aria-label="Delete step: ${attr(t.text)}">${icon('trash')}</button></div>`).join('')}</div>

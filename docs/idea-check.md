@@ -2,6 +2,16 @@
 
 Checking an idea against what already exists, who is asking for it, and how your marks teach it.
 
+## Before you build
+
+Run `python3 scripts/gitradar-index.py sanity-check acme/tool --json` to check a repo, a GitHub link or a skill against local records. Exact decisions, parent or child matches, and related projects appear separately. A rejection follows a rename. Rejecting one skill leaves its siblings alone. Idea checks keep rejections and suspected impersonators out of suggestions and exclude archived projects from building blocks.
+
+Add `--decompose` to an idea check for three to five capabilities, matches in your trusted projects and gaps. With `decompose.enabled` on, every check asks the configured model. With the model off or unavailable, the check uses the idea’s own words. An unavailable index means coverage is unknown.
+
+After `gitradar-signals.py enrich` finds multiple skills or plugins, `build` or `refresh` makes their names and descriptions searchable under the parent repo. Use `mark acme/tool::skills/import not-useful --reason-code maturity` or `defer acme/tool::skills/import --days 30` for one skill. Use `relate acme/tool::skills/import redirects_to acme/import` to confirm a move, or `substitutes` for an alternative. Add `--clear` to remove your link.
+
+Run `python3 scripts/gitradar-signals.py rubric --settings config/settings.json --top 10` to score saved descriptions and pitches with the configured model. Enable `signals.rubric_enabled` to do this after enrichment. Each score combines novelty, utility, craft and fit, each worth up to three points. The separate `judge.calibrate` option checks the generic idea judge against reference examples.
+
 ## Idea Check Index
 
 `scripts/gitradar-index.py` keeps a local search index over everything the radar family knows: library pages, kept lists, radar state, the plugin catalogue and idea notes. It is off until `index.db_path` is set in the settings file.

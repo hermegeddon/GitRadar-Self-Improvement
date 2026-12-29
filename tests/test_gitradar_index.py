@@ -516,7 +516,9 @@ class LibraryIndexTests(IndexScriptCase):
 
     def test_subject_text_refresh_and_curated_relation(self):
         folder = self.build_library([("widget.md", PAGE_WIDGET)])
-        settings = Path(self.index_settings(folder, radar_lists_dir=None, radar_state_dir=None, catalog_path=None))
+        settings = Path(self.index_settings(folder))
+        for source in ("lists", "state"):
+            Path(folder, source).mkdir()
         settings.write_text(json.dumps(dict(json.loads(settings.read_text()), paths={"data_dir": folder})))
         core = load_module("subject_storage", "scripts/gitradar_signals_core.py")
         path = Path(folder) / "repo-signals.sqlite"

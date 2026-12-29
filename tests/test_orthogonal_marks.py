@@ -625,7 +625,7 @@ class ApiTests(StoreCase):
         self.assertEqual(summary["verdict_counts"], {"useful": 2, "irrelevant": 2})
         self.assertEqual(summary["learning"]["real"], 3)
         self.assertEqual(set(answer["marks"]), {"a/one", "a/two", "a/both", "a/local", "a/note"})
-        self.assertEqual(set(answer["marks"]["a/one"]), {"name", "verdict", "want", "tried", "known", "note", "deferral", "at"})
+        self.assertEqual(set(answer["marks"]["a/one"]), {"name", "verdict", "verdict_at", "want", "tried", "known", "note", "deferral", "at"})
         data = self.studio.data()
         self.assertEqual((data["marks"], data["realMarks"]), (answer["marks"], summary))
 

@@ -46,7 +46,29 @@ function signalBadges(row) {
   else labels.push(...row.caution_flags.map(flag => '⚠ ' + flag));
   if (row.activity_kind) labels.push('Pitch ' + row.activity_kind);
   if (row.weekly_activity) labels.push('Weekly ' + (row.weekly_activity.activity_kind || 'unknown'));
-  return `<div class="signals">${labels.map(label => `<span class="chip ${label.startsWith('⚠') ? 'st-warn' : ''}">${esc(label)}</span>`).join('')}</div>`;
+  const rubric = row.rubric_total == null ? '' :
+    `<span class="prov-chip prov-llm" data-provenance="llm_derived">Rubric ${esc(row.rubric_total)}/12 (AI)</span>`;
+  return `<div class="signals">${rubric}${labels.map(label => `<span class="chip ${label.startsWith('⚠') ? 'st-warn' : ''}">${esc(label)}</span>`).join('')}</div>`;
+}
+
+function relationPills(relations) {
+  return (relations || []).map(edge => {
+    const verified = edge.provenance === 'human_curated' && edge.verified;
+    const label = verified ? 'verified' : '(unverified hint)';
+    return `<span class="chip">${esc(edge.source_key)} ${esc(edge.relation_type)} ${esc(edge.target_key)} ${label}</span>`;
+  }).join('');
+}
+function subjectSection(row) {
+  const links = relationPills(row.repo_relations);
+  if (!(row.subjects?.length >= 2)) return links;
+  return `${links}<section class="section subject-list"><h2>Skills &amp; plugins (${row.subjects.length})</h2>
+    ${row.subjects.map(s => `<div class="section"><strong>${esc(s.name || s.subdir)}</strong>
+      <div class="muted small">${esc(s.kind)} · ${esc(s.subdir)}</div>
+      <p>${esc(s.description)}</p>${relationPills(s.relations)}
+      <div class="markbar" role="group" aria-label="${attr(s.subject_key)}">${MARKS.filter(m => m.axis === 'verdict').map(m =>
+        `<button class="markbtn" data-act="mark" data-m="${m.id}" data-name="${attr(s.subject_key)}"
+          aria-pressed="${isMarked(s.subject_key, m)}">${esc(m.label)}</button>`).join('')}</div></div>`).join('')}
+  </section>`;
 }
 
 function lineageNotes(row) {

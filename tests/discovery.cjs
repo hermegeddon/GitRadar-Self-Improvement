@@ -1164,3 +1164,22 @@ const five = {[latest]: ['a/1', 'b/2', 'c/3', 'd/4', 'e/5'].map((name, i) => row
   }
   console.log('Discovery views passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });
+
+{
+  const key = 'org/pack::skills/a';
+  const repo = {...row('org/pack'), rubric_total:0, subjects:[
+    {subject_key:key, name:'<script>', subdir:'skills/a', kind:'skill', description:'<img>',
+     relations:[{source_key:key, target_key:'<svg>', provenance:'detected_pointer'}]},
+    {subject_key:'org/pack::<script>', name:'b', subdir:'<script>', kind:'plugin'},
+  ]};
+  const page = app({[latest]:[repo]});
+  page.open();
+  assert.match(page.html, /Skills &amp; plugins \(2\)/);
+  assert.match(page.html, /unverified hint/);
+  assert.match(page.html, /data-provenance="llm_derived">Rubric 0\/12 \(AI\)/);
+  assert.doesNotMatch(page.html, /<(script|img|svg)>/);
+  page.ACT.mark({dataset:{name:key,m:'useful'}});
+  assert.equal(page.marks(key).verdict, 'useful');
+  assert.equal(page.marks('org/pack').verdict, null);
+  assert.equal(page.repo(key).full_name, 'org/pack');
+}
