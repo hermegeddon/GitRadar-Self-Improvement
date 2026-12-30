@@ -525,11 +525,47 @@ def _map_strings(values):
     return isinstance(values, list) and all(isinstance(value, str) for value in values)
 
 
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
+
+
+def _has_surrogate(value):
+    # Escaped lone surrogates survive json.loads but cannot be sent as UTF-8.
+    if isinstance(value, str):
+        return bool(_SURROGATE.search(value))
+    if isinstance(value, list):
+        return any(_has_surrogate(item) for item in value)
+    if isinstance(value, dict):
+        return any(_has_surrogate(key) or _has_surrogate(item) for key, item in value.items())
+    return False
+
+
+def _valid_dreams(doc):
+    if not isinstance(doc, dict) or not isinstance(doc.get("proposals"), list) or _has_surrogate(doc):
+        return False
+    for proposal in doc["proposals"]:
+        if not isinstance(proposal, dict) or not _map_strings(proposal.get("region_labels")):
+            return False
+        if not all(isinstance(proposal.get(key), str) for key in ("id", "title", "pitch", "gap", "provenance")):
+            return False
+        blocks = proposal.get("building_blocks")
+        if not isinstance(blocks, list) or not blocks:
+            return False
+        for block in blocks:
+            if not isinstance(block, dict) or not isinstance(block.get("repo"), str):
+                return False
+            if not all(isinstance(block.get(key, ""), str) for key in ("title", "desc", "role")):
+                return False
+    return True
+
+
 def _map_groups(levels):
     indexed = []
     for level in levels:
         if (not isinstance(level, dict) or type(level.get("count")) is not int
                 or not isinstance(level.get("groups"), list) or not level["groups"]):
+            return None
+        sims = level.get("region_sims", {})
+        if not isinstance(sims, dict) or not all(isinstance(k, str) and _map_number(v) for k, v in sims.items()):
             return None
         groups = {}
         for group in level["groups"]:
@@ -560,6 +596,8 @@ def _index_map(files):
     if not points or not levels or meta is None or not _map_edges(meta.get("twins", []), len(points), 2):
         return None
     if "twin_threshold" in meta and not _map_number(meta["twin_threshold"]):
+        return None
+    if any(_has_surrogate(part) for part in (points, levels, meta)):
         return None
     groups = _map_groups(levels)
     if not groups:
@@ -1282,6 +1320,8 @@ class Studio:
         graph = self.map_cache.get(folder) or dict(data=None, groups=None, meta=None, edges={})
         try:
             dreams = dreaming.read_dreams(folder)
+            if not _valid_dreams(dreams):
+                dreams = None
         except RecursionError:
             dreams = None
         return dict(graph, dreams=dreams)

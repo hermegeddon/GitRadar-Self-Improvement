@@ -1284,8 +1284,17 @@ const five = {[latest]: ['a/1', 'b/2', 'c/3', 'd/4', 'e/5'].map((name, i) => row
   }));
   points[0].nb = [[5, .99], [1,.96], [2,.91], [3,.9], [4,.82]];
   points[4].nb = [[0, .97]];
+  const proposal = {title: 'Test', pitch: 'Pitch', gap: 'Gap', provenance: 'deterministic',
+    region_labels: ['A', 'B'], building_blocks: [{repo:'a/old'}]};
+  const dreams = {proposals: ['one', 'two'].map(id => ({...proposal, id}))};
   a.indexLandscape({points, levels: [{count: 2, groups: [{id:0, words:['tools'], size:6}]}],
-    twins: [[0,3,.98]], dreams: {proposals: [{id:'one', building_blocks:[]}, {id:'two', building_blocks:[]}]}});
+    twins: [[0,3,.98]], dreams});
+  for (const proposals of [5, [{}], [null], [{...proposal, id:'x', pitch:5}], [{...proposal, id:'x', building_blocks:[]}],
+    [{...proposal, id:'x', building_blocks:[null]}], [{...proposal, id:'x', region_labels:[null]}]]) {
+    a.LANDSCAPE.dreams = {proposals};
+    assert.equal(a.visibleDreams().length, 0);
+  }
+  a.LANDSCAPE.dreams = dreams;
   assert.deepEqual(Array.from(a.besideUseful(), r => r.repo), ['d/z','e/r']);
   for (const value of [{verdict:'irrelevant'}, {want:true}, {known:true}, {tried:true}, {deferral:{}}]) {
     a.S.marks['d/z'] = value;

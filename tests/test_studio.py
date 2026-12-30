@@ -640,7 +640,8 @@ class ServerTests(StudioCase):
     def test_landscape_cache_reuses_points_but_refreshes_dreams_and_rebuilds(self):
         folder = self.seed_landscape()
         first = self.studio._map_files()
-        self.assertIs(first["data"], self.studio._map_files()["data"])
+        with patch.object(self.module, "_has_surrogate", side_effect=AssertionError("rescanned cached graph")):
+            self.assertIs(first["data"], self.studio._map_files()["data"])
         with patch.object(self.module.landscape, "compute_shelves", side_effect=AssertionError("eager shelves")), \
                 patch.object(self.module.landscape, "top_neighbors_for", side_effect=AssertionError("full scan")):
             self.assertEqual(self.studio.data()["mapSummary"]["repoCount"], 5)
@@ -653,6 +654,70 @@ class ServerTests(StudioCase):
         self.seed_landscape(offset=10)
         self.assertEqual(self.map_request()["points"][0]["g"], [10])
         self.assertEqual(first["data"][0]["g"], [0])
+
+    def test_landscape_malformed_dreams_leave_map_available(self):
+        path = self.seed_landscape() / "map-dreams.json"
+        proposal = dict(id="d", title="Test", pitch="Pitch", gap="Gap", provenance="deterministic",
+                        region_labels=["A", "B"], building_blocks=[dict(repo="owner/repo1")])
+        path.write_text(json.dumps(dict(proposals=[proposal])))
+        self.assertEqual(self.map_request()["dreams"]["proposals"], [proposal])
+
+        invalid = [5, [{}], [None], [dict(proposal, region_labels=[1])], [dict(proposal, building_blocks=[])]]
+        for key in ("id", "title", "pitch", "gap", "provenance", "region_labels", "building_blocks"):
+            invalid.append([dict(proposal, **{key: None})])
+        for key in ("repo", "title", "desc", "role"):
+            invalid.append([dict(proposal, building_blocks=[dict({"repo": "owner/repo1"}, **{key: 1})])])
+        for proposals in invalid:
+            with self.subTest(proposals=proposals):
+                path.write_text(json.dumps(dict(proposals=proposals)))
+                self.assertIsNone(self.studio.data()["mapSummary"]["dreams"])
+                self.assertIsNone(self.map_request()["dreams"])
+
+    def test_landscape_invalid_region_sims_disable_map(self):
+        path = self.seed_landscape() / "map-groups.json"
+        level = json.loads(path.read_bytes())[0]
+        for scores in (5, None, [], {"0:1": True}, {"0:1": "bad"}, {"0:1": float("nan")}, {"0:1": float("inf")}):
+            with self.subTest(scores=scores):
+                path.write_text(json.dumps([dict(level, region_sims=scores)]))
+                self.assertFalse(self.studio.data()["mapSummary"]["available"])
+                self.map_request("/dream", {}, 404)
+        del level["region_sims"]
+        path.write_text(json.dumps([level]))
+        self.assertTrue(self.map_request("/dream", {})["dreams"]["proposals"])
+
+    def test_landscape_lone_surrogates_are_isolated_to_bad_artifact(self):
+        folder = self.seed_landscape()
+        dreams = self.studio.dream({"deterministic": True})["dreams"]
+        files = {part: folder / f"map-{part}.json" for part in ("data", "groups", "meta", "dreams")}
+        for part, path in files.items():
+            with self.subTest(part=part):
+                original = path.read_bytes()
+                doc = json.loads(original)
+                if part == "data":
+                    doc[0]["s"] = "bad\ud800"
+                elif part == "groups":
+                    doc[0]["groups"][0]["words"].append("\udfff")
+                elif part == "meta":
+                    doc["extra"] = [{"\ud800": "nested key"}]
+                else:
+                    doc["proposals"][0]["building_blocks"][0]["desc"] = "\ud800"
+                path.write_text(json.dumps(doc))
+                try:
+                    self.assertEqual(self.call("GET", "/")[0], 200)
+                    status, raw = self.call("GET", "/api/data", headers={"X-GitRadar-Studio": "tok"})
+                    self.assertEqual(status, 200)
+                    summary = json.loads(raw)["mapSummary"]
+                    self.assertEqual(summary["available"], part == "dreams")
+                    if part == "dreams":
+                        self.assertIsNone(summary["dreams"])
+                        self.assertIsNone(self.map_request()["dreams"])
+                    else:
+                        self.map_request(expected=404)
+                finally:
+                    path.write_bytes(original)
+        dreams["proposals"][0]["title"] = "\U0001f30d"
+        files["dreams"].write_text(json.dumps(dreams))
+        self.assertEqual(self.map_request()["dreams"]["proposals"][0]["title"], "\U0001f30d")
 
     def test_landscape_wrong_shapes_leave_studio_available(self):
         folder = self.seed_landscape()

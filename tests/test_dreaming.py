@@ -54,6 +54,16 @@ class DreamTests(unittest.TestCase):
                 slugs.add(re.sub("[^a-z0-9]+", "-", title.lower()).strip("-")[:50])
         self.assertEqual(len(slugs), 4)
 
+    def test_malformed_region_sims_use_distance_fallback(self):
+        left, right = self.level["groups"][:2]
+        fallback = dreams._similarity({}, left, right)
+        for scores in (5, None, [], "0:1", {"0:1": True}, {"0:1": "0.1"}, {"0:1": float("nan")},
+                       {"0:1": float("inf")}, {"0:1": -float("inf")}, {"0:1": 10 ** 400}):
+            with self.subTest(scores=scores):
+                self.assertEqual(dreams._similarity(dict(region_sims=scores), left, right), fallback)
+        for key in ("0:1", "0,1", (0, 1)):
+            self.assertEqual(dreams._similarity(dict(region_sims={key: 0}), left, right), 0)
+
     def test_eligibility_and_distance(self):
         result = self.generate()
         self.assertEqual(result["method"], "deterministic")

@@ -76,6 +76,23 @@ function meaningNeighbors(name, limit = 3) {
   }).slice(0, limit).map(({name, sim}) => ({name, sim}));
 }
 function landscapeHref(name) { return '#/map?sel=' + encodeURIComponent(name); }
+
+window.addEventListener('hashchange', () => {
+  if (parseRoute().place !== 'map') LANDSCAPE.selectedRepo = '';
+});
+document.addEventListener('click', e => {
+  if (e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+  const link = e.target.closest('a[href^="#/map?sel="]');
+  if (!link) return;
+  LANDSCAPE.selectedRepo = '';
+  // The browser won't send a hashchange when the same destination is clicked again.
+  if (location.hash === link.getAttribute('href')) {
+    e.preventDefault();
+    render();
+    $('#content').scrollTop = 0;
+  }
+});
+
 function landscapeCompare(a, b) {
   return `<button class="btn sm" data-act="land-compare" data-a="${attr(a)}" data-b="${attr(b)}">Compare</button>`;
 }
@@ -167,9 +184,17 @@ function trustedLandscapeBlock(block) {
   return landscapeSafe(p) && (p.inLib || p.src?.includes('library') || marksOf(p.canonical).verdict === 'useful'
     || ['installed', 'cloned'].includes(p.inst));
 }
+function landscapeProposals(doc) {
+  if (!Array.isArray(doc?.proposals)) return [];
+  const text = value => typeof value === 'string' && !/[\ud800-\udfff]/u.test(value);
+  const validBlock = b => text(b?.repo) && ['title', 'desc', 'role'].every(k => b[k] === undefined || text(b[k]));
+  return doc.proposals.filter(d => ['id', 'title', 'pitch', 'gap', 'provenance'].every(k => text(d?.[k]))
+    && Array.isArray(d.region_labels) && d.region_labels.every(text)
+    && Array.isArray(d.building_blocks) && d.building_blocks.length && d.building_blocks.every(validBlock));
+}
 function visibleDreams() {
   const l = LANDSCAPE;
-  return (l.dreams?.proposals || []).filter(d => !l.dismissedDreamIds.includes(d.id)
+  return landscapeProposals(l.dreams).filter(d => !l.dismissedDreamIds.includes(d.id)
     && (!l.points || d.building_blocks.every(trustedLandscapeBlock)));
 }
 
@@ -545,7 +570,7 @@ function landscapeDreamShelf() {
 }
 ACT['land-dream'] = async () => {
   const l = LANDSCAPE;
-  const ids = doc => (doc?.proposals || []).map(p => p.id).sort().join('|');
+  const ids = doc => landscapeProposals(doc).map(p => p.id).sort().join('|');
   const previous = ids(l.dreams);
   l.running = true;
   render();
@@ -644,9 +669,12 @@ VIEWS.map = {
     const p = landscapePoint(route.q.get('sel'));
     const selected = p && (!p.quarantined || l.quarantine) ? p : null;
     if (l.highlight && !visibleDreams().some(d => d.id === l.highlight.id)) l.highlight = null;
-    l.focusSelection = selected && selected.canonical !== l.selectedRepo;
-    if (l.focusSelection && !inLandscapeScope(selected, marksOf(selected.canonical))) {
-      Object.assign(l, {x: selected.x, y: selected.y, scope: 'all', isolated: null, highlight: null});
+    l.focusSelection = Boolean(selected && selected.canonical !== l.selectedRepo);
+    if (l.focusSelection) {
+      Object.assign(l, {x: selected.x, y: selected.y});
+      if (!inLandscapeScope(selected, marksOf(selected.canonical))) {
+        Object.assign(l, {scope: 'all', isolated: null, highlight: null});
+      }
     }
     l.selectedRepo = selected?.canonical || '';
     landscapeBuckets();

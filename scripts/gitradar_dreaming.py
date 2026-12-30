@@ -5,6 +5,7 @@ import json
 import math
 import os
 import re
+import sys
 import time
 import urllib.request
 from collections import defaultdict
@@ -69,10 +70,14 @@ def _holdings(points, position, marks, signals, installs, pages):
 
 def _similarity(level, left, right):
     a, b = left["id"], right["id"]
-    scores = level.get("region_sims", {})
-    for key in (f"{a}:{b}", f"{a},{b}", (a, b)):
-        if key in scores:
-            return scores[key]
+    scores = level.get("region_sims")
+    if isinstance(scores, dict):
+        for key in (f"{a}:{b}", f"{a},{b}", (a, b)):
+            score = scores.get(key)
+            # math.isfinite converts oversized JSON integers to float and can overflow.
+            if type(score) in (int, float) and abs(score) <= sys.float_info.max:
+                return score
+
     # Older maps lack centroids. Blend word Jaccard with inverse projected distance.
     first, second = set(left["words"]), set(right["words"])
     overlap = len(first & second) / max(1, len(first | second))

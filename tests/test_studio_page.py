@@ -272,6 +272,54 @@ class PageTests(StudioCase):
         self.assertEqual(js(tab, "LANDSCAPE.meta.generated_at"), "2026-12-10T00:00:04")
         self.assert_landscape_clean(tab)
 
+    def test_landscape_malformed_dreams_still_render(self):
+        path = self.seed_landscape() / "map-dreams.json"
+        for proposals in ([{}], 5):
+            with self.subTest(proposals=proposals):
+                path.write_text(json.dumps(dict(proposals=proposals)))
+                tab = self.open_landscape("map?shelf=dreams")
+                self.assertTrue(self.browser.evaluate(tab, "!!$('[data-act=land-dream]') && !$('.land-dream')"))
+                self.assert_landscape_clean(tab)
+
+    def test_landscape_offscreen_targets_center_on_jump_link_and_return(self):
+        self.seed_landscape()
+        tab = self.open_landscape()
+        js = self.browser.evaluate
+        js(tab, """for (let i = 0; i < 6; i++) $('[data-zoom=in]').click()""")
+        zoom = js(tab, "LANDSCAPE.zoom")
+        self.assertGreaterEqual(zoom, 6)
+        self.wait_js(tab, "LANDSCAPE.scale > 5 * Math.min($('#land-canvas').clientWidth, $('#land-canvas').clientHeight)")
+
+        def pan_away(index):
+            js(tab, """for (let i = 0; i < 32; i++)
+                $('#land-canvas').dispatchEvent(new KeyboardEvent('keydown', {key:'ArrowRight'}))""")
+            self.wait_js(tab, f"LANDSCAPE.coords[{2 * index}] < 0")
+
+        def assert_centered(index):
+            self.wait_js(tab, f"LANDSCAPE.selectedRepo === LANDSCAPE.points[{index}].canonical"
+                              f" && Number.isFinite(LANDSCAPE.coords[{2 * index}])")
+            x, y, width, height, scope, current_zoom = js(tab, f"""[
+                LANDSCAPE.coords[{2 * index}], LANDSCAPE.coords[{2 * index + 1}],
+                $('#land-canvas').clientWidth, $('#land-canvas').clientHeight, LANDSCAPE.scope, LANDSCAPE.zoom]""")
+            self.assertAlmostEqual(x, width / 2, delta=1)
+            self.assertAlmostEqual(y, height / 2, delta=1)
+            self.assertEqual((scope, current_zoom), ("all", zoom))
+
+        pan_away(0)
+        js(tab, """$('[data-submit=land-search] input').value='owner/repo1';
+                   $('[data-submit=land-search]').requestSubmit()""")
+        assert_centered(0)
+        for _ in range(2):
+            pan_away(2)
+            js(tab, """$('.land-card a[href="#/map?sel=old%2Fone"]').click()""")
+            assert_centered(2)
+        pan_away(2)
+        js(tab, "go('#/home')")
+        self.wait_js(tab, "ROUTE.place === 'home' && !LANDSCAPE.selectedRepo")
+        js(tab, "history.back()")
+        assert_centered(2)
+        self.assert_landscape_clean(tab)
+
     def test_landscape_dot_preserves_filtered_view_and_hidden_jump_resets(self):
         self.seed_landscape()
         self.studio.dream({"deterministic": True})
