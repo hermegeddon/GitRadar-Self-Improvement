@@ -334,6 +334,20 @@ class EnrichmentTests(unittest.TestCase):
         self.assertEqual(rows["b/ok"]["subjects_count"], 2)
         self.assertEqual(rows["c/down"]["subjects_error"], "tree unavailable")
 
+    def test_zero_subjects_cap_skips_truncated_tree_errors(self):
+        settings = json.loads(self.settings.read_text())
+        settings["signals"]["subjects_cap"] = 0
+        self.settings.write_text(json.dumps(settings))
+        self.publish([{"full_name": "a/big"}])
+        self.paths = ["skills/one/SKILL.md", "skills/two/SKILL.md"]
+        self.truncated_paths.add("/repos/a/big/git/trees/abc123?recursive=1")
+        with patch("builtins.print") as output:
+            self.invoke()
+        row = self.rows()["a/big"]
+        self.assertIsNone(row["subjects_error"])
+        self.assertIsNone(row["subjects_head_sha"])
+        output.assert_any_call("Processed 1 repositories for " + self.today.isoformat() + "-daily, 0 with errors.")
+
     def test_truncated_tree_keeps_last_complete_subjects_and_relations(self):
         self.publish([{"full_name": "a/pack"}])
         self.paths = [f"skills/{name}/SKILL.md" for name in ("one", "two", "three")]

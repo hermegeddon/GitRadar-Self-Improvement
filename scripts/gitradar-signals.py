@@ -650,8 +650,9 @@ def save_subjects(db, name, sha, rows, timestamp):
             signals.upsert_subject_relation(db, **edge, now=timestamp)
 
 
-def enrich(db, api, targets, previous, settings, stack, now, generation, snapshot, *, allow_followup=True):
-    remaining = settings["signals.subjects_cap"]
+def enrich(db, api, targets, previous, settings, stack, now, generation, snapshot, *,
+           allow_followup=True, subjects_remaining=None):
+    remaining = settings["signals.subjects_cap"] if subjects_remaining is None else subjects_remaining
     graph = signals.GraphQL(api.graphql)
     since = now - timedelta(days=settings["signals.vitality_window_days"])
     names = list(targets)
@@ -709,7 +710,8 @@ def enrich(db, api, targets, previous, settings, stack, now, generation, snapsho
                 old = previous.get(name, {})
                 kind = changes["lineage"].get("lineage_kind", old.get("lineage_kind"))
                 sha = changes["overview"].get("head_sha")
-                if sha and sha != old.get("subjects_head_sha") and kind != "suspected_impersonator":
+                if (settings["signals.subjects_cap"] and sha and sha != old.get("subjects_head_sha")
+                        and kind != "suspected_impersonator"):
                     try:
                         if tree.get("tree_error"):
                             raise FetchError("tree unavailable")
@@ -756,9 +758,8 @@ def enrich(db, api, targets, previous, settings, stack, now, generation, snapsho
         for item in pending:
             failed += save(*item)
     if followup:
-        failed += enrich(db, api, followup, previous, {**settings, "signals.subjects_cap": remaining},
-                         stack, now, generation,
-                         snapshot=set(), allow_followup=False)
+        failed += enrich(db, api, followup, previous, settings, stack, now, generation,
+                         snapshot=set(), allow_followup=False, subjects_remaining=remaining)
     return failed
 
 
