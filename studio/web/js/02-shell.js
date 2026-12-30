@@ -4,6 +4,7 @@ const PLACES = [
   {id: 'today', label: 'Discoveries', icon: 'finds', job: 'New repos, the review queue, what you want to try and all saved discoveries. Give each one a Verdict, Useful or Not for me, or set it aside as Already known.'},
   {id: 'ideas', label: 'Ideas', icon: 'ideas', job: 'Your product ideas, most important first. Open one to see its brief, its evidence, a plan and its history.'},
   {id: 'library', label: 'Library', icon: 'library', job: 'The repos in your library: what each one is, why it matters, its status and its tags.'},
+  {id: 'map', label: 'Map', icon: 'map', job: 'Every indexed repo placed by meaning: explore clusters, rename regions, spot unmarked neighbours beside Useful finds, merge near-twins and dream cross-region ideas.'},
   {id: 'search', label: 'Search', icon: 'search', job: 'Find anything: repos, ideas and notes. Save searches you repeat.'},
   {id: 'collections', label: 'Collections', icon: 'collections', job: 'Your own groupings of repos and ideas, for anything you want to keep together.'},
   {id: 'interests', label: 'Interests', icon: 'interests', job: 'The topics GitRadar watches for you, how much each one counts, and what each brought in.'},
@@ -43,6 +44,7 @@ function effectiveEffects(pref = S.settings.effects) {
 function placeCount(id) {
   if (id === 'today') return queueCount();
   if (id === 'ideas') return allIdeas().length;
+  if (id === 'map') return D.mapSummary?.available ? D.mapSummary.repoCount : null;
   if (id === 'library') return libraryTotal();
   if (id === 'collections') return S.collections.length;
   if (id === 'interests') return S.interests.length;
@@ -52,7 +54,7 @@ function renderSide() {
   $('#side').innerHTML = `
     <div class="brand"><span class="mark">${icon('interests')}</span>GitRadar</div>
     <nav class="nav" aria-label="Places">
-      ${PLACES.map((p, i) => { const cnt = placeCount(p.id); return `${i === 1 || i === 6 ? '<div class="sep" role="separator"></div>' : ''}<a href="#/${p.id}" ${ROUTE.place === p.id ? 'aria-current="page"' : ''} data-place="${p.id}">${icon(p.icon)}<span>${p.label}</span>${cnt ? `<span class="count">${n(cnt)}</span>` : ''}</a>`; }).join('')}
+      ${PLACES.map((p, i) => { const cnt = placeCount(p.id); return `${i === 1 || p.id === 'interests' ? '<div class="sep" role="separator"></div>' : ''}<a href="#/${p.id}" ${ROUTE.place === p.id ? 'aria-current="page"' : ''} data-place="${p.id}">${icon(p.icon)}<span>${p.label}</span>${cnt ? `<span class="count">${n(cnt)}</span>` : ''}</a>`; }).join('')}
     </nav>
     <div class="side-foot">
       <button data-act="shortcuts">${icon('keyboard')}Keyboard shortcuts<kbd>?</kbd></button>
@@ -91,6 +93,7 @@ function scheduleRender() {
 }
 function render() {
   if (renderRaf && typeof cancelAnimationFrame === 'function') { cancelAnimationFrame(renderRaf); renderRaf = 0; }
+  if (ROUTE.place === 'map') LANDSCAPE.observer?.disconnect();
   ROUTE = parseRoute();
   document.documentElement.dataset.theme = S.settings.theme === 'system' ? (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark') : S.settings.theme;
   document.documentElement.dataset.effects = effectiveEffects();
@@ -158,7 +161,7 @@ const BINDINGS = [
   {scope: 'Everywhere', keys: ['U'], label: 'Undo the last change'},
   {scope: 'Everywhere', keys: ['Esc'], label: 'Close the top layer'},
   {scope: 'Everywhere', keys: ['Alt', 'Left'], label: 'Back'},
-  {scope: 'Everywhere', keys: ['G', 'then a letter'], label: 'Go to: H home, T finds, I ideas, L library, S search, C collections, N interests, A activity'},
+  {scope: 'Everywhere', keys: ['G', 'then a letter'], label: 'Go to: H home, T finds, I ideas, L library, M map, S search, C collections, N interests, A activity'},
   {scope: 'Discoveries', keys: ['J', 'K'], label: 'Next or previous find'},
   {scope: 'Discoveries', keys: ['1'], label: 'Verdict: Useful'},
   {scope: 'Discoveries', keys: ['2'], label: 'Verdict: Not for me (changed: 2 used to be Tried, which is now 4)'},
@@ -176,7 +179,7 @@ const BINDINGS = [
   {scope: 'Library', keys: ['X'], label: 'Select a page'},
   {scope: 'Library', keys: ['Enter'], label: 'Open the page'},
 ];
-const PLACE_KEYS = {h: 'home', t: 'today', i: 'ideas', l: 'library', s: 'search', c: 'collections', n: 'interests', a: 'activity', e: 'settings'};
+const PLACE_KEYS = {h: 'home', t: 'today', i: 'ideas', l: 'library', m: 'map', s: 'search', c: 'collections', n: 'interests', a: 'activity', e: 'settings'};
 let gPending = 0;
 const PLACE_KEYDOWN = {};
 document.addEventListener('keydown', e => {

@@ -125,6 +125,28 @@ class StudioCase(unittest.TestCase):
         self.radar.STATE_LOCK_FILE = os.path.join(self.data, ".state.lock")
         self.studio = self.module.Studio(self.radar)
 
+    def seed_landscape(self, offset=0):
+        folder = Path(self.data) / "map"
+        folder.mkdir(exist_ok=True)
+        self.studio.settings.update({"map.dir": str(folder), "dreaming.enabled": False})
+        write(os.path.join(self.library, "other.md"), "---\ntitle: owner/repo2\n---\nAnother page.")
+        names = ["owner/repo1", "owner/repo2", "old/one", "new/find", "outside/extra"]
+        points = [dict(n=name, t=name, s="public description", x=.12 + i * .18, y=.3 + i % 2 * .4,
+                       g=[offset + i % 2], src=["library"] if i < 2 else [], nb=[])
+                  for i, name in enumerate(names)]
+        points[0].update(nb=[[1, .97], [2, .88], [3, .77], [4, .76]], note="private marker")
+        points[2]["nb"] = [[0, .88]]
+        groups = [dict(id=offset + i, size=len(names[i::2]), cohesion=.8, words=[word], medoid=names[i],
+                       at=[points[i]["x"], points[i]["y"]], anchors=names[i::2])
+                  for i, word in enumerate(["Sensors", "Charts"])]
+        level = dict(count=2, groups=groups, region_sims={f"{offset}:{offset + 1}": .45})
+        meta = dict(generated_at="2026-12-10", embed_model="test", embed_dim=5, twins=[[0, 1, .97]])
+        for key, data in (("data", points), ("groups", [level]), ("meta", meta)):
+            (folder / f"map-{key}.json").write_text(json.dumps(data), encoding="utf-8")
+        if not offset:
+            self.studio.mark("owner/repo1", "useful")
+        return folder
+
 
 class DataTests(StudioCase):
     def test_watch_signals_follow_multi_hop_renames_in_both_directions(self):
@@ -609,6 +631,100 @@ class ServerTests(StudioCase):
             with error:
                 return error.code, error.read().decode()
 
+    def map_request(self, suffix="", body=None, expected=200):
+        headers = {"Content-Type": "application/json", "X-GitRadar-Studio": "tok", "Origin": "null"}
+        status, text = self.call("GET" if body is None else "POST", "/api/map" + suffix, body, headers)
+        self.assertEqual(status, expected, text[:250])
+        return json.loads(text)
+
+    def test_landscape_public_overlays_and_bounded_summary(self):
+        from test_display import seed_display
+        import sqlite3
+        from contextlib import closing
+
+        self.assertFalse(self.studio.data()["mapSummary"]["available"])
+        self.assertIn("not been built", self.map_request(expected=404)["error"])
+        self.map_request("/dream", {}, 404)
+        self.seed_landscape()
+        seed_display(Path(self.data))
+        db_path = os.path.join(self.root, "index.db")
+        self.studio.settings["index.db_path"] = db_path
+        with closing(sqlite3.connect(db_path)) as db:
+            db.execute("CREATE TABLE repos(full_name TEXT, stars INTEGER, language TEXT, note TEXT)")
+            db.execute("INSERT INTO repos VALUES ('owner/repo1', 42, 'Python', 'private marker')")
+            db.commit()
+        summary = self.studio.data()["mapSummary"]
+        self.assertEqual(summary["repoCount"], 5)
+        self.assertEqual(len(summary["neighbors"]["owner/repo1"]), 3)
+        self.assertIn("old/one", summary["neighbors"])
+        self.assertEqual(summary["shelves"]["near_twins"][0]["kind"], "both_in_library")
+        self.assertLess(len(json.dumps(summary)), 100000)
+        self.assertNotIn("points", summary)
+        summary["neighbors"] = {f"owner/r{i}": summary["neighbors"]["owner/repo1"] for i in range(5000)}
+        self.assertLess(len(json.dumps(self.module._bounded_map_summary(summary))), 100000)
+        doc = self.map_request()
+        point = doc["points"][0]
+        self.assertEqual([point[k] for k in ("stars", "lang", "cls", "vit", "inst", "libSlug", "canonical")],
+                         [42, "Python", "ADOPT", "active", "installed", "owner-repo1", "owner/repo1"])
+        self.assertNotIn("private marker", json.dumps(doc))
+        for key in ("note", "verdict_meta", "local_installs", "roots", "deferral"):
+            self.assertNotIn(key, point)
+        private = dict(note="private", notes="private", verdict_meta={}, reason_code="private", roots=[],
+                       deferral={"reason": "private"}, local_installs=[], data_dir="private", db_path="private")
+        private["deferral.reason"] = "private"
+        self.assertEqual(self.module.without_notes({"map": [private]}), {"map": [{"deferral": {}}]})
+
+    def test_landscape_region_crud_reset_rebuild_and_validation(self):
+        folder = self.seed_landscape()
+        body = dict(level_count=2, anchor_repos=["owner/repo1", "old/one"], medoid_repo="owner/repo1", name="Measurements")
+        for bad in [dict(name=x) for x in ("", "<script>", "a\u200bb", "a\nb", "x" * 81)] + [
+                dict(level_count=True), dict(level_count=257), dict(anchor_repos=[]), dict(anchor_repos=["bad"]),
+                dict(medoid_repo="bad"), dict(auto_words=[{}]), dict(auto_words=["x"] * 9), dict(group_id=False)]:
+            self.map_request("/regions", dict(body, **bad), 400)
+        record = self.map_request("/regions", body)["region"]
+        self.assertTrue(record["id"].startswith("mrn_"))
+        updated = self.map_request("/regions", dict(body, anchor_repos=body["anchor_repos"][::-1], name="Inputs"))
+        self.assertEqual(updated["region"]["id"], record["id"])
+        self.assertEqual(len(updated["regionNames"]), 1)
+        self.studio.save_state({})
+        self.seed_landscape(offset=4)
+        self.assertEqual(self.map_request()["levels"][0]["groups"][0]["custom_name"], "Inputs")
+        self.assertNotIn("Inputs", (folder / "map-groups.json").read_text())
+        delete = dict(id=record["id"], delete=True)
+        self.assertFalse(self.map_request("/regions", delete)["regionNames"])
+        self.map_request("/regions", delete, 404)
+        self.assertEqual(self.map_request("/regions", dict(record, restore=True))["region"]["id"], record["id"])
+
+    def test_landscape_dream_generation_and_dismissal(self):
+        folder = self.seed_landscape()
+        for bad in ({"count": True}, {"count": 9}, {"count": 0}, {"deterministic": 1}):
+            self.map_request("/dream", bad, 400)
+        for enabled in (False, True):
+            self.studio.settings["dreaming.enabled"] = enabled
+            self.studio.settings["dreaming.endpoint"] = "invalid"
+            doc = self.map_request("/dream", dict(count=1, deterministic=not enabled))["dreams"]
+            self.assertEqual(doc["method"], "deterministic")
+            self.assertEqual(doc, json.loads((folder / "map-dreams.json").read_bytes()))
+        ident = doc["proposals"][0]["id"]
+        for bad in (dict(id="!"), dict(id={}), dict(id=ident, dismissed=1)):
+            self.map_request("/dream/dismiss", bad, 400)
+        for _ in range(2):
+            self.assertEqual(self.map_request("/dream/dismiss", dict(id=ident))["dismissedDreamIds"], [ident])
+        self.studio.save_state({})
+        self.assertEqual(self.studio.state()["dismissed_dreams"], [ident])
+        self.assertFalse(self.map_request("/dream", dict(deterministic=True))["dreams"]["proposals"])
+        self.assertEqual(self.map_request("/dream/dismiss", dict(id=ident, dismissed=False))["dismissedDreamIds"], [])
+
+    def test_landscape_state_corruption_fails_closed(self):
+        for field, rows in (("map_region_names", [{}]), ("dismissed_dreams", [{"id": "old"}]),
+                            ("dismissed_dreams", ["id"] * 501)):
+            raw = json.dumps({field: rows})
+            Path(self.studio.state_path).write_text(raw)
+            self.assertLessEqual(len(self.studio.state()[field]), 500)
+            with self.assertRaises(self.module.StudioError):
+                self.studio.save_state({})
+            self.assertEqual(Path(self.studio.state_path).read_text(), raw)
+
     def test_inventory_refresh_is_guarded_and_gets_only_read_the_snapshot(self):
         path = "/api/local-installs/refresh"
         headers = {"Content-Type": "application/json", "X-GitRadar-Studio": "tok"}
@@ -958,6 +1074,16 @@ class SandboxedPageTests(StudioCase):
         finally:
             connection.close()
 
+    def test_map_sandbox_and_token(self):
+        self.seed_landscape()
+        for path in ("/api/map", "/api/map/regions", "/api/map/dream", "/api/map/dream/dismiss"):
+            method = "GET" if path == "/api/map" else "POST"
+            self.assertEqual(self.ask(method, path, {"Origin": "null"})[0], 403)
+            status, headers = self.ask("OPTIONS", path, {"Origin": "null", "Access-Control-Request-Method": method})
+            self.assertEqual((status, headers["access-control-allow-origin"]), (204, "null"))
+        status, headers = self.ask("GET", "/api/map", {"Origin": "null", "X-GitRadar-Studio": "tok"})
+        self.assertEqual((status, headers["access-control-allow-origin"]), (200, "null"))
+
     def test_the_pre_flight_for_an_api_call_is_answered(self):
         status, headers = self.ask("OPTIONS", "/api/mark", {"Origin": "null", "Access-Control-Request-Method": "POST"})
         self.assertEqual(status, 204)
@@ -1124,6 +1250,16 @@ class LibraryTests(StudioCase):
         pages = self.studio.library_search("agents")
         self.assertEqual([p["slug"] for p in pages], ["owner-repo1"])
         self.assertEqual(self.studio.library_search("x"), [])
+
+    def test_merge_rejects_a_different_duplicate_than_the_selected_neighbor(self):
+        def plan(*args):
+            self.assertEqual(args[0], "plan")
+            folder = args[args.index("--out") + 1]
+            group = {"survivor": "repos/owner-dup.md", "removed": ["repos/Owner-Dup.md"]}
+            write(os.path.join(folder, "plan.json"), json.dumps({"groups": [group]}))
+
+        with patch.object(self.studio, "_library_tool", side_effect=plan), self.assertRaises(self.module.StudioError):
+            self.studio.merge_pages("owner-dup", "owner-repo1")
 
     def test_a_merge_runs_the_library_tools_plan_approve_and_apply(self):
         calls = []

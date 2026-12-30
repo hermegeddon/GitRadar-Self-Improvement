@@ -91,7 +91,7 @@ def _terms(text):
 
 def _best_blocks(left, right, labels, prior, dismissed):
     best = None
-    for blocks in product(left[:3], right[:3]):
+    for blocks in product(left[:5], right[:5]):
         repos = [block["repo"] for block in blocks]
         identity = _identity(repos)
         if identity in dismissed:
@@ -111,8 +111,8 @@ def _pair_rank(row, used):
         return 0, penalty + .25 * repeats, score
     # Above-band pairs still share vocabulary. Below the band, prefer the closest to it.
     if score > .58:
-        return 1, score, penalty + .25 * repeats
-    return 2, -score, penalty + .25 * repeats
+        return 1, penalty + .25 * repeats, score
+    return 2, penalty + .25 * repeats, -score
 
 
 def _select(level, regions, count, ideas, dismissed):
@@ -120,7 +120,8 @@ def _select(level, regions, count, ideas, dismissed):
     prior = [_terms(f"{idea.get('title', '')} {idea.get('pitch', '')}" if isinstance(idea, dict) else idea)
              for idea in ideas]
     pool = []
-    dismissed = set(dismissed)
+    ids = (item.get("id") if isinstance(item, dict) else item for item in dismissed or ())
+    dismissed = {item for item in ids if isinstance(item, str)}
     for a, b in combinations(sorted(groups), 2):
         score = _similarity(level, groups[a], groups[b])
         labels = [", ".join(filter(None, map(_public, groups[k]["words"]))) or f"Region {k}" for k in (a, b)]

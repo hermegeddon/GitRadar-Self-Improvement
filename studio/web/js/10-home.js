@@ -62,6 +62,7 @@ VIEWS.home = {
           </section>
           <section class="section"><h2 style="margin-bottom:10px">More to do</h2><div class="quick">
             <button class="btn ghost" data-act="new-idea">${icon('plus')}New idea</button><button class="btn ghost" data-act="pairwise">${icon('sort')}Which idea matters more?</button>
+            ${D.mapSummary?.available ? `<a class="btn ghost" href="#/map">${icon('map')}Browse landscape map</a>` : ''}
             <a class="btn ghost" href="#/library">${icon('library')}Browse the library</a><a class="btn ghost" href="#/interests">${icon('interests')}Refine interests</a></div></section>
         </div>
       </div></div>`;

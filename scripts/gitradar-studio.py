@@ -27,6 +27,7 @@ import json
 import os
 import re
 import secrets
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -44,6 +45,8 @@ ASSET_DIR = os.path.normpath(os.path.join(_SCRIPT_DIR, "..", "studio", "assets")
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
+import gitradar_dreaming as dreaming
+import gitradar_map as landscape
 import gitradar_sanity as sanity
 from gitradar_display import DisplayData, cache_path, install_summary, verdict_metadata
 from gitradar_local_installs import scan_local_installs, write_installs_cache
@@ -58,6 +61,8 @@ ACTION_INTENTS = ("adoption_spike", "compare_against_existing", "send_to_review_
 HANDOFF_INTENTS = ("build", *ACTION_INTENTS)
 ACTION_STATUSES = ("open", "done")
 ACTION_MAX = 500
+REGION_MAX = 300
+DISMISSAL_MAX = 500
 ACTION_NOTE_MAX_CHARS = 1000
 COMPARISON_RELATIONS = ("competes_with", "supersedes", "complements")
 COMPARISON_MAX = 500
@@ -542,11 +547,14 @@ class LibraryCache:
                 if "/" in name and not any(_header_repo(_page_header(library_dir, f)) == name.lower() for f in matches):
                     unmatched.add(name.lower())
             # Use the same header read for the recent list and non-standard filenames.
-            recent = []
+            recent, by_repo = [], {}
             for f in files:
                 head = _page_header(library_dir, f)
                 recent.append((page_updated(head), f))
-                if unmatched and _header_repo(head) in unmatched:
+                repo = _header_repo(head)
+                if repo:
+                    by_repo.setdefault(repo.lower(), f[:-3])
+                if repo in unmatched:
                     chosen.append(f)
             recent.sort(reverse=True)
             chosen += [f for _, f in recent[:LIBRARY_LOADED]]
@@ -561,7 +569,7 @@ class LibraryCache:
                     continue
             index = {f.lower()[:-3]: f[:-3] for f in files}
             self.key = key
-            self.value = {"pages": pages, "total": len(files),
+            self.value = {"pages": pages, "total": len(files), "by_repo": by_repo,
                           "duplicates": [[f[:-3] for f in group] for group in duplicates], "index": index}
             return self.value
 
@@ -820,12 +828,56 @@ def _comparison_key(record, canonical):
             sorted(map(canonical, record["repos"])))
 
 
+def _region_fields(body):
+    count, name = body.get("level_count"), body.get("name")
+    anchors, medoid = body.get("anchor_repos"), body.get("medoid_repo")
+    words, group = body.get("auto_words", []), body.get("group_id")
+
+    def repo(value):
+        return isinstance(value, str) and REPO_NAME.fullmatch(value)
+
+    if type(count) is not int or not 2 <= count <= 256:
+        raise StudioError(400, "invalid region level")
+    if (not isinstance(name, str) or not name.strip() or len(name) > 80
+            or not name.isprintable() or "<" in name or ">" in name):
+        raise StudioError(400, "use a plain region name of 1 to 80 characters")
+    if not isinstance(anchors, list) or not 1 <= len(anchors) <= 25 or not all(map(repo, anchors)):
+        raise StudioError(400, "provide 1 to 25 repository anchors")
+    if medoid is not None and not repo(medoid):
+        raise StudioError(400, "invalid region medoid")
+    if (not isinstance(words, list) or len(words) > 8
+            or not all(isinstance(word, str) and len(word) <= 60 for word in words)):
+        raise StudioError(400, "invalid automatic labels")
+    if group is not None and (type(group) is not int or group < 0):
+        raise StudioError(400, "invalid group id")
+    return dict(level_count=count, name=name.strip(), anchor_repos=anchors,
+                medoid_repo=medoid, auto_words=words, group_id=group)
+
+
+def _region_timestamp(value):
+    if not isinstance(value, str):
+        return False
+    try:
+        datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _valid_dismissal(value):
+    return isinstance(value, str) and re.fullmatch("[A-Za-z0-9_-]{1,80}", value)
+
+
 def _valid_studio_row(kind, row):
     if not isinstance(row, dict):
         return False
     try:
         if not _record_id(row) or not isinstance(row.get("created_at"), str):
             return False
+        if kind == "map_region_names":
+            fields = _region_fields(row)
+            return (row.keys() == fields.keys() | {"id", "created_at", "updated_at"}
+                    and all(_region_timestamp(row[key]) for key in ("created_at", "updated_at")))
         if kind == "actions":
             _action_fields(row)
             return ("status" in row and isinstance(row.get("peers"), list)
@@ -871,6 +923,27 @@ def _upsert(records, fields, ident, prefix, matches, limit, *, restore=False, cr
     return record
 
 
+def _bounded_map_summary(summary):
+    # Keep the most recent finds inline. The full graph remains available on demand.
+    def size(value):
+        return len(json.dumps(value).encode("utf-8"))
+
+    neighbors = summary.pop("neighbors")
+    summary["neighbors"] = {}
+    for field, empty in (("regionNames", []), ("dreams", None), ("dismissedDreamIds", [])):
+        if size(summary) < 99000:
+            break
+        summary[field] = empty
+    remaining = 99000 - size(summary)
+    for key, rows in neighbors.items():
+        remaining -= size({key: rows})
+        if remaining < 0:
+            summary["neighborsDeferred"] = True
+            break
+        summary["neighbors"][key] = rows
+    return summary
+
+
 class Studio:
     """The data, the studio file and the writes, for one settings file."""
 
@@ -913,9 +986,7 @@ class Studio:
                 "count": event_count,  # the older name of event_count
                 "note": "Counted from GitRadar's marks file just now."}
 
-    def data(self):
-        settings = self.settings
-        radar_settings = self.radar_settings() or settings
+    def _finds(self, radar_settings, display):
         prefix = radar_settings["output.file_prefix"]
         day, details, _ = todays_finds(self.data_dir)
         # Saved lists define membership consistently across days. Only the latest
@@ -939,13 +1010,20 @@ class Studio:
                 finds[today] = preview or [extra.get(row["full_name"].lower(), row) for row in finds[today]]
             else:
                 finds[today] = details
-        display = DisplayData(radar_settings, self.data_dir)
         for rows in finds.values():
             for row in rows:
                 row.update(display.fields(row["full_name"]))
         aliases = canonicalize_finds(finds, display, canonical_scorer(self.radar, radar_settings))
-        finds_today = finds.setdefault(today, [])
-        finds = dict(sorted(finds.items(), reverse=True))
+        finds.setdefault(today, [])
+        return today, dict(sorted(finds.items(), reverse=True)), aliases
+
+    def data(self):
+        settings = self.settings
+        radar_settings = self.radar_settings() or settings
+        prefix = radar_settings["output.file_prefix"]
+        display = DisplayData(radar_settings, self.data_dir)
+        today, finds, aliases = self._finds(radar_settings, display)
+        finds_today = finds[today]
         start = date.fromisoformat(today) - timedelta(days=RUN_HISTORY_DAYS - 1)
         runs = [run_record(self.output_dir, (start + timedelta(days=n)).isoformat(), prefix)
                 for n in range(RUN_HISTORY_DAYS)]
@@ -1033,6 +1111,7 @@ class Studio:
                 "verdictMeta": self.radar.resolve_all_verdict_meta(outcomes),
                 "deferredSignals": {key: display.fields(key) for key in sorted(watched)},
                 "actions": actions, "comparisons": comparisons,
+                "mapSummary": self.map_summary(finds, library["pages"], marks, comparisons, display, state),
                 "renamedAliases": aliases,
                 "hideWords": list(settings.get("studio.hide_words") or []),
                 "editable": {"radar": bool(self.settings.get("studio.radar_settings_path")) and self.radar_settings() is not None,
@@ -1040,6 +1119,143 @@ class Studio:
                 "web": {"enabled": bool(settings.get("web.enabled")),
                         "exa": settings.get("web.url") == "https://api.exa.ai/search"},
                 "agent": Agent(settings).status(), "live": True}
+
+    def _map_files(self):
+        folder = landscape.resolve_map_dir(self.settings, self.data_dir)
+        return landscape.read_map_artifacts(folder)
+
+    def map_summary(self, finds, pages, marks, comparisons, display, state):
+        files = self._map_files()
+        threshold = self.settings.get("map.twin_threshold", .9)
+        summary = dict(available=False, repoCount=0, levels=[], twinThreshold=threshold, neighbors={},
+                       shelves=dict(beside_useful=[], near_twins=[]), regionNames=state.get("map_region_names", []),
+                       dreams=without_notes(files["dreams"]), dismissedDreamIds=state.get("dismissed_dreams", []),
+                       dreamingReady=bool(self.settings.get("dreaming.enabled")) or Agent(self.settings).status()["ready"])
+        if files["data"] and files["groups"] and files["meta"]:
+            meta = files["meta"]
+            aliases = alias_map(display.signals)
+            library = [page["repo"] for page in pages if page.get("repo")]
+            keys = dict.fromkeys(row["full_name"].lower() for day in finds.values() for row in day)
+            keys.update(dict.fromkeys(library + list(marks)))
+            keys.update(dict.fromkeys(aliases[key] for key in list(keys) if key in aliases))
+            neighbors = landscape.top_neighbors_for(keys, files["data"], signals_map=display.signals,
+                                                      aliases=aliases, limit=3)
+            shelves = landscape.compute_shelves(files, marks=marks, signals_map=display.signals,
+                                                library_repos=library, comparisons=comparisons,
+                                                twin_threshold=threshold, aliases=aliases)
+            shelves["near_twins"] = shelves["near_twins"][:40]
+            summary.update(available=True, repoCount=len(files["data"]), generatedAt=meta.get("generated_at"),
+                           embedModel=meta.get("embed_model"), embedDim=meta.get("embed_dim"),
+                           levels=[level["count"] for level in files["groups"]],
+                           twinThreshold=meta.get("twin_threshold", threshold), shelves=shelves,
+                           neighbors={key: [dict(name=n["name"], sim=n["sim"]) for n in rows]
+                                      for key, rows in neighbors.items() if rows})
+        return _bounded_map_summary(summary)
+
+    def landscape_data(self):
+        files = self._map_files()
+        meta = files["meta"]
+        if not (files["data"] and files["groups"] and meta):
+            raise StudioError(404, "the landscape map has not been built yet")
+        state = self.state()
+        names = state.get("map_region_names", [])
+        settings = self.radar_settings() or self.settings
+        display = DisplayData(settings, self.data_dir)
+        aliases = alias_map(display.signals)
+        levels = landscape.match_custom_region_names(files["groups"], names, aliases=aliases)
+        today, finds, _ = self._finds(settings, display)
+        found = {row["full_name"].lower(): row for day in reversed(finds.values()) for row in day}
+        library = self.library.get(self.library_dir, [r["full_name"] for r in finds[today]])
+        slugs = {aliases.get(k, k): v for k, v in library.get("by_repo", {}).items()}
+        pages = {p["slug"]: p for p in library["pages"]}
+        try:
+            repos = landscape._repos(self.settings.get("index.db_path"))
+        except sqlite3.Error:
+            repos = {}
+
+        evidence = sanity.make_evidence({}, display.signals, aliases)
+        points = []
+        for point in files["data"]:
+            key = point["n"].lower()
+            canonical = aliases.get(key, key)
+            signal = evidence.signal(key)
+            fields = display.fields(canonical)
+            slug = slugs.get(canonical)
+            repo = repos.get(canonical) or repos.get(key, {})
+            card = found.get(canonical) or pages.get(slug, {})
+            public = {k: point[k] for k in ("n", "t", "s", "x", "y", "g", "nb", "src") if k in point}
+            for field in ("t", "s", "src"):
+                if field in public:
+                    public[field] = without_notes(public[field])
+            public.update(stars=repo.get("stars") if repo.get("stars") is not None else card.get("stars"),
+                          lang=repo.get("language") or card.get("language"), cls=card.get("classification"),
+                          score=card.get("score"), vit=signal.get("vitality_tier"), inLib=bool(slug),
+                          libSlug=slug, inst=fields["install_status"], canonical=canonical,
+                          quarantined=signal.get("lineage_kind") == sanity.QUARANTINE,
+                          archived=signal.get("is_archived") == 1, onRadar=canonical in found)
+            points.append(public)
+        return dict(meta=without_notes(meta), points=points, levels=without_notes(levels),
+                    twins=meta.get("twins", []), dreams=without_notes(files["dreams"]), regionNames=names,
+                    dismissedDreamIds=state.get("dismissed_dreams", []),
+                    twinThreshold=meta.get("twin_threshold", self.settings.get("map.twin_threshold", .9)))
+
+    def save_region(self, body):
+        ident = _record_id(body)
+        with self.state_lock:
+            state = self.load_state_strict()
+            rows = state.setdefault("map_region_names", [])
+            if body.get("delete") is True:
+                existing = next((row for row in rows if row["id"] == ident), None)
+                if not existing:
+                    raise StudioError(404, "no such region name")
+                rows.remove(existing)
+                record = None
+            else:
+                fields = _region_fields(body)
+
+                def matches(row):
+                    return (row["level_count"] == fields["level_count"]
+                            and sorted(row["anchor_repos"]) == sorted(fields["anchor_repos"]))
+
+                record = _upsert(rows, fields, ident, "mrn_", matches, REGION_MAX, **self._restore_options(body))
+            self._write_state(state)
+        files = self._map_files()
+        display = DisplayData(self.radar_settings() or self.settings, self.data_dir)
+        levels = landscape.match_custom_region_names(files["groups"] or [], rows, aliases=alias_map(display.signals))
+        return dict(region=record, regionNames=rows, levels=without_notes(levels))
+
+    def dream(self, body):
+        files = self._map_files()
+        if not files["data"] or not files["groups"]:
+            raise StudioError(404, "the landscape map has not been built yet")
+        count = body.get("count", self.settings.get("dreaming.count", 4))
+        deterministic = body.get("deterministic", False)
+        if type(count) is not int or not 1 <= count <= 8 or not isinstance(deterministic, bool):
+            raise StudioError(400, "use count 1 to 8 and a boolean deterministic flag")
+        display = DisplayData(self.radar_settings() or self.settings, self.data_dir)
+        library = self.library.get(self.library_dir, [])
+        doc = dreaming.generate_dream_proposals(
+            files["data"], files["groups"], marks=self.marks(), signals_map=display.signals,
+            installs=display.installs, library_pages=list(library.get("by_repo", {})),
+            existing_ideas=read_ideas(self.ideas_dir), dismissed_ids=self.state().get("dismissed_dreams", []),
+            settings=self.settings, count=count, deterministic=deterministic)
+        dreaming.write_dreams(landscape.resolve_map_dir(self.settings, self.data_dir), doc)
+        return {"dreams": doc}
+
+    def dismiss_dream(self, body):
+        ident = _record_id(body)
+        dismissed = body.get("dismissed", True)
+        if not ident or not isinstance(dismissed, bool):
+            raise StudioError(400, "provide a dream id and a boolean dismissed flag")
+        with self.state_lock:
+            state = self.load_state_strict()
+            ids = dict.fromkeys(state.get("dismissed_dreams", []))
+            ids.pop(ident, None)
+            if dismissed:
+                ids[ident] = None
+            state["dismissed_dreams"] = list(ids)[-DISMISSAL_MAX:]
+            self._write_state(state)
+        return {"dismissedDreamIds": state["dismissed_dreams"]}
 
     # -- the studio file
     def state(self):
@@ -1049,6 +1265,11 @@ class Studio:
         for key in ("actions", "comparisons"):
             if key in doc and not isinstance(doc[key], list):
                 doc[key] = []
+        for key, limit, valid in (("map_region_names", REGION_MAX, lambda r: _valid_studio_row("map_region_names", r)),
+                                  ("dismissed_dreams", DISMISSAL_MAX, _valid_dismissal)):
+            if key in doc:
+                rows = doc[key]
+                doc[key] = [r for r in rows if valid(r)][:limit] if isinstance(rows, list) else []
         return doc
 
     def load_state_strict(self):
@@ -1062,10 +1283,14 @@ class Studio:
             raise StudioError(500, message) from None
         if not isinstance(doc, dict):
             raise StudioError(500, message)
-        for key in ("actions", "comparisons"):
+        for key in ("actions", "comparisons", "map_region_names"):
             rows = doc.get(key, [])
             if not isinstance(rows, list) or not all(_valid_studio_row(key, row) for row in rows):
                 raise StudioError(500, message)
+        dismissed = doc.get("dismissed_dreams", [])
+        if (len(doc.get("map_region_names", [])) > REGION_MAX or not isinstance(dismissed, list)
+                or len(dismissed) > DISMISSAL_MAX or not all(map(_valid_dismissal, dismissed))):
+            raise StudioError(500, message)
         return doc
 
     def _target_keys(self, items):
@@ -1342,7 +1567,7 @@ class Studio:
             raise StudioError(409, (said[-1] if said else f"the library tool stopped (exit {done.returncode})")[:400])
         return done.stdout
 
-    def merge_pages(self, keep):
+    def merge_pages(self, keep, drop=None):
         """Merge a duplicate pair, keeping the page the owner chose, through the library tool's own flow."""
         if not self.library_dir:
             raise StudioError(409, "no library folder is set (index.library_dir)")
@@ -1359,6 +1584,12 @@ class Studio:
             reasons = [r.get("reason") for r in plan.get("review", [])]
             raise StudioError(409, "the library tool would not merge these pages"
                               + (f" ({', '.join(reasons)})" if reasons else ""))
+        if drop is not None:
+            # A semantic neighbor may have an unrelated duplicate. Never approve a different pair.
+            groups = plan["groups"]
+            if (len(groups) != 1 or groups[0].get("survivor") != f"repos/{keep}.md"
+                    or groups[0].get("removed") != [f"repos/{drop}.md"]):
+                raise StudioError(409, "the library tool did not identify these two pages as a duplicate pair")
         self._library_tool("approve", plan_dir, "--by", "the owner, in GitRadar Studio")
         said = self._library_tool("apply", plan_dir, "--wiki", wiki, "--backups", os.path.join(work, "backups"))
         group = plan["groups"][0]
@@ -1602,14 +1833,16 @@ def without_notes(value):
     """Strip private notes and filesystem locations from nested agent context."""
     if isinstance(value, dict):
         private = {"verdict_meta", "verdictmeta", "reason_code", "note", "notes", "roots",
-                   "local_installs", "path", "paths"}
+                   "local_installs", "localinstalls", "path", "paths"}
         result = {}
         for key, item in value.items():
             field = key.lower().split(".")[-1] if isinstance(key, str) else ""
+            if isinstance(key, str) and key.lower().endswith("deferral.reason"):
+                continue
             if field in private or field.endswith(("_path", "_dir")):
                 continue
             if field == "deferral" and isinstance(item, dict):
-                item = {k: v for k, v in item.items() if k != "reason"}
+                item = {k: v for k, v in item.items() if str(k).lower() != "reason"}
             result[without_notes(key)] = without_notes(item)
         return result
     if isinstance(value, list):
@@ -1976,6 +2209,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise StudioError(403, "this read did not come from the studio page")
                 if path == "/api/data":
                     return self._json(200, self.studio.data())
+                if path == "/api/map":
+                    return self._json(200, self.studio.landscape_data())
                 if path == "/api/state":
                     return self._json(200, self.studio.state())
                 if path.startswith("/api/check/"):
@@ -2023,6 +2258,9 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(200, self.agent.ask(body.get("question"), str(body.get("scope") or "")[:300],
                                                           body.get("context")))
                 routes = {
+                    "/api/map/regions": self.studio.save_region,
+                    "/api/map/dream": self.studio.dream,
+                    "/api/map/dream/dismiss": self.studio.dismiss_dream,
                     "/api/actions": lambda b: self.studio.upsert_action(b, agent=self.agent),
                     "/api/actions/update": self.studio.update_action,
                     "/api/handoff": lambda b: self.agent.file_handoff(b.get("intent"), b.get("payload", b)),
@@ -2044,7 +2282,7 @@ class Handler(BaseHTTPRequestHandler):
                 if method == "POST" and path == "/api/library/merge":
                     if not isinstance(body, dict):
                         raise StudioError(400, "send an object")
-                    return self._json(200, self.studio.merge_pages(body.get("keep")))
+                    return self._json(200, self.studio.merge_pages(body.get("keep"), body.get("drop")))
                 if method == "POST" and path == "/api/library/unmerge":
                     if not isinstance(body, dict):
                         raise StudioError(400, "send an object")

@@ -180,7 +180,7 @@ def clean_label_text(name, description, topics):
     text = html.unescape(f"{name.split('/')[-1]}\n{description}\n{topics or ''}").lower()
     text = re.sub(r"!\[[^\]]*\]\([^)]*\)|https?://\S+|<[^>]*>|\]\([^)]*\)", " ", text)
     text = re.sub(r"\b(?:built|created|generated|written) (?:with|by) "
-                  r"(?:ai|claude|gpt-?\d*|chatgpt|llm|codex|cursor|copilot|gemini|anthropic|openai)\b",
+                  r"(?:ai|claude|gpt-?[\w.-]*|chatgpt|llm|codex|cursor|(?:github\s+)?copilot|gemini|anthropic|openai)\b",
                   " ", text)
     return " ".join(word for word in re.findall(r"[^\W_]{2,}", text)
                     if word not in CATALOG_STOP_WORDS)
@@ -493,7 +493,7 @@ def build_landscape_map(index_db_path, map_dir, *, vectors_db_path=None, signals
         points.append(dict(n=item["full_name"], t=item["display_name"], s=item["description"][:240],
                            x=xy[i][0], y=xy[i][1], g=[], nb=neighbors, src=item["sources"]))
         documents.append(clean_label_text(item["full_name"], item["description"], item.get("topics")))
-    counts = [level for level in LEVELS if 2 <= level <= len(items)] or [2]
+    counts = [level for level in LEVELS if 2 <= level <= len(items)] or [min(8, len(items) - 1)]
     levels = [_level(points, vectors, documents, fcluster(tree, count, criterion="maxclust") - 1, count)
               for count in counts]
     meta = dict(corpus["meta"], schema_version=MAP_SCHEMA_VERSION, generated_at=_now(),

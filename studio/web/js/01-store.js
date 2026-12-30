@@ -436,7 +436,11 @@ function compareRecord(id) {
   const key = canonicalCompareKey(id);
   const found = repoOrPage(key.replace(/^page:/, '')) || repoOrPage(id);
   if (found || key.startsWith('page:')) return found;
-  return markedOrWatchedRepo(key) || markedOrWatchedRepo(id);
+  const watched = markedOrWatchedRepo(key) || markedOrWatchedRepo(id);
+  const mapped = typeof landscapeRecord === 'function' && landscapeRecord(key);
+  if (!mapped) return watched;
+  if (!watched) return mapped;
+  return {...mapped, ...watched, description: watched.description || mapped.description};
 }
 function subjectRecord(name) {
   const canonical = canonicalMarkKey(name);

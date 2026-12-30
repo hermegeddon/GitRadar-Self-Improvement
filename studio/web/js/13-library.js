@@ -87,7 +87,7 @@ function openMerge(sa, sb) {
     const kp = PAGES.get(keep), dp = PAGES.get(drop);
     toast(`Merging ${dp.file} into ${kp.file}${ELL}`, null);
     /* The library tool plans, records your yes and applies the merge with a backup; undo restores both pages. */
-    api('POST', '/api/library/merge', {keep}).then(res => {
+    api('POST', '/api/library/merge', {keep, drop}).then(res => {
       pageState(drop).merged = keep; LIB_UI.checked.clear(); D.duplicates = D.duplicates.filter(pair => !pair.includes(drop));
       logEvent(`Merged ${dp.file} into ${kp.file}`); save();
       UNDO.push({label: `Merged ${dp.file} into ${kp.file}`, revert: () => api('POST', '/api/library/unmerge', {plan: res.plan}).then(() => {
@@ -107,7 +107,7 @@ function libPage(p) {
   return repoDetail(r, p, twin ? PAGES.get(twin.find(s => s !== p.slug)) : null);
 }
 function repoPage(name) {
-  const r = repo(name) || markedOrWatchedRepo(name);
+  const r = repo(name) || markedOrWatchedRepo(name) || (typeof landscapeRecord === 'function' && landscapeRecord(name));
   if (!r) return `<div class="page"><div class="note">${icon('info')}<div class="grow">GitRadar has no record of ${esc(name)}.</div><a class="btn sm" href="#/library">Back to the library</a></div></div>`;
   return repoDetail(r, null, null);
 }
@@ -129,6 +129,7 @@ function repoDetail(r, p, twin) {
       <div>
         <section class="section"><h2 style="margin-bottom:6px">Why it matters</h2><p class="prose" style="margin:0">${esc((p && p.why) || pickedBecause(r))}</p></section>
         ${!p || p.repo ? `<section class="section">${markBar(name)}${noteEditor(name)}</section>` : ''}
+        ${!r.noRepo && typeof closestMeaningSection === 'function' ? closestMeaningSection(name) : ''}
         ${!p || p.repo ? deferralDetails(name) : ''}${savedTradeoffs(id)}
         <section class="section"><h2 style="margin-bottom:8px">Use it</h2><div class="actions">
           ${routeButtons(id, !p || p.repo)}
@@ -151,18 +152,21 @@ function repoDetail(r, p, twin) {
 CHG['lib-status'] = el => { const p = PAGES.get(el.dataset.slug); const prev = pageStatus(p); const v = el.value; doAction(`Status set to ${LIB_STATUS_WORD[v].toLowerCase()}`, () => { pageState(p.slug).status = v; }, () => { pageState(p.slug).status = prev; }); };
 ACT['tag-del'] = el => { const p = PAGES.get(el.dataset.slug); const prev = pageTags(p).slice(); doAction(`Removed tag ${el.dataset.tag}`, () => { pageState(p.slug).tags = prev.filter(t => t !== el.dataset.tag); }, () => { pageState(p.slug).tags = prev; }); };
 SUB['tag-add'] = f => { const p = PAGES.get(f.dataset.slug); const t = $('#tag-new').value.trim().toLowerCase().replace(/\s+/g, '-'); if (!t) return; const prev = pageTags(p).slice(); if (prev.includes(t)) { toast('That tag is already there', null); return; } doAction(`Added tag ${t}`, () => { pageState(p.slug).tags = prev.concat(t); }, () => { pageState(p.slug).tags = prev; }); setTimeout(() => { const i = $('#tag-new'); if (i) i.focus(); }, 0); };
-ACT['compare-with'] = el => {
+ACT['compare-with'] = async el => {
   const base = el.dataset.name;
   const r = compareRecord(base);
   if (!r) return;
   const similar = libraryMatches(r.full_name, r.full_name + ' ' + (r.description || ''));
   const today = D.finds[D.today] || [];
-  const candidates = similar.map(x => libraryItemId(x.p.slug)).concat(today.slice(0, 12).map(f => f.full_name));
+  const neighbors = typeof meaningNeighbors === 'function' ? meaningNeighbors(base).map(x => x.name) : [];
+  if (neighbors.some(id => !compareRecord(id))) await ensureLandscape();
+  const candidates = [...neighbors.filter(compareRecord), ...similar.map(x => libraryItemId(x.p.slug)),
+    ...today.slice(0, 12).map(f => f.full_name)];
   const byKey = new Map(candidates.map(id => [canonicalCompareKey(id), id]));
   byKey.delete(canonicalCompareKey(base));
   const uniq = [...byKey.values()].slice(0, 14);
   openModal(`<div class="dialog-head"><h2>Compare ${esc(r.full_name)} with...</h2><button class="btn ghost icon" data-act="close" aria-label="Close">${icon('x')}</button></div>
-    <div class="dialog-body"><p class="muted" style="margin-top:0">Pick up to three. Similar library pages are listed first, then today's top finds.</p><div class="picker-list">${uniq.map(x => `<label><input type="checkbox" name="cw" value="${attr(x)}"> ${esc(compareRecord(x)?.full_name || x)}</label>`).join('')}</div></div>
+    <div class="dialog-body"><p class="muted" style="margin-top:0">Pick up to three. Closest by meaning first, then similar library pages, then today's top finds.</p><div class="picker-list">${uniq.map(x => `<label><input type="checkbox" name="cw" value="${attr(x)}"> ${esc(compareRecord(x)?.full_name || x)}</label>`).join('')}</div></div>
     <div class="dialog-foot"><button class="btn" data-act="close">Cancel</button><button class="btn primary" data-act="cw-go">Compare</button></div>`, {label: 'Compare with', center: true});
   ACT['cw-go'] = () => { const pick = $$('input[name=cw]:checked').map(i => i.value).slice(0, 3); closeModal(true); openCompare([base].concat(pick)); };
 };

@@ -4,6 +4,7 @@
 const AGENT = {open: false, pinned: null, scope: null};
 function routeScope() {
   const r = ROUTE;
+  if (r.place === 'map' && LANDSCAPE.selectedRepo) return {kind: 'repo', id: LANDSCAPE.selectedRepo};
   if (r.place === 'today') { const sel = TODAY_UI.sel; if (sel) return {kind: 'repo', id: sel}; }
   if (r.place === 'library' && r.parts[0] === 'page') { const p = PAGES.get(r.parts[1]); if (p) return {kind: 'repo', id: p.repo || p.slug}; }
   if (r.place === 'library' && r.parts[0] === 'repo') return {kind: 'repo', id: r.parts.slice(1).join('/')};
@@ -82,6 +83,12 @@ function agentContext(s) {
       'readiness_score', 'relevance_score', 'platform_fit', 'buy_in', 'caution_flags', 'lineage_kind',
       'canonical_repo', 'is_archived', 'test_count', 'commit_count', 'install_status', 'hook', 'doubt',
       'saturated', 'execution_doubt']) info[key] = r[key];
+    if (!r.noRepo && typeof meaningNeighbors === 'function') {
+      const similar = meaningNeighbors(id);
+      const region = landscapeLabel(landscapeGroup(landscapePoint(id)));
+      if (similar.length) info.similar = similar;
+      if (region) info.region = region;
+    }
     const watch = !r.noRepo && deferralOf(r.full_name);
     if (watch) {
       const {state, until, on_activity, reasons} = watch;

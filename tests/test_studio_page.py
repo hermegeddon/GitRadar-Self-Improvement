@@ -170,6 +170,167 @@ class PageTests(StudioCase):
         self.assertTrue(text.strip(), f"#/{route}: the Studio drew nothing")
         return text
 
+    def open_landscape(self, route="map"):
+        tab = self.browser.open("about:blank")
+        self.browser.send("Page.enable", {}, tab)
+        self.browser.send("Page.addScriptToEvaluateOnNewDocument", {"source": """
+            window.mapErrors = [];
+            addEventListener('error', e => mapErrors.push(e.message));
+            addEventListener('unhandledrejection', e => mapErrors.push(String(e.reason)));
+        """}, tab)
+        self.browser.send("Page.navigate", {"url": f"http://127.0.0.1:{self.port}/#/{route}"}, tab)
+        self.assertNotIn(BROKEN, self.browser.drawn(tab))
+        if route.startswith("map"):
+            self.wait_js(tab, "document.querySelector('#land-canvas') && LANDSCAPE.scale")
+        return tab
+
+    def assert_landscape_clean(self, tab):
+        self.assertNotIn(BROKEN, self.browser.evaluate(tab, "document.querySelector('main').innerText"))
+        self.assertEqual(self.browser.evaluate(tab, "window.mapErrors"), [])
+
+    def test_landscape_empty(self):
+        self.assertIn("python3 scripts/gitradar-map.py build --settings config/settings.json", self.page("map"))
+
+    def test_landscape_canvas_regions_and_undo(self):
+        self.seed_landscape()
+        tab = self.open_landscape()
+        js = self.browser.evaluate
+        self.assertTrue(js(tab, """(() => {
+            const c = $('#land-canvas');
+            return c.getContext('2d').getImageData(0,0,c.width,c.height).data.some(v => v);
+        })()"""))
+        js(tab, """$('[data-field=scope][data-id=useful]').click();
+            $('[data-field=color][data-id=verdict]').click(); $('.land-isolate').click()""")
+        self.assertEqual(js(tab, "[LANDSCAPE.scope, LANDSCAPE.color, LANDSCAPE.isolated]"), ["useful", "verdict", 0])
+        js(tab, "$('.land-isolate').click(); $('[data-act=land-rename]').click()")
+        js(tab, "$('#land-name input').value='<script>bad()</script>'; $('#land-name').requestSubmit()")
+        self.wait_js(tab, "document.body.innerText.includes('plain region name')")
+        self.assertFalse(self.studio.state().get("map_region_names"))
+        submit = "$('#land-name input').value='Weather data'; $('#land-name').requestSubmit()"
+        js(tab, submit)
+        self.wait_js(tab, "$('.land-region').innerText.includes('Weather data')")
+        js(tab, "undoLast()")
+        self.wait_js(tab, "!$('.land-region').innerText.includes('Weather data')")
+        js(tab, "$('[data-act=land-rename]').click();" + submit)
+        self.wait_js(tab, "$('.land-region').innerText.includes('Weather data')")
+        self.assert_landscape_clean(tab)
+        self.seed_landscape(offset=4)
+        rebuilt = self.open_landscape()
+        self.assertIn("Weather data", js(rebuilt, "$('.land-region').innerText"))
+        js(rebuilt, "$('[data-act=land-rename]').click(); $('[data-act=land-reset-name]').click()")
+        self.wait_js(rebuilt, "!$('.land-region').innerText.includes('Weather data')")
+        js(rebuilt, "undoLast()")
+        self.wait_js(rebuilt, "$('.land-region').innerText.includes('Weather data')")
+        self.assert_landscape_clean(rebuilt)
+
+    def test_landscape_large_canvas_batches_and_coalesces(self):
+        self.seed_landscape()
+        tab = self.open_landscape()
+        result = self.browser.evaluate(tab, """(async () => {
+            const points = Array.from({length: 12300}, (_, i) => ({
+                n:'org/r'+i, x:(i%123)/123, y:Math.floor(i/123)/100, g:[i%32], nb:[]
+            }));
+            indexLandscape({points, levels:[{count:32, groups:[]}], twins:[]});
+            render();
+            const canvas = $('#land-canvas'), ctx = canvas.getContext('2d');
+            await new Promise(requestAnimationFrame);
+            const coords = LANDSCAPE.coords;
+            let fills = 0, draws = 0;
+            const fill = ctx.fill.bind(ctx), clear = ctx.clearRect.bind(ctx);
+            ctx.fill = () => { fills++; fill(); };
+            ctx.clearRect = (...args) => { draws++; clear(...args); };
+            for (let i=0; i<20; i++) canvas.dispatchEvent(new WheelEvent('wheel', {deltaY:-2}));
+            await new Promise(requestAnimationFrame);
+            return [coords instanceof Float32Array, coords === LANDSCAPE.coords, coords.length,
+                    draws, fills, LANDSCAPE.zoom > 1];
+        })()""")
+        self.assertEqual(result, [True, True, 24600, 1, 12, True])
+        self.assert_landscape_clean(tab)
+
+    def test_landscape_detail_neighbors_and_compare(self):
+        self.seed_landscape()
+        for route in ("today?view=all", "library/page/owner-repo1"):
+            tab = self.open_landscape(route)
+            js = self.browser.evaluate
+            self.assertEqual(js(tab, "$$('.closest-meaning [data-act=land-compare]').length"), 3)
+            js(tab, "$('.closest-meaning [data-act=land-compare]').click()")
+            self.wait_js(tab, "$('[data-submit=cmp-save]')")
+            js(tab, "closeModal(); $('.closest-meaning a.btn').click()")
+            self.wait_js(tab, "LANDSCAPE.selectedRepo === 'owner/repo2' && $('.land-inspector')")
+            self.assert_landscape_clean(tab)
+
+    def test_landscape_shelves_and_merge_confirmation(self):
+        self.seed_landscape()
+        tab = self.open_landscape("map?shelf=beside")
+        js = self.browser.evaluate
+        js(tab, """$('.land-card [data-m=want][data-name="old/one"]').click()""")
+        self.wait_js(tab, "!$('.land-cards').innerText.includes('old/one')")
+        js(tab, """$('a[href="#/map?shelf=twins"]').click()""")
+        self.wait_js(tab, "$('[data-act=land-merge]')")
+        js(tab, "$('.land-card [data-act=land-compare]').click()")
+        self.wait_js(tab, "$('[data-submit=cmp-save]')")
+        js(tab, "closeModal(); $('[data-act=land-merge]').click()")
+        self.wait_js(tab, "$('.merge-grid')")
+        self.assertIn("other.md", js(tab, "$('.merge-grid').innerText"))
+        self.assert_landscape_clean(tab)
+
+    def test_landscape_dream_highlight_dismiss_promote_and_undo(self):
+        folder = self.seed_landscape()
+        doc = self.studio.dream({"deterministic": True})["dreams"]
+        doc["proposals"][0]["title"] = "<script>bad()</script>"
+        self.module.dreaming.write_dreams(folder, doc)
+        tab = self.open_landscape("map?shelf=dreams")
+        js = self.browser.evaluate
+        self.assertEqual(js(tab, "$('.land-dream h2').textContent"), "<script>bad()</script>")
+        self.assertFalse(js(tab, "!!$('.land-dream script')"))
+        js(tab, "$('[data-act=land-highlight]').click()")
+        self.assertEqual(js(tab, "LANDSCAPE.highlight.groups.size"), 2)
+        js(tab, "$('[data-act=land-clear]').click(); $('[data-act=land-dismiss]').click()")
+        self.wait_js(tab, "!$('.land-dream')")
+        js(tab, "undoLast()")
+        self.wait_js(tab, "$('.land-dream')")
+        js(tab, "$('[data-act=land-dream]').click()")
+        self.wait_js(tab, "$('.land-dream h2')?.innerText.includes('Sensors')")
+        proposal = js(tab, "visibleDreams()[0]")
+        js(tab, "$('[data-act=land-promote]').click()")
+        self.wait_js(tab, "ROUTE.place === 'ideas' && ROUTE.parts[1] === 'evidence'")
+        rec = js(tab, "idea(ROUTE.parts[0])")
+        brief = (Path(self.ideas) / rec["file"]).read_text()
+        self.assertIn(proposal["pitch"], brief)
+        self.assertIn(proposal["gap"], brief)
+        js(tab, "saveNow()")
+        added = js(tab, "ideaState(ROUTE.parts[0]).added")
+        self.assertEqual({e["name"] for e in added}, {"owner/repo1", "owner/repo2"})
+        self.assertTrue(all(e["rel"] == "build" and e["source"] == "Cross-region dreaming" for e in added))
+        self.assertEqual(self.studio.state()["studio"]["ideas"][rec["id"]]["added"], added)
+        self.assertIn("owner/repo2", js(tab, "$('main').innerText"))
+        js(tab, "undoLast()")
+        self.wait_js(tab, "ROUTE.place === 'map' && $('.land-dream')")
+        self.assertFalse((Path(self.ideas) / rec["file"]).exists())
+        self.assertNotIn(rec["id"], js(tab, "S.ideas"))
+        self.assert_landscape_clean(tab)
+
+    def test_landscape_agent_public_context(self):
+        from unittest.mock import patch
+
+        self.seed_landscape()
+        seed_display(Path(self.data))
+        self.radar.set_outcome_note("owner/repo1", "Private memo")
+        self.radar.set_outcome_deferral("owner/repo1", dict(until="2000-01-01", reason="Private reminder"))
+        agent = self.server.RequestHandlerClass.agent
+        with (patch.object(self.module.Agent, "status", return_value={"ready": True}),
+              patch.object(agent, "ask", return_value={"html": "<p>Received</p>"}) as ask):
+            tab = self.open_landscape("map?sel=owner/repo1")
+            self.browser.evaluate(tab, "$('[data-act=agent]').click(); $('[data-act=agent-ask]').click()")
+            self.wait_js(tab, "$('#agent-log').innerText.includes('Received')")
+            context = ask.call_args.args[2]
+        self.assertEqual(context["repo"]["region"], "Sensors")
+        self.assertEqual(len(context["repo"]["similar"]), 3)
+        self.assertTrue(all(set(row) == {"name", "sim"} for row in context["repo"]["similar"]))
+        for private in ("Private memo", "Private reminder", "git_remote", self.root, "local_installs", "verdict_meta"):
+            self.assertNotIn(private, json.dumps(context))
+        self.assert_landscape_clean(tab)
+
     def test_subjects_are_text_and_marks_are_scoped(self):
         from contextlib import closing
         import gitradar_signals_core as core

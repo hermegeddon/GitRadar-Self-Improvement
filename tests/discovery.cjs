@@ -23,7 +23,7 @@ function app(finds = history, {api, marks = {}, verdictMeta = {}, library = [], 
   window.GR_DATA.marks = Object.fromEntries(Object.entries(marks).map(([name, m]) => [name, record(name, m)]));
   const toasts = [];
   const ctx = vm.createContext({window, URLSearchParams, stubApi: api, toasts, document: {addEventListener() {}, querySelector() {return null;}}});
-  for (const file of ['00-util', '01-store', '02-shell', '03-layers', '04-agent', '05-check', '09-signals', '10-home', '11-today', '12-ideas', '13-library', '14-search-collections', '15-interests-activity-settings']) {
+  for (const file of ['00-util', '01-store', '02-shell', '03-layers', '04-agent', '05-check', '09-signals', '10-home', '11-today', '12-ideas', '13-library', '14-search-collections', '15-interests-activity-settings', '16-map']) {
     vm.runInContext(fs.readFileSync(path.join(__dirname, '../studio/web/js', file + '.js'), 'utf8'), ctx);
   }
   return vm.runInContext(`
@@ -46,7 +46,8 @@ function app(finds = history, {api, marks = {}, verdictMeta = {}, library = [], 
       submit(id, dataset, value) { SUB[id]({dataset, querySelector: () => ({value})}); },
       go(place, ...parts) { ROUTE = {place, parts, q: new URLSearchParams()}; html = VIEWS[place].render(ROUTE); },
       marks(name) { return marksOf(name); }, toasts, undoLast, agentContext,
-      SYNCED_MARKS, NOTE_DRAFTS, evaluateDeferral, sameAxisValue, changeMarks, comparisonsFor, notifications,
+      D, LANDSCAPE, PLACE_KEYS, indexLandscape, closestMeaningSection, besideUseful, nearTwins,
+      visibleDreams, routeScope, SYNCED_MARKS, NOTE_DRAFTS, evaluateDeferral, sameAxisValue, changeMarks, comparisonsFor, notifications,
       get href() { return href; }, get html() { return html; }, get sel() { return TODAY_UI.sel; },
       get modal() { return modal; },
       changeChoice(form, id) { modalChange({target: {form, id}}); },
@@ -1267,4 +1268,51 @@ const five = {[latest]: ['a/1', 'b/2', 'c/3', 'd/4', 'e/5'].map((name, i) => row
   assert.equal(page.marks(key).verdict, 'useful');
   assert.equal(page.marks('org/pack').verdict, null);
   assert.equal(page.repo(key).full_name, 'org/pack');
+}
+
+{
+  const a = app(history, {marks: {'a/old': {verdict: 'useful', note: 'private note', deferral: {reason:'secret'}}}});
+  assert.equal(a.PLACE_KEYS.m, 'map');
+  assert.equal(a.placeCount('map'), null);
+  a.go('map');
+  assert.match(a.html, /gitradar-map.py build/);
+  a.D.mapSummary = {available: true, repoCount: 6, neighbors: {'a/old': [{name:'b/x', sim:.91}]}};
+  assert.equal(a.placeCount('map'), 6);
+  assert.match(a.closestMeaningSection('A/OLD'), /b\/x/);
+  const points = ['a/old', 'b/x', 'c/y', 'd/z', 'e/r', 'f/q'].map((n, i) => ({
+    n, x: i / 6, y: .5, g: [0], nb: [], quarantined: i === 5,
+  }));
+  points[0].nb = [[5, .99], [1,.96], [2,.91], [3,.9], [4,.82]];
+  points[4].nb = [[0, .97]];
+  a.indexLandscape({points, levels: [{count: 2, groups: [{id:0, words:['tools'], size:6}]}],
+    twins: [[0,3,.98]], dreams: {proposals: [{id:'one', building_blocks:[]}, {id:'two', building_blocks:[]}]}});
+  assert.deepEqual(Array.from(a.besideUseful(), r => r.repo), ['d/z','e/r']);
+  for (const value of [{verdict:'irrelevant'}, {want:true}, {known:true}, {tried:true}, {deferral:{}}]) {
+    a.S.marks['d/z'] = value;
+    assert.deepEqual(Array.from(a.besideUseful(), r => r.repo), ['e/r','b/x']);
+  }
+  assert.equal(a.nearTwins().length, 4);
+  a.LANDSCAPE.threshold = .95;
+  assert.equal(a.nearTwins().length, 3);
+  a.D.comparisons.push({repos:['d/z','A/Old']});
+  assert.equal(a.nearTwins().length, 2);
+  a.LANDSCAPE.hideCompared = false;
+  assert.equal(a.nearTwins().length, 3);
+  a.LANDSCAPE.dismissedDreamIds = ['one'];
+  assert.deepEqual(Array.from(a.visibleDreams(), d => d.id), ['two']);
+  a.LANDSCAPE.dreams.proposals[1].building_blocks = [{repo:'a/old'}, {repo:'b/x'}];
+  assert.equal(a.visibleDreams().length, 0);
+  points[1].inst = 'cloned';
+  assert.equal(a.visibleDreams().length, 1);
+  a.S.marks['b/x'] = {verdict:'irrelevant'};
+  assert.equal(a.visibleDreams().length, 0);
+  const html = a.closestMeaningSection('a/old');
+  assert.equal(html.match(/Show on map/g).length, 3);
+  assert.doesNotMatch(html, /f\/q/);
+  a.LANDSCAPE.selectedRepo = 'a/old';
+  assert.equal(a.routeScope().id, 'a/old');
+  const context = a.agentContext(a.routeScope());
+  assert.equal(context.repo.similar.length, 3);
+  assert.equal(context.repo.region, 'tools');
+  assert.doesNotMatch(JSON.stringify(context), /private note|secret|f\/q/);
 }

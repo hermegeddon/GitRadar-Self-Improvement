@@ -331,6 +331,7 @@ function findPane(row, total) {
     ${markBar(name, true)}
     <p class="muted small" style="margin:0 0 16px">Keys 1 to 5 mark the selected find. ${esc(markWords(name))}.</p>
     ${noteEditor(name)}
+    ${typeof closestMeaningSection === 'function' ? closestMeaningSection(base) : ''}
     ${deferralDetails(name)}${savedTradeoffs(name)}
     <div class="actions" style="margin-bottom:20px">
       ${routeButtons(name, true)}

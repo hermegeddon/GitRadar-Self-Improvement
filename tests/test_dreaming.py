@@ -86,6 +86,22 @@ class DreamTests(unittest.TestCase):
         self.level["region_sims"] = {"0:1": .1, "1:2": .14, "0:2": .01}
         self.assertEqual(self.generate(count=1)["proposals"][0]["region_sim"], .14)
 
+    def test_all_five_holdings_and_mixed_dismissal_records(self):
+        points = [dict(n=f"o/r{i}", g=[i // 5], src=["library"]) for i in range(10)]
+        level = dict(count=2, groups=[dict(id=i, words=[]) for i in range(2)], region_sims={"0:1": .3})
+        dismissed = [None, {}, {"id": []}]
+        for _ in range(25):
+            result = dreams.generate_dream_proposals(points, [level], dismissed_ids=dismissed)
+            dismissed.append({"id": result["proposals"][0]["id"]})
+        self.assertFalse(dreams.generate_dream_proposals(points, [level], dismissed_ids=dismissed)["proposals"])
+
+    def test_diversity_before_distance_outside_band(self):
+        for first, other in ((.61, .82), (.12, .02)):
+            repeated = dict(region_sim=first, region_pair=[0, 1])
+            fresh = dict(region_sim=other, region_pair=[2, 3])
+            self.assertLess(dreams._pair_rank((0, fresh), {0}), dreams._pair_rank((0, repeated), {0}))
+            self.assertLess(dreams._pair_rank((0, fresh), set()), dreams._pair_rank((.3, repeated), set()))
+
     def test_holding_priority_and_dismissal_variety(self):
         self.points.insert(0, dict(n="o/library", g=[0, 0], src=["library"]))
         self.points.extend([dict(n="o/clone", g=[0, 0]), dict(n="o/active", g=[0, 0])])
