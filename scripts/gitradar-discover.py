@@ -182,6 +182,10 @@ def _is_optional_env_name(value):
     return value == "" or _is_env_name(value)
 
 
+def _is_similarity_float(value):
+    return type(value) in (int, float) and 0.80 <= value <= 0.99
+
+
 def _is_drift_float(value):
     return type(value) in (int, float) and 0.05 <= value <= 0.50
 
@@ -327,6 +331,23 @@ SETTING_SPECS = {
     "runs.honest_partial": Setting(_is_flag, False, "true or false"),
     # On, as the public tool behaved before Stage 0.
     "runs.stop_after_refusal": Setting(_is_flag, True, "true or false"),
+    "map.enabled": Setting(_is_flag, False, "true or false"),
+    "map.dir": Setting(_is_optional_path, None, "a path, null or empty string", True),
+    "map.vectors_db_path": Setting(_is_optional_path, None, "a path, null or empty string", True),
+    "map.python_path": Setting(_is_optional_path, None, "a path, null or empty string", True),
+    "map.twin_threshold": Setting(_is_similarity_float, 0.9, "a number from 0.80 to 0.99"),
+    "map.embed_endpoint": Setting(_is_http_url, "http://127.0.0.1:8092/v1/embeddings", "an HTTP or HTTPS URL"),
+    "map.embed_model": Setting(_is_text, "Qwen3-Embedding-4B", "non-empty text"),
+    "map.embed_api_key_env": Setting(_is_optional_env_name, "", "an environment variable name or empty string"),
+    "map.embed_timeout": _bounded_count(30, 2, 180),
+    "map.embed_allow_remote": Setting(_is_flag, False, "true or false"),
+    "dreaming.enabled": Setting(_is_flag, False, "true or false"),
+    "dreaming.endpoint": Setting(_is_http_url, "http://127.0.0.1:8642/v1/chat/completions", "an HTTP or HTTPS URL"),
+    "dreaming.model": Setting(_is_text, "hermes-agent", "non-empty text"),
+    "dreaming.api_key_env": Setting(_is_optional_env_name, "", "an environment variable name or empty string"),
+    "dreaming.timeout": _bounded_count(25, 5, 120),
+    "dreaming.count": _bounded_count(4, 1, 8),
+    "dreaming.allow_remote": Setting(_is_flag, False, "true or false"),
     # Stage 3: idea check
     "index.db_path": Setting(_is_text, None, "a file path", True),
     "index.library_dir": Setting(_is_text, None, "a folder path", True),
@@ -423,6 +444,7 @@ SETTING_SPECS = {
 
 # A value here may be a pasted secret or hold credentials, so it is never echoed back.
 SECRET_SHAPED = {"enrich.api_key_env", "enrich.base_url", "decompose.api_key_env",
+                 "map.embed_endpoint", "map.embed_api_key_env", "dreaming.endpoint", "dreaming.api_key_env",
                  "decompose.endpoint", "signals.rubric_api_key_env", "signals.rubric_endpoint"}
 
 # Settings that only make sense as a set: all of them or none.

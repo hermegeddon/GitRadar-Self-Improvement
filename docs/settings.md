@@ -125,6 +125,23 @@ The file is checked before the run does anything. An unknown key (the message su
 | `learning.enabled` | `false` | Off: the idea check never reads the learning script and the order is the text ranking, byte for byte. On: if a learned version has been activated the idea check applies it; with none active nothing changes. |
 | `learning.record_impressions` | `false` | Off: nothing is recorded. On: each idea check appends what it showed (the idea, the repos and their order) to a private local file, so a later mark can be tested against the list it came from. |
 | `learning.min_marks` | `100` | How many real, usable marks learning needs before it will train at all. Below it, training refuses and says how many more are needed. Values under 50 are refused. |
+| `map.enabled` | `false` | Enable scheduled landscape builds. |
+| `map.dir` | not set | Directory for map files, defaulting to map under the data directory. |
+| `map.vectors_db_path` | not set | Separate SQLite vector store. Reads default to the idea index. |
+| `map.python_path` | not set | Python executable with the optional grouping packages. |
+| `map.twin_threshold` | `0.9` | Minimum cosine similarity for near twins (0.80–0.99). |
+| `map.embed_endpoint` | `"http://127.0.0.1:8092/v1/embeddings"` | HTTP embedding endpoint for offline vector builds. |
+| `map.embed_model` | `"Qwen3-Embedding-4B"` | Embedding model for the separate vector store. |
+| `map.embed_api_key_env` | `""` | Environment variable holding the embedding key. |
+| `map.embed_timeout` | `30` | Embedding request timeout in seconds (2–180). |
+| `map.embed_allow_remote` | `false` | Allow embedding requests outside loopback. |
+| `dreaming.enabled` | `false` | Allow model proposals across map regions. |
+| `dreaming.endpoint` | `"http://127.0.0.1:8642/v1/chat/completions"` | Chat completions endpoint for proposals. |
+| `dreaming.model` | `"hermes-agent"` | Model for cross-region proposals. |
+| `dreaming.api_key_env` | `""` | Environment variable holding the proposal API key. |
+| `dreaming.timeout` | `25` | Proposal request timeout in seconds (5–120). |
+| `dreaming.count` | `4` | Maximum proposals per request (1–8). |
+| `dreaming.allow_remote` | `false` | Allow proposal requests outside loopback. |
 | `decompose.enabled` | `false` | Enable capability decomposition. |
 | `decompose.endpoint` | `"http://127.0.0.1:8642/v1/chat/completions"` | Chat completions endpoint for decomposition. |
 | `decompose.model` | `"hermes-agent"` | Model used for capability decomposition. |

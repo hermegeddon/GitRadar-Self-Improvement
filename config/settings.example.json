@@ -235,6 +235,27 @@
       "hacker_news": false
     }
   },
+  "map": {
+    "enabled": false,
+    "dir": null,
+    "vectors_db_path": null,
+    "python_path": null,
+    "twin_threshold": 0.9,
+    "embed_endpoint": "http://127.0.0.1:8092/v1/embeddings",
+    "embed_model": "Qwen3-Embedding-4B",
+    "embed_api_key_env": "",
+    "embed_timeout": 30,
+    "embed_allow_remote": false
+  },
+  "dreaming": {
+    "enabled": false,
+    "endpoint": "http://127.0.0.1:8642/v1/chat/completions",
+    "model": "hermes-agent",
+    "api_key_env": "",
+    "timeout": 25,
+    "count": 4,
+    "allow_remote": false
+  },
   "decompose": {
     "enabled": false,
     "endpoint": "http://127.0.0.1:8642/v1/chat/completions",
