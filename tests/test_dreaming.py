@@ -42,7 +42,7 @@ class DreamTests(unittest.TestCase):
         result = self.generate()
         self.assertEqual(result["method"], "deterministic")
         pairs = result["proposals"]
-        self.assertEqual([p["region_pair"] for p in pairs], [[0, 1], [1, 2]])
+        self.assertEqual([p["region_pair"] for p in pairs], [[0, 1], [1, 2], [0, 2]])
         self.assertEqual(pairs[0]["region_sim"], .21)
         self.assertEqual(pairs[0]["id"], self.generate(count=1)["proposals"][0]["id"])
         self.assertEqual(self.generate(dismissed_ids=[pairs[0]["id"]], count=1)["proposals"][0]["region_pair"], [1, 2])
@@ -63,13 +63,71 @@ class DreamTests(unittest.TestCase):
         self.assertIn("o/2", body)
         self.assertFalse(json.loads(body)["chat_template_kwargs"]["enable_thinking"])
 
+    def test_dismissal_survives_region_renumbering(self):
+        original = self.generate(count=1)["proposals"][0]
+        for point in self.points:
+            point["g"][1] = 10 - point["g"][1]
+        for group in self.level["groups"]:
+            group["id"] = 10 - group["id"]
+        self.level["region_sims"] = {"9:10": .21, "8:10": .75, "8:9": .39}
+        self.assertEqual(self.generate(count=1)["proposals"][0]["id"], original["id"])
+        after = self.generate(dismissed_ids=[original["id"]])["proposals"]
+        self.assertNotIn([9, 10], [p["region_pair"] for p in after])
+
+    def test_large_map_fills_outside_distance_band(self):
+        points = [dict(n=f"o/r{i}", g=[i], src=["library"]) for i in range(12)]
+        scores = {f"{a}:{b}": .65 for a in range(12) for b in range(a + 1, 12)}
+        level = dict(count=32, groups=[dict(id=i, words=[]) for i in range(12)], region_sims=scores)
+        proposals = dreams.generate_dream_proposals(points, [level], count=5)["proposals"]
+        self.assertEqual(len(proposals), 5)
+        scores.update({"0:1": .4, "2:3": .6, "4:5": .14})
+        proposals = dreams.generate_dream_proposals(points, [level], count=2)["proposals"]
+        self.assertEqual([p["region_sim"] for p in proposals], [.4, .6])
+        self.level["region_sims"] = {"0:1": .1, "1:2": .14, "0:2": .01}
+        self.assertEqual(self.generate(count=1)["proposals"][0]["region_sim"], .14)
+
+    def test_holding_priority_and_dismissal_variety(self):
+        self.points.insert(0, dict(n="o/library", g=[0, 0], src=["library"]))
+        self.points.extend([dict(n="o/clone", g=[0, 0]), dict(n="o/active", g=[0, 0])])
+        self.marks["o/active"] = dict(verdict="useful")
+        self.installs["repos"]["o/clone"] = dict(status="cloned")
+        self.signals["o/active"] = dict(vitality_tier="maintained")
+        dismissed = []
+        for expected in ("o/active", "o/0", "o/clone"):
+            proposal = self.generate(count=1, dismissed_ids=dismissed)["proposals"][0]
+            self.assertEqual(proposal["building_blocks"][0]["repo"], expected)
+            dismissed.append(proposal["id"])
+
+    def test_unprintable_fields_and_oversized_role(self):
+        for key in ("title", "pitch", "gap", "role", "long_role"):
+            with self.subTest(key=key):
+                row = dict(self.valid)
+                if key.endswith("role"):
+                    role = "x" * 9000 if key == "long_role" else "a\x00b"
+                    row["building_blocks"] = [dict(repo="o/0", role=role), dict(repo="o/1")]
+                else:
+                    row[key] = "bad\u202etext"
+                result = self.generate(settings=self.settings, opener=Mock(return_value=reply(row)))
+                self.assertEqual(result["method"], "deterministic")
+
+    def test_header_time_consumes_remaining_budget(self):
+        response = reply(self.valid)
+        opener = Mock(return_value=response)
+        with patch.object(dreams.time, "monotonic", side_effect=[10, 12, 36]), \
+                patch.object(dreams, "_read_body", side_effect=AssertionError):
+            result = self.generate(settings=self.settings, opener=opener)
+        self.assertEqual(opener.call_args.kwargs["timeout"], 23)
+        self.assertEqual(result["method"], "deterministic")
+        self.assertTrue(response.closed)
+
     def test_no_network(self):
         opener = Mock(side_effect=AssertionError)
         for options in ({}, {"settings": self.settings, "deterministic": True},
                         {"settings": {**self.settings, "dreaming.endpoint": "https://example.org/"}}):
             self.assertEqual(self.generate(opener=opener, **options)["method"], "deterministic")
-        with self.assertRaises(urllib.error.HTTPError):
+        with self.assertRaises(urllib.error.HTTPError) as redirect:
             dreams._NoRedirect().redirect_request(Mock(), None, 301, "", {}, "https://example.org/")
+        redirect.exception.close()
 
     def test_invalid_model_output_and_transport(self):
         outside = dict(self.valid, building_blocks=[dict(repo="o/0"), dict(repo="o/5")])

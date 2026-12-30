@@ -35,6 +35,7 @@ def _arguments(argv):
         elif name == "embed":
             command.add_argument("--endpoint")
             command.add_argument("--model")
+            command.add_argument("--revision")
             command.add_argument("--force", action="store_true")
         elif name == "neighbors":
             command.add_argument("repo")
@@ -64,9 +65,13 @@ def _run(args, radar):
     if args.command == "build" and args.if_enabled and not settings["map.enabled"]:
         return dict(skipped=True, reason="map disabled")
     if args.command == "embed":
+        endpoint = args.endpoint or settings["map.embed_endpoint"]
+        revision = args.revision
+        if revision is None and landscape.is_socket_endpoint(endpoint):
+            revision = settings.get("meaning.revision")
         return landscape.embed_offline_vectors(
             index, args.vectors_db or settings["map.vectors_db_path"],
-            endpoint=args.endpoint or settings["map.embed_endpoint"], model=args.model or settings["map.embed_model"],
+            endpoint=endpoint, model=args.model or settings["map.embed_model"], revision=revision or "",
             api_key=os.environ.get(settings["map.embed_api_key_env"], ""), timeout=settings["map.embed_timeout"],
             allow_remote=settings["map.embed_allow_remote"], force=args.force)
 
@@ -85,7 +90,12 @@ def _run(args, radar):
         return landscape.top_neighbors_for([args.repo], points, signals_map=signals, limit=args.n)
 
     marks = radar.resolve_all_marks(radar.load_outcomes_strict())
-    state = landscape._read_json(settings.get("studio.state_path") or Path(radar.DATA_DIR) / "studio-state.json") or {}
+    state = landscape._read_json(settings.get("studio.state_path") or Path(radar.DATA_DIR) / "studio-state.json")
+    if not isinstance(state, dict):
+        state = {}
+    for key in ("comparisons", "dismissed_dreams"):
+        if not isinstance(state.get(key), list):
+            state[key] = []
     library = {key for key, row in landscape._repos(index).items() if landscape._list(row.get("library_pages"))}
     if args.command == "shelves":
         return landscape.compute_shelves(files, marks=marks, signals_map=signals, library_repos=library,
@@ -104,7 +114,8 @@ def _run(args, radar):
 
 def main():
     if os.environ.get("DRY_RUN") == "1":
-        print("Dry run: map command skipped")
+        print(json.dumps({"dry_run": True, "skipped": True}) if "--json" in sys.argv[1:]
+              else "[DRY_RUN] map command skipped")
         return 0
     args = _arguments(sys.argv[1:])
     # Discovery reads a separate --settings token at import time, including for --settings=PATH.

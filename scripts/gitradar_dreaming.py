@@ -8,7 +8,7 @@ import re
 import time
 import urllib.request
 from collections import defaultdict
-from itertools import combinations
+from itertools import combinations, product
 from pathlib import Path
 
 import gitradar_sanity as sanity
@@ -43,6 +43,7 @@ def _holdings(points, position, marks, signals, installs, pages):
                 curated.add(key.lower())
 
     regions = defaultdict(list)
+    priority = {}
     seen = set()
     for point in points:
         key = point["n"].lower()
@@ -58,7 +59,11 @@ def _holdings(points, position, marks, signals, installs, pages):
         if not (useful or library or local):
             continue
         seen.update(identities)
+        vitality = evidence.signal(key).get("vitality_tier")
+        priority[key] = (0 if useful else 1 if local else 2, vitality not in ("active", "maintained"), key)
         regions[point["g"][position]].append(dict(repo=key, title=_public(point.get("t")), desc=_public(point.get("s"))))
+    for holdings in regions.values():
+        holdings.sort(key=lambda block: priority[block["repo"]])
     return regions
 
 
@@ -75,8 +80,8 @@ def _similarity(level, left, right):
     return round(0.5 * overlap + 0.5 / (1 + distance), 6)
 
 
-def _identity(pair, repos):
-    body = json.dumps([sorted(pair), sorted(repos)], separators=(",", ":")).encode()
+def _identity(repos):
+    body = json.dumps(sorted(repos), separators=(",", ":")).encode()
     return "drm-" + hashlib.sha256(body).hexdigest()[:10]
 
 
@@ -84,32 +89,51 @@ def _terms(text):
     return set(re.findall(r"\w{3,}", text.lower()))
 
 
+def _best_blocks(left, right, labels, prior, dismissed):
+    best = None
+    for blocks in product(left[:3], right[:3]):
+        repos = [block["repo"] for block in blocks]
+        identity = _identity(repos)
+        if identity in dismissed:
+            continue
+        terms = _terms(" ".join(labels + repos))
+        overlap = max((len(terms & idea) / max(1, len(terms)) for idea in prior), default=0)
+        if best is None or overlap < best[0]:
+            best = overlap, identity, list(blocks)
+    return best
+
+
+def _pair_rank(row, used):
+    penalty, pair = row
+    score = pair["region_sim"]
+    repeats = len(used.intersection(pair["region_pair"]))
+    if .15 <= score <= .58:
+        return 0, penalty + .25 * repeats, score
+    # Above-band pairs still share vocabulary. Below the band, prefer the closest to it.
+    if score > .58:
+        return 1, score, penalty + .25 * repeats
+    return 2, -score, penalty + .25 * repeats
+
+
 def _select(level, regions, count, ideas, dismissed):
     groups = {g["id"]: g for g in level["groups"] if g["id"] in regions}
     prior = [_terms(f"{idea.get('title', '')} {idea.get('pitch', '')}" if isinstance(idea, dict) else idea)
              for idea in ideas]
-    candidates = []
+    pool = []
+    dismissed = set(dismissed)
     for a, b in combinations(sorted(groups), 2):
         score = _similarity(level, groups[a], groups[b])
         labels = [", ".join(filter(None, map(_public, groups[k]["words"]))) or f"Region {k}" for k in (a, b)]
-        blocks = [regions[k][0] for k in (a, b)]
-        repos = [block["repo"] for block in blocks]
-        identity = _identity([a, b], repos)
-        terms = _terms(" ".join(labels + repos))
-        overlap = max((len(terms & idea) / max(1, len(terms)) for idea in prior), default=0)
+        best = _best_blocks(regions[a], regions[b], labels, prior, dismissed)
+        if best is None:
+            continue
+        overlap, identity, blocks = best
         pair = dict(id=identity, region_pair=[a, b], region_labels=labels, region_sim=score, building_blocks=blocks)
-        candidates.append((int(identity in dismissed) * 4 + overlap, pair))
+        pool.append((overlap, pair))
 
-    distant = [row for row in candidates if .15 <= row[1]["region_sim"] <= .58]
-    pool = distant or (candidates if len(groups) <= 8 else [])
     chosen, used = [], set()
     while pool and len(chosen) < count:
-        def rank(row):
-            penalty, pair = row
-            repeats = len(used.intersection(pair["region_pair"]))
-            return penalty + 0.25 * repeats, pair["region_sim"]
-
-        winner = min(pool, key=rank)
+        winner = min(pool, key=lambda row: _pair_rank(row, used))
         pool.remove(winner)
         chosen.append(winner[1])
         used.update(winner[1]["region_pair"])
@@ -138,14 +162,15 @@ def _validate(doc, pairs, count):
             continue
         if any(c in json.dumps(row) for c in "<>"):
             continue
-        if not all(isinstance(row[k], str) and row[k].strip() and len(row[k]) <= limit
+        if not all(isinstance(row[k], str) and row[k].strip() and row[k].isprintable() and len(row[k]) <= limit
                    for k, limit in (("title", 160), ("pitch", 800), ("gap", 500))):
             continue
         blocks = row["building_blocks"]
         if not isinstance(blocks, list) or len(blocks) != 2:
             continue
         if not all(isinstance(b, dict) and isinstance(b.get("repo"), str)
-                   and set(b) <= {"repo", "role"} and isinstance(b.get("role", ""), str) for b in blocks):
+                   and set(b) <= {"repo", "role"} and isinstance(b.get("role", ""), str)
+                   and b.get("role", "").isprintable() and len(b.get("role", "")) <= 160 for b in blocks):
             continue
         pair = allowed.pop(tuple(sorted(b["repo"] for b in blocks)), None)
         if pair:
@@ -173,8 +198,8 @@ def _live(pairs, settings, count, opener, environ):
     deadline = time.monotonic() + timeout
     try:
         request = urllib.request.Request(endpoint, data=json.dumps(payload).encode(), headers=headers)
-        with opener(request, timeout=timeout) as response:
-            if getattr(response, "status", 200) != 200:
+        with opener(request, timeout=max(0.1, deadline - time.monotonic())) as response:
+            if time.monotonic() >= deadline or getattr(response, "status", 200) != 200:
                 return []
             raw = _read_body(response, deadline)
         if len(raw) > 65536 or time.monotonic() >= deadline:

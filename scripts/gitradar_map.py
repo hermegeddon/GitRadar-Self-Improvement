@@ -24,7 +24,7 @@ import gitradar_sanity as sanity
 from gitradar_decompose import _NoRedirect, _http_host, _scrub_paths, _without_notes, is_loopback_url
 
 MAP_SCHEMA_VERSION = 1
-GROUPING_PACKAGES = ("numpy", "scipy", "scikit-learn", "umap-learn")
+GROUPING_PACKAGES = ("numpy", "scipy", "scikit-learn", "umap-learn", "numba>=0.61")
 LEVELS = (8, 16, 32, 64, 128, 256)
 NEIGHBOURS = 8
 KNN_POOL = 15
@@ -122,10 +122,7 @@ def _aliases(signals, aliases=None):
     return {key: _canonical(key, targets) for key in targets}
 
 
-def load_map_corpus(index_db_path, *, vectors_db_path=None, signals_map=None):
-    source = vectors_db_path or index_db_path
-    repos = _repos(source) if source != index_db_path else {}
-    repos.update(_repos(index_db_path))
+def _vectors(source, signals_map, *, hash_only=False):
     aliases = _aliases(signals_map)
     chosen = {}
     with closing(_open_db(source)) as db:
@@ -136,24 +133,43 @@ def load_map_corpus(index_db_path, *, vectors_db_path=None, signals_map=None):
             raise MapError("Invalid embedding dimension") from error
         total = 0
         for raw, blob in db.execute("SELECT key, vector FROM repo_vectors ORDER BY key"):
-            dim = _validate(blob, dim)
+            if hash_only:
+                if not isinstance(blob, bytes) or len(blob) < 8 or len(blob) % 4:
+                    raise MapError("Invalid vector size")
+                dim = dim or len(blob) // 4
+            else:
+                dim = _validate(blob, dim)
             total += 1
             key = raw.lower()
             target = aliases.get(key, key)
             if target not in chosen or target == key:
-                chosen[target] = (key, blob)
+                chosen[target] = (key, None if hash_only else blob, hashlib.sha256(blob).hexdigest())
 
-    items, blobs, hashes = [], [], []
-    for key, (original, blob) in sorted(chosen.items()):
+    hashes = [(key, chosen[key][2]) for key in sorted(chosen)]
+    identity = [meta.get("embed_model", ""), meta.get("embed_revision", ""), dim, hashes]
+    fingerprint = hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
+    return chosen, meta, dim, total, fingerprint
+
+
+def _fast_fingerprint(source, signals_map):
+    chosen, _, _, _, fingerprint = _vectors(source, signals_map, hash_only=True)
+    return fingerprint, len(chosen)
+
+
+def load_map_corpus(index_db_path, *, vectors_db_path=None, signals_map=None):
+    source = vectors_db_path or index_db_path
+    repos = _repos(source) if source != index_db_path else {}
+    repos.update(_repos(index_db_path))
+    chosen, meta, dim, total, fingerprint = _vectors(source, signals_map)
+
+    items, blobs = [], []
+    for key, (original, blob, _) in sorted(chosen.items()):
         row = repos.get(key) or repos.get(original, {})
         title = row.get("display_name") if key in repos else key
         items.append(dict(row, full_name=key, display_name=title or key,
                           description=row.get("description") or "", sources=_list(row.get("sources")),
                           library_pages=_list(row.get("library_pages"))))
         blobs.append(blob)
-        hashes.append((key, hashlib.sha256(blob).hexdigest()))
-    identity = [meta.get("embed_model", ""), meta.get("embed_revision", ""), dim, hashes]
-    fingerprint = hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
     return dict(items=items, blobs=blobs, dim=dim, meta=meta, fingerprint=fingerprint,
                 vectors_source=os.path.basename(source), collapsed_aliases=total - len(items))
 
@@ -163,12 +179,23 @@ def clean_label_text(name, description, topics):
         topics = " ".join(topics)
     text = html.unescape(f"{name.split('/')[-1]}\n{description}\n{topics or ''}").lower()
     text = re.sub(r"!\[[^\]]*\]\([^)]*\)|https?://\S+|<[^>]*>|\]\([^)]*\)", " ", text)
-    text = re.sub(r"\b(?:built|created|generated|written) (?:with|by) [^.,;\n]*", " ", text)
+    text = re.sub(r"\b(?:built|created|generated|written) (?:with|by) "
+                  r"(?:ai|claude|gpt-?\d*|chatgpt|llm|codex|cursor|copilot|gemini|anthropic|openai)\b",
+                  " ", text)
     return " ".join(word for word in re.findall(r"[^\W_]{2,}", text)
                     if word not in CATALOG_STOP_WORDS)
 
 
+def is_socket_endpoint(endpoint):
+    return endpoint.startswith("unix://") or (
+        endpoint.endswith(".sock") and (endpoint.startswith("/") or os.path.isabs(endpoint)))
+
+
 def _socket_embedder(path, model, timeout):
+    import socket
+
+    if not hasattr(socket, "AF_UNIX"):
+        raise MapError("Unix domain sockets are not supported on this platform")
     spec = importlib.util.spec_from_file_location("meaning", Path(__file__).with_name("gitradar-meaning.py"))
     meaning = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(meaning)
@@ -217,11 +244,11 @@ def _publish_vectors(path, repos, hashes, blobs, meta):
 
 
 def embed_offline_vectors(index_db_path, vectors_db_path, *, endpoint, model, api_key="", timeout=30,
-                          allow_remote=False, force=False, batch_size=32, opener=None, environ=None):
+                          allow_remote=False, force=False, batch_size=32, opener=None, revision=""):
     if not vectors_db_path or not index_db_path or Path(index_db_path).resolve() == Path(vectors_db_path).resolve():
         raise MapError("Choose a separate vector database to preserve the index")
     socket_path = endpoint.removeprefix("unix://")
-    socket = endpoint.startswith("unix://") or (os.path.isabs(endpoint) and endpoint.endswith(".sock"))
+    socket = is_socket_endpoint(endpoint)
     if not socket and not is_loopback_url(endpoint) and not (allow_remote is True and _http_host(endpoint)):
         raise MapError("Non-loopback embedding endpoint refused")
     if batch_size < 1:
@@ -242,7 +269,8 @@ def embed_offline_vectors(index_db_path, vectors_db_path, *, endpoint, model, ap
     dim = 0
     if not force and os.path.isfile(vectors_db_path):
         with closing(_open_db(vectors_db_path)) as db:
-            if _meta(db).get("embed_model") == model:
+            previous = _meta(db)
+            if previous.get("embed_model") == model and previous.get("embed_revision") == revision:
                 for key, digest, blob in db.execute("SELECT key, hash, vector FROM repo_hashes "
                                                     "JOIN repo_vectors USING(key)"):
                     if key in hashes and hashes[key] == digest:
@@ -268,7 +296,7 @@ def embed_offline_vectors(index_db_path, vectors_db_path, *, endpoint, model, ap
             dim = _validate(blob, dim)
             blobs[key] = blob
 
-    meta = dict(embed_model=model, embed_revision="", embed_dim=dim, embed_count=len(blobs), refreshed_at=_now())
+    meta = dict(embed_model=model, embed_revision=revision, embed_dim=dim, embed_count=len(blobs), refreshed_at=_now())
     _publish_vectors(vectors_db_path, repos, hashes, blobs, meta)
     return dict(meta, embedded=len(pending), reused=len(blobs) - len(pending))
 
@@ -301,6 +329,10 @@ def read_map_artifacts(map_dir):
         value = _read_json(Path(map_dir) / f"map-{name}.json")
         files[name] = value if isinstance(value, kind) else None
     return files
+
+
+def _floor4(value):
+    return math.trunc(float(value) * 10000) / 10000
 
 
 def _distances(vectors, threshold):
@@ -336,7 +368,7 @@ def _distances(vectors, threshold):
     condensed *= -2
     condensed += 2
     np.sqrt(condensed, out=condensed)
-    return condensed, indices, scores, [[i, j, round(s, 4)] for s, i, j in sorted(twins, reverse=True)]
+    return condensed, indices, scores, [[i, j, _floor4(s)] for s, i, j in sorted(twins, reverse=True)]
 
 
 def _layout(vectors, indices, scores, seed):
@@ -415,19 +447,33 @@ def _level(points, vectors, documents, ids, count):
     return level
 
 
+def _artifacts_match(map_dir, fingerprint, repo_count, twin_threshold):
+    folder = Path(map_dir)
+    meta = _read_json(folder / "map-meta.json")
+    if (not isinstance(meta, dict) or meta.get("schema_version") != MAP_SCHEMA_VERSION
+            or meta.get("fingerprint") != fingerprint or meta.get("twin_threshold") != twin_threshold
+            or meta.get("repo_count") != repo_count):
+        return False
+    groups = _read_json(folder / "map-groups.json")
+    if not isinstance(groups, list) or not groups or not all(
+            isinstance(level, dict) and level.get("groups") for level in groups):
+        return False
+    data = _read_json(folder / "map-data.json")
+    return isinstance(data, list) and len(data) == repo_count
+
+
 def build_landscape_map(index_db_path, map_dir, *, vectors_db_path=None, signals_map=None,
                         twin_threshold=DEFAULT_TWIN_THRESHOLD, skip_unchanged=False, seed=6):
+    if skip_unchanged:
+        fingerprint, repo_count = _fast_fingerprint(vectors_db_path or index_db_path, signals_map)
+        if repo_count >= 3 and _artifacts_match(map_dir, fingerprint, repo_count, twin_threshold):
+            return dict(skipped=True, fingerprint=fingerprint, repo_count=repo_count, map_dir=str(map_dir))
+
     corpus = load_map_corpus(index_db_path, vectors_db_path=vectors_db_path, signals_map=signals_map)
     items = corpus["items"]
     result = dict(fingerprint=corpus["fingerprint"], repo_count=len(items), map_dir=str(map_dir))
     if len(items) < 3:
         raise MapError("At least three repositories are required")
-    if skip_unchanged:
-        files = read_map_artifacts(map_dir)
-        meta = files["meta"] or {}
-        if (meta.get("fingerprint") == result["fingerprint"] and meta.get("twin_threshold") == twin_threshold
-                and files["data"] is not None and files["groups"] is not None):
-            return dict(result, skipped=True)
     if not grouping_packages_available():
         raise MissingPackages("Map builds need " + ", ".join(GROUPING_PACKAGES))
 
@@ -443,11 +489,11 @@ def build_landscape_map(index_db_path, map_dir, *, vectors_db_path=None, signals
     xy = _layout(vectors, indices, scores, seed)
     points, documents = [], []
     for i, item in enumerate(items):
-        neighbors = [[int(j), round(float(s), 4)] for j, s in zip(indices[i, :NEIGHBOURS], scores[i])]
+        neighbors = [[int(j), _floor4(s)] for j, s in zip(indices[i, :NEIGHBOURS], scores[i])]
         points.append(dict(n=item["full_name"], t=item["display_name"], s=item["description"][:240],
                            x=xy[i][0], y=xy[i][1], g=[], nb=neighbors, src=item["sources"]))
         documents.append(clean_label_text(item["full_name"], item["description"], item.get("topics")))
-    counts = [level for level in LEVELS if level < len(items)] or [min(8, len(items) - 1)]
+    counts = [level for level in LEVELS if 2 <= level <= len(items)] or [2]
     levels = [_level(points, vectors, documents, fcluster(tree, count, criterion="maxclust") - 1, count)
               for count in counts]
     meta = dict(corpus["meta"], schema_version=MAP_SCHEMA_VERSION, generated_at=_now(),
@@ -552,7 +598,7 @@ def compute_shelves(map_data, *, marks, signals_map=None, library_repos=None, co
         if evidence.signal(name).get("lineage_kind") == sanity.QUARANTINE:
             quarantined.add(name)
         if any(evidence.marks.get(key, {}).get(axis) for key in evidence.identities(name)
-               for axis in ("verdict", "want", "tried", "known")):
+               for axis in ("verdict", "want", "tried", "known", "deferral")):
             known.add(name)
         if not sanity.is_eligible_positive(name, evidence=evidence):
             continue
@@ -560,22 +606,28 @@ def compute_shelves(map_data, *, marks, signals_map=None, library_repos=None, co
         if evidence.marks.get(evidence.match(name), {}).get("verdict") == "useful":
             useful.add(name)
 
-    candidates = []
-    for i, name in enumerate(names):
-        if name not in eligible or name in library or name in known:
+    edges = ((min(i, j), max(i, j), s) for i in range(len(points)) for j, s in _edges(points, i))
+    twins = (files.get("meta") or {}).get("twins", [])
+    candidates = {}
+    close_pairs = []
+    unmarked = eligible - library - known
+    for i, j, score in chain(edges, twins):
+        if not 0 <= i < j < len(names):
             continue
-        best = max(((s, names[j]) for j, s in _edges(points, i) if s >= .75 and names[j] in useful),
-                   default=None)
-        if best:
-            candidates.append((best[0], name, best[1]))
+        if score >= twin_threshold:
+            close_pairs.append((i, j, score))
+        if score < .75:
+            continue
+        for name, anchor in ((names[i], names[j]), (names[j], names[i])):
+            if name in unmarked and anchor in useful:
+                candidates[name] = max(candidates.get(name, ()), (score, name, anchor))
+
     beside = []
     counts = Counter()
-    selected = set()
-    for score, name, anchor in sorted(candidates, reverse=True):
-        if counts[anchor] < 2 and name not in selected:
+    for score, name, anchor in sorted(candidates.values(), reverse=True):
+        if counts[anchor] < 2:
             beside.append(dict(repo=name, anchor=anchor, sim=score))
             counts[anchor] += 1
-            selected.add(name)
         if len(beside) == 24:
             break
 
@@ -588,10 +640,7 @@ def compute_shelves(map_data, *, marks, signals_map=None, library_repos=None, co
             compared.update(combinations(sorted(map(canonical, pair)), 2))
 
     pairs = {}
-    edges = ((min(i, j), max(i, j), s) for i in range(len(points)) for j, s in _edges(points, i))
-    for i, j, score in chain(edges, (files.get("meta") or {}).get("twins", [])):
-        if score < twin_threshold or not 0 <= i < j < len(names):
-            continue
+    for i, j, score in close_pairs:
         a, b = names[i], names[j]
         if a == b or a in quarantined or b in quarantined:
             continue
