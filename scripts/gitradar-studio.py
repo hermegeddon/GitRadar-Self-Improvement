@@ -24,6 +24,7 @@ import io
 import html
 import importlib.util
 import json
+import math
 import os
 import re
 import secrets
@@ -516,6 +517,137 @@ def page_updated(head):
     return m.group(1) if m else ""
 
 
+def _map_number(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def _map_strings(values):
+    return isinstance(values, list) and all(isinstance(value, str) for value in values)
+
+
+def _map_groups(levels):
+    indexed = []
+    for level in levels:
+        if (not isinstance(level, dict) or type(level.get("count")) is not int
+                or not isinstance(level.get("groups"), list) or not level["groups"]):
+            return None
+        groups = {}
+        for group in level["groups"]:
+            if (not isinstance(group, dict) or type(group.get("id")) is not int
+                    or group["id"] < 0 or group["id"] in groups
+                    or not isinstance(group.get("medoid"), str)
+                    or not _map_strings(group.get("anchors")) or not _map_strings(group.get("words"))):
+                return None
+            group["members"] = []
+            groups[group["id"]] = group
+        indexed.append(groups)
+    return indexed
+
+
+def _map_edges(edges, size, endpoints):
+    if not isinstance(edges, list):
+        return False
+    for edge in edges:
+        if not isinstance(edge, list) or len(edge) != endpoints + 1 or not _map_number(edge[-1]):
+            return False
+        if any(type(i) is not int or not 0 <= i < size for i in edge[:-1]):
+            return False
+    return True
+
+
+def _index_map(files):
+    points, levels, meta = files["data"], files["groups"], files["meta"]
+    if not points or not levels or meta is None or not _map_edges(meta.get("twins", []), len(points), 2):
+        return None
+    if "twin_threshold" in meta and not _map_number(meta["twin_threshold"]):
+        return None
+    groups = _map_groups(levels)
+    if not groups:
+        return None
+    for point in points:
+        if (not isinstance(point, dict) or not isinstance(point.get("n"), str)
+                or not _map_number(point.get("x")) or not _map_number(point.get("y"))
+                or not isinstance(point.get("g"), list) or len(point["g"]) != len(groups)
+                or not _map_edges(point.get("nb"), len(points), 1)):
+            return None
+        for level, ident in zip(groups, point["g"]):
+            if type(ident) is not int or ident not in level:
+                return None
+            level[ident]["members"].append(point["n"])
+
+    names = [p["n"].lower() for p in points]
+    edges = {name: sorted(((names[i], sim) for i, sim in p["nb"]), key=lambda row: -row[1])
+             for name, p in zip(names, points)}
+    return dict(data=points, groups=levels, meta=meta, edges=edges)
+
+
+class MapCache:
+    """Cache the immutable graph. Names, signals and proposals have independent lifetimes."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.key = self.value = None
+
+    @staticmethod
+    def _key(folder):
+        stats = [os.stat(os.path.join(folder, f"map-{part}.json")) for part in ("data", "groups", "meta")]
+        return folder, tuple((s.st_mtime_ns, s.st_size) for s in stats)
+
+    def get(self, folder):
+        with self.lock:
+            try:
+                key = self._key(folder)
+                if key != self.key:
+                    value = _index_map(landscape.read_map_artifacts(folder))
+                    # A rebuild can replace the files separately while they are being read.
+                    if key != self._key(folder):
+                        return None
+                    self.key, self.value = key, value
+                return self.value
+            except (OSError, RecursionError, OverflowError):
+                return None
+
+
+def _map_neighbors(files, keys, signals):
+    # Resolve renames and quarantine against today's signals, even on a cache hit.
+    aliases = landscape._aliases(signals)
+    edges = files["edges"]
+    moved = {target: edges[old] for old, target in aliases.items() if old in edges}
+    rejected = set()
+    quarantine = [key for key, row in signals.items() if row.get("lineage_kind") == sanity.QUARANTINE]
+    if quarantine:
+        evidence = sanity.make_evidence({}, signals, aliases)
+        for key in quarantine:
+            rejected.update(aliases.get(name, name) for name in evidence.identities(key))
+    result = {}
+    for name in keys:
+        key = name.lower()
+        target = aliases.get(key, key)
+        if target in rejected:
+            continue
+        seen, rows = {target}, []
+        for other, sim in edges.get(target, moved.get(target, ())):
+            canonical = aliases.get(other, other)
+            if canonical in seen or canonical in rejected:
+                continue
+            seen.add(canonical)
+            rows.append(dict(name=canonical, sim=sim))
+            if len(rows) == 3:
+                break
+        if rows:
+            result[key] = rows
+    return result
+
+
+def _matched_levels(files, names, aliases):
+    levels = landscape.match_custom_region_names(files["groups"] or [], names, aliases=aliases)
+    # Members are needed for matching only. The browser already has point assignments.
+    for level in levels:
+        for group in level["groups"]:
+            group.pop("members", None)
+    return without_notes(levels)
+
+
 class LibraryCache:
     """The library pages, re-read only when the folder changes (15,000 pages take seconds)."""
 
@@ -923,6 +1055,30 @@ def _upsert(records, fields, ident, prefix, matches, limit, *, restore=False, cr
     return record
 
 
+def _dream_ideas(ideas, state, aliases):
+    evidence = state.get("evidence")
+    studio = state.get("studio")
+    saved = studio.get("ideas") if isinstance(studio, dict) else None
+    prior = []
+    for idea in ideas:
+        key = idea["id"]
+        checked = evidence.get(key) if isinstance(evidence, dict) else None
+        local = saved.get(key) if isinstance(saved, dict) else None
+        added = local.get("added") if isinstance(local, dict) else None
+        repos = set()
+        for rows in (checked, added):
+            if not isinstance(rows, list):
+                continue
+            for row in rows:
+                if not isinstance(row, dict) or row.get("kind") != "repo":
+                    continue
+                name = row.get("name")
+                if isinstance(name, str) and REPO_NAME.fullmatch(name):
+                    repos.add(aliases.get(name.lower(), name.lower()))
+        prior.append(dict(title=idea["title"], pitch=idea.get("pitch") or "", repos=sorted(repos)))
+    return prior
+
+
 def _bounded_map_summary(summary):
     # Keep the most recent finds inline. The full graph remains available on demand.
     def size(value):
@@ -962,6 +1118,7 @@ class Studio:
         self.score_path = self.settings.get("studio.score_path")
         self.today = today
         self.library = LibraryCache()
+        self.map_cache = MapCache()
         self.state_lock = threading.Lock()
 
     # -- reading
@@ -1111,7 +1268,7 @@ class Studio:
                 "verdictMeta": self.radar.resolve_all_verdict_meta(outcomes),
                 "deferredSignals": {key: display.fields(key) for key in sorted(watched)},
                 "actions": actions, "comparisons": comparisons,
-                "mapSummary": self.map_summary(finds, library["pages"], marks, comparisons, display, state),
+                "mapSummary": self.map_summary(finds, library["pages"], marks, display, state),
                 "renamedAliases": aliases,
                 "hideWords": list(settings.get("studio.hide_words") or []),
                 "editable": {"radar": bool(self.settings.get("studio.radar_settings_path")) and self.radar_settings() is not None,
@@ -1122,47 +1279,56 @@ class Studio:
 
     def _map_files(self):
         folder = landscape.resolve_map_dir(self.settings, self.data_dir)
-        return landscape.read_map_artifacts(folder)
+        graph = self.map_cache.get(folder) or dict(data=None, groups=None, meta=None, edges={})
+        try:
+            dreams = dreaming.read_dreams(folder)
+        except RecursionError:
+            dreams = None
+        return dict(graph, dreams=dreams)
 
-    def map_summary(self, finds, pages, marks, comparisons, display, state):
+    def map_neighbors(self, target):
+        if not REPO_NAME.fullmatch(target):
+            return dict(target=target, neighbors=[])
+        folder = landscape.resolve_map_dir(self.settings, self.data_dir)
+        files = self.map_cache.get(folder)
+        if files is None:
+            return dict(target=target, neighbors=[])
+        display = DisplayData(self.radar_settings() or self.settings, self.data_dir)
+        rows = _map_neighbors(files, [target], display.signals)
+        return dict(target=target, neighbors=rows.get(target.lower(), []))
+
+    def map_summary(self, finds, pages, marks, display, state):
         files = self._map_files()
         threshold = self.settings.get("map.twin_threshold", .9)
         summary = dict(available=False, repoCount=0, levels=[], twinThreshold=threshold, neighbors={},
                        shelves=dict(beside_useful=[], near_twins=[]), regionNames=state.get("map_region_names", []),
                        dreams=without_notes(files["dreams"]), dismissedDreamIds=state.get("dismissed_dreams", []),
                        dreamingReady=bool(self.settings.get("dreaming.enabled")) or Agent(self.settings).status()["ready"])
-        if files["data"] and files["groups"] and files["meta"]:
+        if files["data"]:
             meta = files["meta"]
             aliases = alias_map(display.signals)
             library = [page["repo"] for page in pages if page.get("repo")]
             keys = dict.fromkeys(row["full_name"].lower() for day in finds.values() for row in day)
             keys.update(dict.fromkeys(library + list(marks)))
             keys.update(dict.fromkeys(aliases[key] for key in list(keys) if key in aliases))
-            neighbors = landscape.top_neighbors_for(keys, files["data"], signals_map=display.signals,
-                                                      aliases=aliases, limit=3)
-            shelves = landscape.compute_shelves(files, marks=marks, signals_map=display.signals,
-                                                library_repos=library, comparisons=comparisons,
-                                                twin_threshold=threshold, aliases=aliases)
-            shelves["near_twins"] = shelves["near_twins"][:40]
+            neighbors = _map_neighbors(files, keys, display.signals)
             summary.update(available=True, repoCount=len(files["data"]), generatedAt=meta.get("generated_at"),
                            embedModel=meta.get("embed_model"), embedDim=meta.get("embed_dim"),
                            levels=[level["count"] for level in files["groups"]],
-                           twinThreshold=meta.get("twin_threshold", threshold), shelves=shelves,
-                           neighbors={key: [dict(name=n["name"], sim=n["sim"]) for n in rows]
-                                      for key, rows in neighbors.items() if rows})
+                           twinThreshold=meta.get("twin_threshold", threshold), neighbors=neighbors)
         return _bounded_map_summary(summary)
 
     def landscape_data(self):
         files = self._map_files()
         meta = files["meta"]
-        if not (files["data"] and files["groups"] and meta):
+        if not files["data"]:
             raise StudioError(404, "the landscape map has not been built yet")
         state = self.state()
         names = state.get("map_region_names", [])
         settings = self.radar_settings() or self.settings
         display = DisplayData(settings, self.data_dir)
         aliases = alias_map(display.signals)
-        levels = landscape.match_custom_region_names(files["groups"], names, aliases=aliases)
+        levels = _matched_levels(files, names, aliases)
         today, finds, _ = self._finds(settings, display)
         found = {row["full_name"].lower(): row for day in reversed(finds.values()) for row in day}
         library = self.library.get(self.library_dir, [r["full_name"] for r in finds[today]])
@@ -1194,7 +1360,7 @@ class Studio:
                           quarantined=signal.get("lineage_kind") == sanity.QUARANTINE,
                           archived=signal.get("is_archived") == 1, onRadar=canonical in found)
             points.append(public)
-        return dict(meta=without_notes(meta), points=points, levels=without_notes(levels),
+        return dict(meta=without_notes(meta), points=points, levels=levels,
                     twins=meta.get("twins", []), dreams=without_notes(files["dreams"]), regionNames=names,
                     dismissedDreamIds=state.get("dismissed_dreams", []),
                     twinThreshold=meta.get("twin_threshold", self.settings.get("map.twin_threshold", .9)))
@@ -1221,12 +1387,13 @@ class Studio:
             self._write_state(state)
         files = self._map_files()
         display = DisplayData(self.radar_settings() or self.settings, self.data_dir)
-        levels = landscape.match_custom_region_names(files["groups"] or [], rows, aliases=alias_map(display.signals))
-        return dict(region=record, regionNames=rows, levels=without_notes(levels))
+        levels = _matched_levels(files, rows, alias_map(display.signals))
+        return dict(region=record, regionNames=rows, levels=levels,
+                    generatedAt=(files["meta"] or {}).get("generated_at"))
 
     def dream(self, body):
         files = self._map_files()
-        if not files["data"] or not files["groups"]:
+        if not files["data"]:
             raise StudioError(404, "the landscape map has not been built yet")
         count = body.get("count", self.settings.get("dreaming.count", 4))
         deterministic = body.get("deterministic", False)
@@ -1234,19 +1401,24 @@ class Studio:
             raise StudioError(400, "use count 1 to 8 and a boolean deterministic flag")
         display = DisplayData(self.radar_settings() or self.settings, self.data_dir)
         library = self.library.get(self.library_dir, [])
+        state = self.state()
+        ideas = _dream_ideas(read_ideas(self.ideas_dir), state, alias_map(display.signals))
         doc = dreaming.generate_dream_proposals(
             files["data"], files["groups"], marks=self.marks(), signals_map=display.signals,
             installs=display.installs, library_pages=list(library.get("by_repo", {})),
-            existing_ideas=read_ideas(self.ideas_dir), dismissed_ids=self.state().get("dismissed_dreams", []),
+            existing_ideas=ideas, dismissed_ids=state.get("dismissed_dreams", []),
             settings=self.settings, count=count, deterministic=deterministic)
         dreaming.write_dreams(landscape.resolve_map_dir(self.settings, self.data_dir), doc)
         return {"dreams": doc}
 
     def dismiss_dream(self, body):
         ident = _record_id(body)
-        dismissed = body.get("dismissed", True)
-        if not ident or not isinstance(dismissed, bool):
-            raise StudioError(400, "provide a dream id and a boolean dismissed flag")
+        restore = body.get("restore", False)
+        dismissed = body.get("dismissed", not restore)
+        if not ident or not isinstance(dismissed, bool) or not isinstance(restore, bool):
+            raise StudioError(400, "provide a dream id and boolean dismissal flags")
+        if "restore" in body and dismissed == restore:
+            raise StudioError(400, "restore and dismissed must be opposites")
         with self.state_lock:
             state = self.load_state_strict()
             ids = dict.fromkeys(state.get("dismissed_dreams", []))
@@ -2209,6 +2381,9 @@ class Handler(BaseHTTPRequestHandler):
                     raise StudioError(403, "this read did not come from the studio page")
                 if path == "/api/data":
                     return self._json(200, self.studio.data())
+                if path == "/api/map/neighbors":
+                    target = parse_qs(urlsplit(self.path).query).get("target", [""])[0]
+                    return self._json(200, self.studio.map_neighbors(target))
                 if path == "/api/map":
                     return self._json(200, self.studio.landscape_data())
                 if path == "/api/state":

@@ -1,8 +1,8 @@
 /* Landscape coordinates live in map space. Only the projection changes during a gesture. */
 const LANDSCAPE = {
-  points: null, levels: [], twins: [], indexByKey: new Map(), bySlug: new Map(),
+  points: null, levels: [], twins: [], indexByKey: new Map(), neighborCache: new Map(), bySlug: new Map(),
   level: 0, links: 0, scope: 'all', color: 'region', quarantine: false, isolated: null,
-  zoom: 1, x: .5, y: .5, selectedRepo: '', highlight: null, threshold: .90, hideCompared: true,
+  zoom: 1, x: .5, y: .5, selectedRepo: '', highlight: null, threshold: D.mapSummary?.twinThreshold ?? .90, hideCompared: true,
   dismissedDreamIds: D.mapSummary?.dismissedDreamIds || [], dreams: D.mapSummary?.dreams,
 };
 const LAND_LINKS = [0, .97, .95, .93, .90, .87, .85];
@@ -67,7 +67,7 @@ function meaningNeighbors(name, limit = 3) {
   const key = canonicalMarkKey(repoBaseKey(name)), p = landscapePoint(key);
   if (p?.quarantined || isQuarantined(repo(key) || {})) return [];
   const rows = p ? (p.nb || []).map(([i, sim]) => ({name: LANDSCAPE.points[i]?.canonical, sim}))
-    : D.mapSummary?.neighbors?.[key] || [];
+    : D.mapSummary?.neighbors?.[key] || LANDSCAPE.neighborCache.get(key) || [];
   const seen = new Set([key, p?.canonical]);
   return rows.filter(row => {
     if (!row.name || seen.has(row.name) || landscapePoint(row.name)?.quarantined || isQuarantined(repo(row.name) || {})) return false;
@@ -79,15 +79,28 @@ function landscapeHref(name) { return '#/map?sel=' + encodeURIComponent(name); }
 function landscapeCompare(a, b) {
   return `<button class="btn sm" data-act="land-compare" data-a="${attr(a)}" data-b="${attr(b)}">Compare</button>`;
 }
-ACT['land-compare'] = async el => {
+ACT['land-compare'] = el => {
   const {a, b} = el.dataset;
-  if (!compareRecord(a) || !compareRecord(b)) await ensureLandscape();
-  openCompare([a, b]);
+  openCompare([a, b], null, {allowStubs: !compareRecord(a) || !compareRecord(b)});
 };
+
+async function fetchMeaningNeighbors(key) {
+  const cache = LANDSCAPE.neighborCache;
+  if (cache.has(key)) return;
+  cache.set(key, []);
+  try {
+    const result = await api('GET', '/api/map/neighbors?target=' + encodeURIComponent(key));
+    cache.set(key, result.neighbors);
+    if (['today', 'library'].includes(ROUTE.place)) render();
+  } catch {
+    cache.delete(key);
+  }
+}
+
 function closestMeaningSection(name, limit = 3) {
   const rows = meaningNeighbors(name, limit);
   if (!rows.length) {
-    if (D.mapSummary?.neighborsDeferred && !LANDSCAPE.points && !LANDSCAPE.error) ensureLandscape();
+    if (D.mapSummary?.neighborsDeferred && !LANDSCAPE.points) fetchMeaningNeighbors(canonicalMarkKey(repoBaseKey(name)));
     return '';
   }
   return `<section class="section closest-meaning"><h2>Closest by meaning</h2>
@@ -182,6 +195,16 @@ function landscapeColor(p, mark) {
   if (mark.known) return 3;
   return mark.deferral ? 4 : 12;
 }
+function inLandscapeScope(p, mark) {
+  const l = LANDSCAPE;
+  if (p.quarantined && !l.quarantine) return false;
+  if (l.isolated != null && l.isolated !== p.g[l.level]) return false;
+  if (l.scope === 'radar') return p.onRadar || p.inLib || p.src?.some(s => ['radar_lists', 'radar_state', 'library'].includes(s));
+  if (l.scope === 'useful') return p.inLib || p.src?.includes('library') || mark.verdict === 'useful';
+  if (l.scope === 'unmarked') return !landscapeKnown(mark);
+  return true;
+}
+
 function landscapeBuckets() {
   const l = LANDSCAPE;
   l.buckets = LAND_COLORS.map(() => []);
@@ -191,10 +214,7 @@ function landscapeBuckets() {
     if (p.quarantined && !l.quarantine) return;
     const group = p.g[l.level], mark = marksOf(p.canonical);
     if (mark.verdict === 'useful') l.usefulCounts.set(group, (l.usefulCounts.get(group) || 0) + 1);
-    if (l.isolated != null && l.isolated !== group) return;
-    if (l.scope === 'radar' && !(p.onRadar || p.inLib || p.src?.some(s => ['radar_lists', 'radar_state', 'library'].includes(s)))) return;
-    if (l.scope === 'useful' && !p.inLib && !p.src?.includes('library') && mark.verdict !== 'useful') return;
-    if (l.scope === 'unmarked' && landscapeKnown(mark)) return;
+    if (!inLandscapeScope(p, mark)) return;
     l.buckets[landscapeColor(p, mark)].push(i);
   });
 }
@@ -335,7 +355,10 @@ function bindLandscapeCanvas(canvas) {
       const dist = (l.coords[i * 2] - e.offsetX) ** 2 + (l.coords[i * 2 + 1] - e.offsetY) ** 2;
       if (dist < best) { best = dist; point = l.points[i]; }
     }
-    if (point) selectLandscape(point);
+    if (point) {
+      l.selectedRepo = point.canonical;
+      go(landscapeHref(point.canonical));
+    }
   };
   l.observer?.disconnect();
   l.observer = new ResizeObserver(draw);
@@ -352,10 +375,10 @@ function landscapeControls() {
   const legend = LAND_MODES[l.color];
   return `<div class="land-controls">
     <div class="actions">${segment('scope', 'Scope', {all: 'All indexed', radar: 'On radar & library', useful: 'Library & Useful', unmarked: 'Unmarked'})}
-      <label><input type="checkbox" data-change="land-quarantine" ${l.quarantine ? 'checked' : ''}> Include quarantined</label></div>
+      <label><input type="checkbox" id="land-quarantine" data-change="land-quarantine" ${l.quarantine ? 'checked' : ''}> Include quarantined</label></div>
     <div class="actions">${segment('color', 'Color mode', {region: 'Region', verdict: 'Verdict & marks', score: 'Score / kind', vitality: 'Vitality'})}
-      <label>Ward regions · ${n(l.levels[l.level].count)}<input type="range" data-change="land-level" min="0" max="${l.levels.length - 1}" value="${l.level}"></label>
-      <label>Similarity links · ${l.links ? LAND_LINKS[l.links].toFixed(2) : 'off'}<input type="range" data-change="land-links" min="0" max="6" value="${l.links}"></label></div>
+      <label>Ward regions · ${n(l.levels[l.level].count)}<input type="range" id="land-level" data-change="land-level" min="0" max="${l.levels.length - 1}" value="${l.level}"></label>
+      <label>Similarity links · ${l.links ? LAND_LINKS[l.links].toFixed(2) : 'off'}<input type="range" id="land-links" data-change="land-links" min="0" max="6" value="${l.links}"></label></div>
     <div class="actions"><form data-submit="land-search" class="actions"><input class="input" type="search" required aria-label="Jump to repo" placeholder="Repo name or description"><button class="btn sm">Jump</button></form>
       ${['in', 'out', 'reset'].map((v, i) => `<button class="btn sm" data-act="land-zoom" data-zoom="${v}">${['+', '−', 'Reset'][i]}</button>`).join('')}
       <span class="small muted">Drag to pan · Scroll to zoom</span>
@@ -405,8 +428,11 @@ async function loadLandscapePage(name) {
 }
 ACT['land-library'] = el => loadLandscapePage(el.dataset.name)
   .then(slug => go('#/library/page/' + encodeURIComponent(slug))).catch(e => toast(e.message, null));
-ACT['land-merge'] = el => Promise.all([el.dataset.a, el.dataset.b].map(loadLandscapePage))
-  .then(([a, b]) => openMerge(a, b)).catch(e => toast(e.message, null));
+function landscapeRepoLink(name) {
+  return liveLandscapeSlug(landscapePoint(name))
+    ? `<button class="btn sm ghost" data-act="land-library" data-name="${attr(name)}">Open ${esc(name)}</button>`
+    : `<a class="btn sm ghost" href="${repoHref(name)}">Open ${esc(name)}</a>`;
+}
 
 function selectLandscape(point) {
   if (point.quarantined && !LANDSCAPE.quarantine) return toast('Include quarantined repos to show this point.', null);
@@ -437,9 +463,16 @@ function landscapeUndo(label, revert) {
 }
 async function writeLandscapeRegion(body) {
   const result = await api('POST', '/api/map/regions', body);
-  LANDSCAPE.regionNames = result.regionNames;
-  LANDSCAPE.levels = result.levels;
-  render();
+  const l = LANDSCAPE;
+  l.regionNames = result.regionNames;
+  if (l.points && result.generatedAt && result.generatedAt !== l.meta?.generated_at) {
+    Object.assign(l, {points: null, level: 0, isolated: null, highlight: null});
+    l.neighborCache.clear();
+    await ensureLandscape();
+  } else if (result.levels.length) {
+    l.levels = result.levels;
+    render();
+  }
   return result.region;
 }
 function openRegionRenameModal(group) {
@@ -474,20 +507,27 @@ function landscapeBesideShelf() {
 }
 function landscapeTwinsShelf() {
   const l = LANDSCAPE;
-  return `<div class="actions land-wide"><label>Minimum similarity <select class="input" data-change="land-threshold">
-    ${[.90, .93, .95].map(v => `<option ${v === l.threshold ? 'selected' : ''}>${v.toFixed(2)}</option>`).join('')}</select></label>
-    <label><input type="checkbox" data-change="land-hide" ${l.hideCompared ? 'checked' : ''}> Hide already compared</label></div>
-    ${nearTwins().map(({a, b, kind, sim}) => {
-      const left = liveLandscapeSlug(landscapePoint(a)), right = liveLandscapeSlug(landscapePoint(b));
-      return `<article class="land-card"><strong>${esc(a)} · ${esc(b)}</strong>
+  const thresholds = [...new Set([.90, .93, .95, D.mapSummary?.twinThreshold ?? .90])].filter(Number.isFinite).sort((a, b) => a - b);
+  return `<div class="actions land-wide"><label>Minimum similarity <select class="input" id="land-threshold" data-change="land-threshold">
+    ${thresholds.map(v => `<option value="${v}" ${v === l.threshold ? 'selected' : ''}>${Number.isInteger(v * 100) ? v.toFixed(2) : v}</option>`).join('')}</select></label>
+    <label><input type="checkbox" id="land-hide" data-change="land-hide" ${l.hideCompared ? 'checked' : ''}> Hide already compared</label></div>
+    ${nearTwins().map(({a, b, kind, sim}) => `<article class="land-card"><strong>${esc(a)} · ${esc(b)}</strong>
         <p>${sim.toFixed(3)} <span class="chip">${esc(kind.replaceAll('_', ' '))}</span></p>
         <div class="actions">${landscapeCompare(a, b)}
-          ${left && right && left !== right ? `<button class="btn sm" data-act="land-merge" data-a="${attr(a)}" data-b="${attr(b)}">Merge pages</button>` : ''}
-          <a class="btn sm ghost" href="${landscapeHref(a)}">Show on map</a></div></article>`;
-    }).join('') || '<p class="muted">No pairs match these filters.</p>'}`;
+          ${landscapeRepoLink(a)}${landscapeRepoLink(b)}
+          <a class="btn sm ghost" href="${landscapeHref(a)}">Show on map</a></div></article>`).join('') || '<p class="muted">No pairs match these filters.</p>'}`;
 }
 CHG['land-threshold'] = el => { LANDSCAPE.threshold = Number(el.value); render(); };
 CHG['land-hide'] = el => { LANDSCAPE.hideCompared = el.checked; render(); };
+
+function landscapeIdeaBadge(dream) {
+  const pair = dream.building_blocks.map(b => canonicalCompareKey(b.repo));
+  const match = D.ideas.find(idea => {
+    const repos = new Set(ideaEvidence(idea).filter(row => row.kind === 'repo').map(evidenceKey));
+    return pair.every(repo => repos.has(repo));
+  });
+  return match ? `<a class="chip" href="#/ideas/${encodeURIComponent(match.id)}/evidence">In Ideas · ${esc(match.title)}</a>` : '';
+}
 
 function landscapeDreamShelf() {
   const l = LANDSCAPE;
@@ -495,7 +535,7 @@ function landscapeDreamShelf() {
     <span class="muted">${l.running ? 'Looking for connections…' : 'Pairs trusted repos from different regions. Deterministic fallback is always available.'}</span></div>
     ${visibleDreams().map(d => `<article class="land-card land-dream">
       <span class="chip">${d.provenance === 'llm_derived' ? 'Model-derived' : 'Deterministic'}</span>
-      <h2>${esc(d.title)}</h2><p>${esc(d.pitch)}</p><p class="ink2">${esc(d.gap)}</p>
+      ${landscapeIdeaBadge(d)}<h2>${esc(d.title)}</h2><p>${esc(d.pitch)}</p><p class="ink2">${esc(d.gap)}</p>
       <div class="actions">${d.region_labels.map(t => `<span class="chip">${esc(t)}</span>`).join('')}</div>
       ${d.building_blocks.map(b => `<div class="land-block"><a href="${landscapeHref(b.repo)}">${esc(b.repo)}</a> ${esc(b.role || b.desc)}</div>`).join('')}
       <div class="actions"><button class="btn sm" data-act="land-highlight" data-id="${attr(d.id)}">Highlight on map</button>
@@ -505,11 +545,16 @@ function landscapeDreamShelf() {
 }
 ACT['land-dream'] = async () => {
   const l = LANDSCAPE;
+  const ids = doc => (doc?.proposals || []).map(p => p.id).sort().join('|');
+  const previous = ids(l.dreams);
   l.running = true;
   render();
   try {
     l.dreams = (await api('POST', '/api/map/dream', {})).dreams;
     l.highlight = null;
+    toast(previous === ids(l.dreams)
+      ? 'All current combinations are already shown. Dismiss one or add more Useful repos.'
+      : 'Updated proposals', null);
   } catch (e) { toast(e.message, null); }
   finally { l.running = false; render(); }
 };
@@ -534,12 +579,27 @@ ACT['land-dismiss'] = el => {
   dismissLandscapeDream(id, true).then(() => landscapeUndo('Dismissed proposal', () => dismissLandscapeDream(id, false)))
     .catch(e => toast(e.message, null));
 };
-ACT['land-promote'] = async el => {
-  const d = visibleDreams().find(d => d.id === el.dataset.id);
-  if (!d) return;
+ACT['land-promote'] = el => {
+  const proposal = visibleDreams().find(d => d.id === el.dataset.id);
+  if (!proposal) return;
+  const draft = {title: proposal.title.slice(0, 80), pitch: proposal.pitch.slice(0, 600), problem: proposal.gap.slice(0, 1200)};
+  return promoteLandscapeDream(proposal, draft, el);
+};
+
+function openPromoteDreamModal(proposal, draft) {
+  openNewIdea(draft.pitch, edited => promoteLandscapeDream(proposal, edited, $('[data-act=idea-create]')));
+  $('#ni-title').value = draft.title;
+  $('#ni-problem').value = draft.problem;
+  $('#ni-title').select();
+  toast('That idea name is taken. Choose another name to keep these building blocks.', null);
+}
+
+async function promoteLandscapeDream(d, draft, el) {
+  if (el.disabled) return;
   el.disabled = true;
   try {
-    const rec = await api('POST', '/api/idea', {title: d.title.slice(0, 80), pitch: d.pitch.slice(0, 600), problem: d.gap.slice(0, 1200)});
+    const rec = await api('POST', '/api/idea', draft);
+    if (LAYER.modal?.el.contains(el)) closeModal(true);
     D.ideas.push(rec);
     S.ideaOrder.push(rec.id);
     ideaState(rec.id).added = d.building_blocks.filter(trustedLandscapeBlock).map(b => ({
@@ -557,8 +617,13 @@ ACT['land-promote'] = async el => {
       else render();
     });
     go('#/ideas/' + rec.id + '/evidence');
-  } catch (e) { el.disabled = false; toast(e.message, null); }
-};
+  } catch (e) {
+    el.disabled = false;
+    if (e.status === 409 && e.message.includes('already exists')) openPromoteDreamModal(d, draft);
+    else toast(e.message, null);
+  }
+}
+
 function landscapeShelves(shelf) {
   const views = {beside: landscapeBesideShelf, twins: landscapeTwinsShelf, dreams: landscapeDreamShelf};
   return `<section class="land-shelves"><nav class="actions">${Object.entries(LAND_SHELVES).map(([id, label]) =>
@@ -575,12 +640,12 @@ VIEWS.map = {
       <code>python3 scripts/gitradar-map.py build --settings config/settings.json</code></section></div>`;
     if (l.error) return `<div class="page"><p>${esc(l.error)}</p><button class="btn" data-act="land-retry">Retry</button></div>`;
     const shelf = Object.hasOwn(LAND_SHELVES, route.q.get('shelf')) ? route.q.get('shelf') : 'beside';
-    if (!l.points) return `<div class="page"><p>Loading landscape…</p>${shelf === 'beside' ? landscapeShelves(shelf) : ''}</div>`;
+    if (!l.points) return '<div class="page"><p>Loading landscape…</p></div>';
     const p = landscapePoint(route.q.get('sel'));
     const selected = p && (!p.quarantined || l.quarantine) ? p : null;
     if (l.highlight && !visibleDreams().some(d => d.id === l.highlight.id)) l.highlight = null;
     l.focusSelection = selected && selected.canonical !== l.selectedRepo;
-    if (l.focusSelection) {
+    if (l.focusSelection && !inLandscapeScope(selected, marksOf(selected.canonical))) {
       Object.assign(l, {x: selected.x, y: selected.y, scope: 'all', isolated: null, highlight: null});
     }
     l.selectedRepo = selected?.canonical || '';

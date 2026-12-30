@@ -4,7 +4,7 @@ const PLACES = [
   {id: 'today', label: 'Discoveries', icon: 'finds', job: 'New repos, the review queue, what you want to try and all saved discoveries. Give each one a Verdict, Useful or Not for me, or set it aside as Already known.'},
   {id: 'ideas', label: 'Ideas', icon: 'ideas', job: 'Your product ideas, most important first. Open one to see its brief, its evidence, a plan and its history.'},
   {id: 'library', label: 'Library', icon: 'library', job: 'The repos in your library: what each one is, why it matters, its status and its tags.'},
-  {id: 'map', label: 'Map', icon: 'map', job: 'Every indexed repo placed by meaning: explore clusters, rename regions, spot unmarked neighbours beside Useful finds, merge near-twins and dream cross-region ideas.'},
+  {id: 'map', label: 'Map', icon: 'map', job: 'Every indexed repo placed by meaning: explore clusters, rename regions, spot unmarked neighbours beside Useful finds, compare near-twins and dream cross-region ideas.'},
   {id: 'search', label: 'Search', icon: 'search', job: 'Find anything: repos, ideas and notes. Save searches you repeat.'},
   {id: 'collections', label: 'Collections', icon: 'collections', job: 'Your own groupings of repos and ideas, for anything you want to keep together.'},
   {id: 'interests', label: 'Interests', icon: 'interests', job: 'The topics GitRadar watches for you, how much each one counts, and what each brought in.'},

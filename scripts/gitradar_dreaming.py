@@ -89,7 +89,7 @@ def _terms(text):
     return set(re.findall(r"\w{3,}", text.lower()))
 
 
-def _best_blocks(left, right, labels, prior, dismissed):
+def _best_blocks(left, right, labels, prior, holdings, dismissed):
     best = None
     for blocks in product(left[:5], right[:5]):
         repos = [block["repo"] for block in blocks]
@@ -98,6 +98,9 @@ def _best_blocks(left, right, labels, prior, dismissed):
             continue
         terms = _terms(" ".join(labels + repos))
         overlap = max((len(terms & idea) / max(1, len(terms)) for idea in prior), default=0)
+        # A promoted pair should rank below even a complete vocabulary match.
+        if any(repos[0] in group and repos[1] in group for group in holdings):
+            overlap += 2
         if best is None or overlap < best[0]:
             best = overlap, identity, list(blocks)
     return best
@@ -119,13 +122,14 @@ def _select(level, regions, count, ideas, dismissed):
     groups = {g["id"]: g for g in level["groups"] if g["id"] in regions}
     prior = [_terms(f"{idea.get('title', '')} {idea.get('pitch', '')}" if isinstance(idea, dict) else idea)
              for idea in ideas]
+    holdings = [set(idea["repos"]) for idea in ideas if isinstance(idea, dict) and idea.get("repos")]
     pool = []
     ids = (item.get("id") if isinstance(item, dict) else item for item in dismissed or ())
     dismissed = {item for item in ids if isinstance(item, str)}
     for a, b in combinations(sorted(groups), 2):
         score = _similarity(level, groups[a], groups[b])
         labels = [", ".join(filter(None, map(_public, groups[k]["words"]))) or f"Region {k}" for k in (a, b)]
-        best = _best_blocks(regions[a], regions[b], labels, prior, dismissed)
+        best = _best_blocks(regions[a], regions[b], labels, prior, holdings, dismissed)
         if best is None:
             continue
         overlap, identity, blocks = best
@@ -144,7 +148,11 @@ def _select(level, regions, count, ideas, dismissed):
 def _deterministic(pair):
     left, right = pair["region_labels"]
     a, b = [block["repo"] for block in pair["building_blocks"]]
-    return dict(pair, title=f"{left} → {right}",
+    # Keep the stable pair ID inside Studio's 50-character filename prefix, even for forks.
+    names = " + ".join(repo.split("/")[-1][:17] for repo in (a, b))
+    labels = " → ".join(label.split(",")[0].strip()[:14] for label in (left, right))
+    title = f"{names} [{pair['id'].removeprefix('drm-')}] · {labels}"
+    return dict(pair, title=title[:80].rstrip(),
                 pitch=f"Take one example from {a} ({left}) and adapt it into a test input for {b} ({right}).",
                 gap=f"Which fields need translation between {a} and {b}? Verify with a small fixture.",
                 provenance="deterministic")

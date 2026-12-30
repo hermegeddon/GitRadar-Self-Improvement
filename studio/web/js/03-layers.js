@@ -601,7 +601,7 @@ function openIdeaPicker(names) {
 }
 
 /* ---- new idea ---- */
-function openNewIdea(prefill = '') {
+function openNewIdea(prefill = '', onCreate = null) {
   openModal(`<div class="dialog-head"><h2>New idea</h2><button class="btn ghost icon" data-act="close" aria-label="Close">${icon('x')}</button></div>
     <form class="dialog-body" data-submit="idea-new" id="idea-form" style="display:flex;flex-direction:column;gap:12px">
       <label class="field">Name<input class="input" id="ni-title" required autofocus placeholder="For example: Hermes Notebook"></label>
@@ -609,11 +609,13 @@ function openNewIdea(prefill = '') {
       <label class="field">The problem it solves <span class="help">Optional</span><textarea class="input" id="ni-problem" rows="2"></textarea></label>
     </form>
     <div class="dialog-foot"><span class="muted small grow">New ideas go to the bottom of your ranking.</span><button class="btn" data-act="close">Cancel</button><button class="btn primary" data-act="idea-create">Create idea</button></div>`, {label: 'New idea', center: true, name: 'newidea'});
+  LAYER.modal.onCreate = onCreate;
 }
 SUB['idea-new'] = () => ACT['idea-create']();
 ACT['idea-create'] = () => {
   const title = $('#ni-title').value.trim(); if (!title) { $('#ni-title').focus(); toast('Give the idea a name first', null); return; }
   const pitch = $('#ni-pitch').value.trim(), problem = $('#ni-problem').value.trim();
+  if (LAYER.modal?.onCreate) return LAYER.modal.onCreate({title, pitch, problem});
   closeModal(true);
   /* A new idea is a new brief file in your ideas folder; undo moves it aside, never deletes it. */
   api('POST', '/api/idea', {title, pitch, problem}).then(rec => {

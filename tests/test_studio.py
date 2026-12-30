@@ -140,7 +140,7 @@ class StudioCase(unittest.TestCase):
                        at=[points[i]["x"], points[i]["y"]], anchors=names[i::2])
                   for i, word in enumerate(["Sensors", "Charts"])]
         level = dict(count=2, groups=groups, region_sims={f"{offset}:{offset + 1}": .45})
-        meta = dict(generated_at="2026-12-10", embed_model="test", embed_dim=5, twins=[[0, 1, .97]])
+        meta = dict(generated_at=f"2026-12-10T00:00:{offset:02}", embed_model="test", embed_dim=5, twins=[[0, 1, .97]])
         for key, data in (("data", points), ("groups", [level]), ("meta", meta)):
             (folder / f"map-{key}.json").write_text(json.dumps(data), encoding="utf-8")
         if not offset:
@@ -637,6 +637,128 @@ class ServerTests(StudioCase):
         self.assertEqual(status, expected, text[:250])
         return json.loads(text)
 
+    def test_landscape_cache_reuses_points_but_refreshes_dreams_and_rebuilds(self):
+        folder = self.seed_landscape()
+        first = self.studio._map_files()
+        self.assertIs(first["data"], self.studio._map_files()["data"])
+        with patch.object(self.module.landscape, "compute_shelves", side_effect=AssertionError("eager shelves")), \
+                patch.object(self.module.landscape, "top_neighbors_for", side_effect=AssertionError("full scan")):
+            self.assertEqual(self.studio.data()["mapSummary"]["repoCount"], 5)
+        self.module.dreaming.write_dreams(folder, dict(method="deterministic", proposals=[]))
+        self.studio.dismiss_dream(dict(id="drm-one"))
+        summary = self.studio.data()["mapSummary"]
+        self.assertEqual(summary["dreams"]["method"], "deterministic")
+        self.assertEqual(summary["dismissedDreamIds"], ["drm-one"])
+        self.assertIs(first["groups"], self.studio._map_files()["groups"])
+        self.seed_landscape(offset=10)
+        self.assertEqual(self.map_request()["points"][0]["g"], [10])
+        self.assertEqual(first["data"][0]["g"], [0])
+
+    def test_landscape_wrong_shapes_leave_studio_available(self):
+        folder = self.seed_landscape()
+        self.assertTrue(self.studio.data()["mapSummary"]["available"])
+        bad_points = [dict(n=None), dict(g=[]), dict(g=[True]), dict(g=[4]), dict(x=float("inf")),
+                      dict(y="bad"), dict(nb=[[0, float("nan")]]), dict(nb=[[False, .9]]),
+                      dict(nb=[[9, .9]]), dict(nb=[{}])]
+        points = json.loads((folder / "map-data.json").read_bytes())
+        level = json.loads((folder / "map-groups.json").read_bytes())[0]
+        broken = {"data": [[1, 2], [{}], *[[dict(points[0], **bad), *points[1:]] for bad in bad_points]],
+                  "groups": [[], [{}], [dict(level, count=True)], [dict(level, groups=[{}])]],
+                  "meta": [[], {"twins": [[1]]}, {"twin_threshold": "<b>"}]}
+        for part, invalid in broken.items():
+            path = folder / f"map-{part}.json"
+            original = path.read_bytes()
+            for value in invalid:
+                with self.subTest(part=part, value=str(value)[:80]):
+                    path.write_text(json.dumps(value))
+                    self.assertFalse(self.studio.data()["mapSummary"]["available"])
+            path.write_text("[{}]" if part != "meta" else "[]")
+            self.assertEqual(self.call("GET", "/")[0], 200)
+            status, payload = self.call("GET", "/api/data", headers={"X-GitRadar-Studio": "tok"})
+            self.assertEqual(status, 200)
+            self.assertFalse(json.loads(payload)["mapSummary"]["available"])
+            self.map_request(expected=404)
+            path.write_text("{")
+            self.assertFalse(self.studio.data()["mapSummary"]["available"])
+            path.write_bytes(original)
+        self.assertTrue(self.studio.data()["mapSummary"]["available"])
+
+    def test_landscape_members_retain_all_eight_names_after_center_shifts(self):
+        folder = self.seed_landscape()
+        points, groups, saved = [], [], []
+        for i in range(8):
+            names = [f"group{i}/item{k}" for k in range(50)]
+            points.extend(dict(n=name, g=[i], nb=[], x=.2, y=.3) for name in names)
+            groups.append(dict(id=i, words=[], medoid=names[25], anchors=names[25:]))
+            saved.append(dict(level_count=8, name=f"Region {i}", medoid_repo=names[0], anchor_repos=names[:25]))
+        (folder / "map-data.json").write_text(json.dumps(points))
+        path = folder / "map-groups.json"
+        path.write_text(json.dumps([dict(count=8, groups=groups)]))
+        before = path.read_bytes()
+        for record in saved:
+            response = self.studio.save_region(record)
+        for levels in (response["levels"], self.map_request()["levels"]):
+            self.assertEqual([g.get("custom_name") for g in levels[0]["groups"]], [r["name"] for r in saved])
+            self.assertFalse(any("members" in g for g in levels[0]["groups"]))
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_landscape_neighbors_are_small_live_and_guarded(self):
+        url = "/api/map/neighbors?target=owner%2Frepo1"
+        self.assertEqual(self.call("GET", url)[0], 403)
+        self.assertEqual(self.call("GET", url, host="other.example")[0], 421)
+        self.assertEqual(self.map_request("/neighbors?target=unknown/tool")["neighbors"], [])
+        self.seed_landscape()
+        from contextlib import closing
+        from gitradar_signals_core import open_writer
+        result = self.map_request("/neighbors?target=owner%2Frepo1")
+        self.assertEqual(result["target"], "owner/repo1")
+        with patch.object(self.module.dreaming, "read_dreams", side_effect=AssertionError("unrelated file")):
+            self.assertEqual(self.studio.map_neighbors("owner/repo1"), result)
+        self.assertEqual(len(result["neighbors"]), 3)
+        self.assertTrue(all(set(row) == {"name", "sim"} for row in result["neighbors"]))
+        with closing(open_writer(Path(self.data) / "repo-signals.sqlite")) as db:
+            db.execute("INSERT INTO repo_signals(repo_norm, lineage_kind) VALUES ('owner/repo2','suspected_impersonator')")
+            db.commit()
+        filtered = self.map_request("/neighbors?target=owner/repo1")["neighbors"]
+        self.assertEqual([r["name"] for r in filtered], ["old/one", "new/find", "outside/extra"])
+        self.assertEqual(filtered, self.studio.data()["mapSummary"]["neighbors"]["owner/repo1"])
+        self.assertEqual(self.map_request("/neighbors?target=unknown/tool")["neighbors"], [])
+
+    def test_landscape_region_level_range(self):
+        body = dict(anchor_repos=["owner/repo1"], name="Ideas")
+        for count in (2, 3, 6, 8, 127, 256):
+            result = self.map_request("/regions", dict(body, level_count=count))
+            self.assertEqual(result["region"]["level_count"], count)
+        for count in (1, 257, True, 8.0):
+            self.map_request("/regions", dict(body, level_count=count), 400)
+
+    def test_landscape_dismiss_restore_agreement(self):
+        url = "/dream/dismiss"
+        self.map_request(url, dict(id="a", restore=False))
+        self.assertEqual(self.studio.state()["dismissed_dreams"], ["a"])
+        self.assertEqual(self.map_request(url, dict(id="a", restore=True))["dismissedDreamIds"], [])
+        self.map_request(url, dict(id="a", restore=False, dismissed=True))
+        self.map_request(url, dict(id="a", restore=True, dismissed=False))
+        for bad in (dict(restore=True, dismissed=True), dict(restore=False, dismissed=False),
+                    dict(restore=1), dict(restore=None), dict(restore="yes")):
+            self.map_request(url, dict(id="a", **bad), 400)
+
+    def test_landscape_dream_prior_pairs_from_both_evidence_sources(self):
+        folder = self.seed_landscape()
+        path = folder / "map-data.json"
+        points = json.loads(path.read_bytes())
+        points[3].update(n="zzz/find", src=["library"])
+        path.write_text(json.dumps(points))
+        for key in ("evidence", "added"):
+            rows = [dict(kind="repo", name=f"owner/repo{i}", note="private text") for i in (1, 2)]
+            state = {"evidence": {"prism": rows}} if key == "evidence" else {"studio": {"ideas": {"prism": {"added": rows}}}}
+            self.studio._write_state(state)
+            engine = self.module.dreaming
+            with patch.object(engine, "generate_dream_proposals", wraps=engine.generate_dream_proposals) as generate:
+                proposal = self.studio.dream({"deterministic": True})["dreams"]["proposals"][0]
+            self.assertNotIn("private text", json.dumps(generate.call_args.kwargs["existing_ideas"]))
+            self.assertEqual({b["repo"] for b in proposal["building_blocks"]}, {"owner/repo1", "zzz/find"})
+
     def test_landscape_public_overlays_and_bounded_summary(self):
         from test_display import seed_display
         import sqlite3
@@ -657,7 +779,7 @@ class ServerTests(StudioCase):
         self.assertEqual(summary["repoCount"], 5)
         self.assertEqual(len(summary["neighbors"]["owner/repo1"]), 3)
         self.assertIn("old/one", summary["neighbors"])
-        self.assertEqual(summary["shelves"]["near_twins"][0]["kind"], "both_in_library")
+        self.assertEqual(summary["shelves"], {"near_twins": [], "beside_useful": []})
         self.assertLess(len(json.dumps(summary)), 100000)
         self.assertNotIn("points", summary)
         summary["neighbors"] = {f"owner/r{i}": summary["neighbors"]["owner/repo1"] for i in range(5000)}
@@ -1076,11 +1198,13 @@ class SandboxedPageTests(StudioCase):
 
     def test_map_sandbox_and_token(self):
         self.seed_landscape()
-        for path in ("/api/map", "/api/map/regions", "/api/map/dream", "/api/map/dream/dismiss"):
-            method = "GET" if path == "/api/map" else "POST"
+        for path in ("/api/map", "/api/map/neighbors", "/api/map/regions", "/api/map/dream", "/api/map/dream/dismiss"):
+            method = "GET" if path in ("/api/map", "/api/map/neighbors") else "POST"
             self.assertEqual(self.ask(method, path, {"Origin": "null"})[0], 403)
             status, headers = self.ask("OPTIONS", path, {"Origin": "null", "Access-Control-Request-Method": method})
             self.assertEqual((status, headers["access-control-allow-origin"]), (204, "null"))
+        status, headers = self.ask("GET", "/api/map/neighbors?target=old/one", {"Origin": "null", "X-GitRadar-Studio": "tok"})
+        self.assertEqual((status, headers["access-control-allow-origin"]), (200, "null"))
         status, headers = self.ask("GET", "/api/map", {"Origin": "null", "X-GitRadar-Studio": "tok"})
         self.assertEqual((status, headers["access-control-allow-origin"]), (200, "null"))
 

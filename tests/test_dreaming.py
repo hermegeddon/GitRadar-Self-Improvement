@@ -38,6 +38,22 @@ class DreamTests(unittest.TestCase):
             self.points, [dict(count=8, groups=[]), self.level], marks=self.marks, signals_map=self.signals,
             installs=self.installs, library_pages=["o/1", "o/3", "o/5"], **kwargs)
 
+    def test_distinct_deterministic_slug_prefixes_with_long_labels(self):
+        import re
+
+        slugs = set()
+        for owner in ("one", "two"):
+            for right in ("second", "second" + "x" * 90):
+                names = ["org/first", f"{owner}/{right}"]
+                pair = dict(id=dreams._identity(names), region_labels=["Sensors " * 40, "Charts " * 40],
+                            building_blocks=[dict(repo=name) for name in names])
+                title = dreams._deterministic(pair)["title"]
+                self.assertLessEqual(len(title), 80)
+                self.assertIn("first", title)
+                self.assertIn("second", title)
+                slugs.add(re.sub("[^a-z0-9]+", "-", title.lower()).strip("-")[:50])
+        self.assertEqual(len(slugs), 4)
+
     def test_eligibility_and_distance(self):
         result = self.generate()
         self.assertEqual(result["method"], "deterministic")

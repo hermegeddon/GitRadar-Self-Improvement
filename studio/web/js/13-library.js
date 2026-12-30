@@ -152,15 +152,14 @@ function repoDetail(r, p, twin) {
 CHG['lib-status'] = el => { const p = PAGES.get(el.dataset.slug); const prev = pageStatus(p); const v = el.value; doAction(`Status set to ${LIB_STATUS_WORD[v].toLowerCase()}`, () => { pageState(p.slug).status = v; }, () => { pageState(p.slug).status = prev; }); };
 ACT['tag-del'] = el => { const p = PAGES.get(el.dataset.slug); const prev = pageTags(p).slice(); doAction(`Removed tag ${el.dataset.tag}`, () => { pageState(p.slug).tags = prev.filter(t => t !== el.dataset.tag); }, () => { pageState(p.slug).tags = prev; }); };
 SUB['tag-add'] = f => { const p = PAGES.get(f.dataset.slug); const t = $('#tag-new').value.trim().toLowerCase().replace(/\s+/g, '-'); if (!t) return; const prev = pageTags(p).slice(); if (prev.includes(t)) { toast('That tag is already there', null); return; } doAction(`Added tag ${t}`, () => { pageState(p.slug).tags = prev.concat(t); }, () => { pageState(p.slug).tags = prev; }); setTimeout(() => { const i = $('#tag-new'); if (i) i.focus(); }, 0); };
-ACT['compare-with'] = async el => {
+ACT['compare-with'] = el => {
   const base = el.dataset.name;
   const r = compareRecord(base);
   if (!r) return;
   const similar = libraryMatches(r.full_name, r.full_name + ' ' + (r.description || ''));
   const today = D.finds[D.today] || [];
   const neighbors = typeof meaningNeighbors === 'function' ? meaningNeighbors(base).map(x => x.name) : [];
-  if (neighbors.some(id => !compareRecord(id))) await ensureLandscape();
-  const candidates = [...neighbors.filter(compareRecord), ...similar.map(x => libraryItemId(x.p.slug)),
+  const candidates = [...neighbors, ...similar.map(x => libraryItemId(x.p.slug)),
     ...today.slice(0, 12).map(f => f.full_name)];
   const byKey = new Map(candidates.map(id => [canonicalCompareKey(id), id]));
   byKey.delete(canonicalCompareKey(base));
@@ -168,7 +167,11 @@ ACT['compare-with'] = async el => {
   openModal(`<div class="dialog-head"><h2>Compare ${esc(r.full_name)} with...</h2><button class="btn ghost icon" data-act="close" aria-label="Close">${icon('x')}</button></div>
     <div class="dialog-body"><p class="muted" style="margin-top:0">Pick up to three. Closest by meaning first, then similar library pages, then today's top finds.</p><div class="picker-list">${uniq.map(x => `<label><input type="checkbox" name="cw" value="${attr(x)}"> ${esc(compareRecord(x)?.full_name || x)}</label>`).join('')}</div></div>
     <div class="dialog-foot"><button class="btn" data-act="close">Cancel</button><button class="btn primary" data-act="cw-go">Compare</button></div>`, {label: 'Compare with', center: true});
-  ACT['cw-go'] = () => { const pick = $$('input[name=cw]:checked').map(i => i.value).slice(0, 3); closeModal(true); openCompare([base].concat(pick)); };
+  ACT['cw-go'] = () => {
+    const pick = $$('input[name=cw]:checked').map(i => i.value).slice(0, 3);
+    closeModal(true);
+    openCompare([base, ...pick], null, {allowStubs: pick.some(id => !compareRecord(id))});
+  };
 };
 PLACE_KEYDOWN.library = e => {
   if (ROUTE.parts[0]) return;

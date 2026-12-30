@@ -259,19 +259,149 @@ class PageTests(StudioCase):
             self.wait_js(tab, "LANDSCAPE.selectedRepo === 'owner/repo2' && $('.land-inspector')")
             self.assert_landscape_clean(tab)
 
-    def test_landscape_shelves_and_merge_confirmation(self):
+    def test_landscape_rebuild_before_rename_refreshes_points(self):
+        self.seed_landscape()
+        tab = self.open_landscape()
+        js = self.browser.evaluate
+        js(tab, "$('[data-act=land-rename]').click()")
+        self.seed_landscape(offset=4)
+        js(tab, "$('#land-name input').value='My sensors'; $('#land-name').requestSubmit()")
+        self.wait_js(tab, "$('.land-region').innerText.includes('My sensors')")
+        self.assertEqual(js(tab, "LANDSCAPE.points[0].g"), [4])
+        self.assertEqual(js(tab, "landscapeLabel(landscapeGroup(landscapePoint('owner/repo1')))"), "My sensors")
+        self.assertEqual(js(tab, "LANDSCAPE.meta.generated_at"), "2026-12-10T00:00:04")
+        self.assert_landscape_clean(tab)
+
+    def test_landscape_dot_preserves_filtered_view_and_hidden_jump_resets(self):
+        self.seed_landscape()
+        self.studio.dream({"deterministic": True})
+        tab = self.open_landscape("map?shelf=dreams")
+        js = self.browser.evaluate
+        js(tab, """$('[data-act=land-highlight]').click();
+            $('[data-field=scope][data-id=unmarked]').click();
+            Object.assign(LANDSCAPE, {isolated:1, x:.59, y:.61, zoom:1.4}); render()""")
+        self.wait_js(tab, "Number.isFinite(LANDSCAPE.coords[6])")
+        x, y = js(tab, """(() => {
+          const rect = $('#land-canvas').getBoundingClientRect();
+          return [rect.left+LANDSCAPE.coords[6],rect.top+LANDSCAPE.coords[7]];
+        })()""")
+        for event in ("mousePressed", "mouseReleased"):
+            self.browser.send("Input.dispatchMouseEvent", dict(type=event, button="left", x=x, y=y, clickCount=1), tab)
+        self.wait_js(tab, "LANDSCAPE.selectedRepo === 'new/find'")
+        self.assertEqual(js(tab, """[LANDSCAPE.scope, LANDSCAPE.isolated, LANDSCAPE.x, LANDSCAPE.y,
+                         LANDSCAPE.zoom, !!LANDSCAPE.highlight]"""), ["unmarked", 1, .59, .61, 1.4, True])
+        js(tab, """$('[data-submit=land-search] input').value='owner/repo1';
+                   $('[data-submit=land-search]').requestSubmit()""")
+        self.wait_js(tab, "LANDSCAPE.selectedRepo === 'owner/repo1'")
+        self.assertEqual(js(tab, "[LANDSCAPE.scope, LANDSCAPE.isolated, LANDSCAPE.x, LANDSCAPE.highlight]"),
+                         ["all", None, .12, None])
+        self.assert_landscape_clean(tab)
+
+    def test_landscape_controls_keep_keyboard_focus(self):
+        self.seed_landscape()
+        tab = self.open_landscape("map?shelf=twins")
+        js = self.browser.evaluate
+        for control in ("land-level", "land-links", "land-threshold", "land-quarantine", "land-hide"):
+            with self.subTest(control=control):
+                focused = js(tab, f"""(() => {{
+                    const input = $('[data-change="{control}"]');
+                    input.focus();
+                    input.dispatchEvent(new Event('change', {{bubbles:true}}));
+                    return document.activeElement.id;
+                }})()""")
+                self.assertEqual(focused, control)
+        js(tab, "$('#land-links').focus()")
+        for _ in range(2):
+            for event in ("keyDown", "keyUp"):
+                self.browser.send("Input.dispatchKeyEvent", dict(type=event, key="ArrowRight",
+                                                                 code="ArrowRight", windowsVirtualKeyCode=39), tab)
+        self.assertEqual(js(tab, "LANDSCAPE.links"), 2)
+        self.assert_landscape_clean(tab)
+
+    def test_landscape_configured_twin_threshold(self):
+        self.seed_landscape()
+        self.studio.settings["map.twin_threshold"] = .975
+        tab = self.open_landscape("map?shelf=twins")
+        js = self.browser.evaluate
+        self.assertEqual(js(tab, "LANDSCAPE.threshold"), .975)
+        self.assertEqual(js(tab, "$$('#land-threshold option').map(o=>Number(o.value))"), [.9, .93, .95, .975])
+        self.assertFalse(js(tab, "!!$('.land-card')"))
+        self.assert_landscape_clean(tab)
+
+    def test_landscape_deferred_neighbors_never_fetch_full_map_in_details(self):
+        from unittest.mock import patch
+
+        self.seed_landscape()
+        summary = self.studio.data()["mapSummary"]
+        summary.update(neighbors={}, neighborsDeferred=True)
+        with patch.object(self.studio, "map_summary", return_value=summary):
+            tab = self.open_landscape("library/page/owner-repo1")
+            js = self.browser.evaluate
+            self.wait_js(tab, "$$('.closest-meaning [data-act=land-compare]').length === 3")
+            js(tab, "$$('.closest-meaning [data-act=land-compare]')[2].click()")
+            self.wait_js(tab, "$('[data-submit=cmp-save]')")
+            js(tab, "closeModal(); $('[data-act=compare-with]').click()")
+            self.wait_js(tab, "$('input[name=cw]')")
+            self.assertIn("new/find", js(tab, "$$('.picker-list input').slice(0,3).map(i=>i.value)"))
+            js(tab, "closeModal(); go('#/today?view=all')")
+            self.wait_js(tab, "ROUTE.place === 'today' && $('.closest-meaning')")
+            urls = js(tab, "performance.getEntriesByType('resource').map(e=>new URL(e.name).pathname)")
+            self.assertNotIn("/api/map", urls)
+            self.assertEqual(urls.count("/api/map/neighbors"), 1)
+            self.assert_landscape_clean(tab)
+
+    def test_landscape_promote_conflict_preserves_evidence(self):
+        self.seed_landscape()
+        proposal = self.studio.dream({"deterministic": True})["dreams"]["proposals"][0]
+        self.studio.create_idea(proposal["title"], "Existing", "Earlier")
+        tab = self.open_landscape("map?shelf=dreams")
+        js = self.browser.evaluate
+        js(tab, "$('[data-act=land-promote]').click()")
+        self.wait_js(tab, "$('#ni-title')")
+        self.assertEqual(js(tab, "[$('#ni-title').value, $('#ni-pitch').value, $('#ni-problem').value]"),
+                         [proposal[k] for k in ("title", "pitch", "gap")])
+        js(tab, "$('#ni-title').value='Alternate weather project'; $('[data-act=idea-create]').click()")
+        self.wait_js(tab, "ROUTE.place === 'ideas' && ROUTE.parts[1] === 'evidence'")
+        self.assertEqual(js(tab, "ideaState(ROUTE.parts[0]).added.map(b=>b.name).sort()"), ["owner/repo1", "owner/repo2"])
+        js(tab, "saveNow()")
+        again = self.open_landscape("map?shelf=dreams")
+        self.assertIn("In Ideas", js(again, "$('.land-dream').innerText"))
+        self.assertTrue(js(again, """!!$('.land-dream a[href="#/ideas/alternate-weather-project/evidence"]')"""))
+        self.assert_landscape_clean(again)
+
+    def test_landscape_dream_feedback_when_repeated(self):
+        self.seed_landscape()
+        tab = self.open_landscape("map?shelf=dreams")
+        for text in ("Updated proposals", "already shown"):
+            self.browser.evaluate(tab, "$('[data-act=land-dream]').click()")
+            self.wait_js(tab, f"$('#toasts').innerText.includes('{text}')")
+        self.assert_landscape_clean(tab)
+
+    def test_landscape_shelves_and_saved_supersedes(self):
         self.seed_landscape()
         tab = self.open_landscape("map?shelf=beside")
         js = self.browser.evaluate
         js(tab, """$('.land-card [data-m=want][data-name="old/one"]').click()""")
         self.wait_js(tab, "!$('.land-cards').innerText.includes('old/one')")
         js(tab, """$('a[href="#/map?shelf=twins"]').click()""")
-        self.wait_js(tab, "$('[data-act=land-merge]')")
+        self.wait_js(tab, "ROUTE.q.get('shelf') === 'twins' && $('.land-card')")
+        self.assertNotIn("Merge pages", js(tab, "$('.land-card').innerText"))
+        self.assertEqual(js(tab, "$$('.land-card [data-act=land-library]').length"), 2)
         js(tab, "$('.land-card [data-act=land-compare]').click()")
         self.wait_js(tab, "$('[data-submit=cmp-save]')")
-        js(tab, "closeModal(); $('[data-act=land-merge]').click()")
-        self.wait_js(tab, "$('.merge-grid')")
-        self.assertIn("other.md", js(tab, "$('.merge-grid').innerText"))
+        js(tab, """$('#cmp-relation').value='supersedes';
+            $('#cmp-relation').dispatchEvent(new Event('change', {bubbles:true}));
+            $('#cmp-rationale').value='Handles batched observations';
+            $('[data-submit=cmp-save] button').click()""")
+        self.wait_js(tab, "$('#cmp-saved').innerText.includes('Handles batched observations')")
+        self.assertFalse(js(tab, "!!$('.land-card')"))
+        again = self.open_landscape("map?shelf=twins")
+        self.assertEqual(js(again, "[D.comparisons[0].relation, D.comparisons[0].rationale]"),
+                         ["supersedes", "Handles batched observations"])
+        self.assertFalse(js(again, "!!$('.land-card')"))
+        js(again, "$('[data-change=land-hide]').click()")
+        self.assertIn("owner/repo2", js(again, "$('.land-card').innerText"))
+        self.assert_landscape_clean(again)
         self.assert_landscape_clean(tab)
 
     def test_landscape_dream_highlight_dismiss_promote_and_undo(self):
